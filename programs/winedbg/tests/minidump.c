@@ -1,9 +1,6 @@
 /*
  * winedbg minidump tests
  *
- * Tests that winedbg correctly rejects minidumps whose machine type is
- * incompatible with the host CPU and does not enter the interactive loop.
- *
  * Copyright 2026 Trampas Stern
  *
  * This library is free software; you can redistribute it and/or
@@ -31,67 +28,20 @@
 #include "dbghelp.h"
 #include "wine/test.h"
 
-/* MINIDUMP_SIGNATURE / MINIDUMP_VERSION from SDK */
-#define MDMP_SIGNATURE  0x504D444D  /* "MDMP" */
-#define MDMP_VERSION    0x0000A793
+#define MDMP_SIGNATURE  0x504D444DU  /* "MDMP" */
+#define MDMP_VERSION    0x0000A793U
 
-/* Helper: write a 32-bit little-endian value */
+static void put_u16(BYTE *buf, WORD v)  { buf[0]=(BYTE)v; buf[1]=(BYTE)(v>>8); }
+
 static void put_u32(BYTE *buf, DWORD v)
 {
-    buf[0] = (BYTE)v; buf[1] = (BYTE)(v>>8);
-    buf[2] = (BYTE)(v>>16); buf[3] = (BYTE)(v>>24);
+    buf[0]=(BYTE)v; buf[1]=(BYTE)(v>>8);
+    buf[2]=(BYTE)(v>>16); buf[3]=(BYTE)(v>>24);
 }
 
-/* Helper: write a 64-bit little-endian value */
 static void put_u64(BYTE *buf, UINT64 v)
 {
-    put_u32(buf, (DWORD)v); put_u32(buf+4, (DWORD)(v>>32));
-}
-
-/* Helper: write a 16-bit little-endian value */
-static void put_u16(BYTE *buf, WORD v) { buf[0]=(BYTE)v; buf[1]=(BYTE)(v>>8); }
-
-/*
- * Minimal synthetic minidump layout (108 bytes):
- *
- *   Offset  Size  Contents
- *   ------  ----  --------
- *        0    32  MINIDUMP_HEADER  (NumberOfStreams=1, DirectoryRva=32)
- *       32    12  MINIDUMP_DIRECTORY[0]  – SystemInfoStream
- *       44    56  MINIDUMP_SYSTEM_INFO   (ProcessorArchitecture = ARM = 5)
- *
- * ProcessorArchitecture=ARM is handled by winedbg's switch() with
- *   case PROCESSOR_ARCHITECTURE_ARM: str="ARM"; break;
- * which does NOT set `machine`, leaving it as IMAGE_FILE_MACHINE_UNKNOWN.
- * minidump_do_reload() must therefore return start_error_init and exit.
- */
-#define INCOMPAT_DUMP_SIZE 100
-
-static void build_incompatible_dump(BYTE *out, WORD proc_arch)
-{
-    memset(out, 0, INCOMPAT_DUMP_SIZE);
-
-    /* MINIDUMP_HEADER */
-    put_u32(out +  0, MDMP_SIGNATURE);
-    put_u32(out +  4, MDMP_VERSION | (1u<<16));
-    put_u32(out +  8, 1);    /* NumberOfStreams */
-    put_u32(out + 12, 32);   /* StreamDirectoryRva */
-    put_u64(out + 24, 1);    /* Flags = MiniDumpNormal */
-
-    /* MINIDUMP_DIRECTORY[0]: SystemInfoStream (type 7) */
-    put_u32(out + 32, 7);    /* SystemInfoStream */
-    put_u32(out + 36, 56);   /* DataSize */
-    put_u32(out + 40, 44);   /* Rva */
-
-    /* MINIDUMP_SYSTEM_INFO at offset 44 */
-    put_u16(out + 44, proc_arch); /* ProcessorArchitecture */
-    put_u16(out + 46, 6);         /* ProcessorLevel */
-    /* MajorVersion=10 MinorVersion=0 BuildNumber=19041 PlatformId=2 */
-    put_u32(out + 52, 10);
-    put_u32(out + 56, 0);
-    put_u32(out + 60, 19041);
-    put_u32(out + 64, 2);
-    out[50] = 1; out[51] = 1;  /* NumberOfProcessors, ProductType */
+    put_u32(buf,(DWORD)v); put_u32(buf+4,(DWORD)(v>>32));
 }
 
 static BOOL write_temp_file(const BYTE *buf, DWORD len, char *path_out)
@@ -103,7 +53,6 @@ static BOOL write_temp_file(const BYTE *buf, DWORD len, char *path_out)
 
     GetTempPathA(MAX_PATH, tmp_dir);
     GetTempFileNameA(tmp_dir, "wdb", 0, path_out);
-
     hf = CreateFileA(path_out, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                      FILE_ATTRIBUTE_NORMAL, NULL);
     if (hf == INVALID_HANDLE_VALUE) return FALSE;
@@ -112,11 +61,6 @@ static BOOL write_temp_file(const BYTE *buf, DWORD len, char *path_out)
     return ok;
 }
 
-/*
- * Run winedbg against `dump_path`, feed `commands` on stdin, capture
- * stdout+stderr, return combined output (caller must HeapFree).
- * `exit_code_out` receives the process exit code.
- */
 static char *run_winedbg(const char *dump_path, const char *commands,
                          DWORD *exit_code_out)
 {
@@ -130,10 +74,8 @@ static char *run_winedbg(const char *dump_path, const char *commands,
 
     if (!CreatePipe(&stdin_r,  &stdin_w,  &sa, 0)) return NULL;
     if (!CreatePipe(&stdout_r, &stdout_w, &sa, 0))
-    {
-        CloseHandle(stdin_r); CloseHandle(stdin_w);
-        return NULL;
-    }
+    { CloseHandle(stdin_r); CloseHandle(stdin_w); return NULL; }
+
     SetHandleInformation(stdin_w,  HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(stdout_r, HANDLE_FLAG_INHERIT, 0);
 
@@ -155,11 +97,7 @@ static char *run_winedbg(const char *dump_path, const char *commands,
     CloseHandle(stdin_r);
     CloseHandle(stdout_w);
 
-    if (commands)
-    {
-        DWORD wr;
-        WriteFile(stdin_w, commands, (DWORD)strlen(commands), &wr, NULL);
-    }
+    if (commands) { DWORD wr; WriteFile(stdin_w, commands, (DWORD)strlen(commands), &wr, NULL); }
     CloseHandle(stdin_w);
 
     out_buf = HeapAlloc(GetProcessHeap(), 0, cap + 1);
@@ -167,8 +105,7 @@ static char *run_winedbg(const char *dump_path, const char *commands,
 
     for (;;)
     {
-        char tmp[1024];
-        DWORD rd;
+        char tmp[1024]; DWORD rd;
         if (!ReadFile(stdout_r, tmp, sizeof(tmp), &rd, NULL) || !rd) break;
         if (out_size + rd + 1 > cap)
         {
@@ -193,57 +130,135 @@ cleanup:
 }
 
 /*
- * test_incompatible_machine – verify that winedbg exits with an error (does
- * NOT enter the interactive prompt) when a minidump's machine type is
- * incompatible with the host CPU.
+ * test_memory64_read - verify winedbg can read memory from a minidump that
+ * uses Memory64ListStream.
  *
- * Before the fix, minidump_do_reload() returned FALSE (== 0 == start_ok),
- * causing winedbg to continue as if the dump loaded successfully and enter
- * the interactive loop.  After the fix it returns start_error_init, which
- * causes main() to return -1 immediately.
+ * Synthetic minidump layout (152 bytes):
  *
- * We use ProcessorArchitecture = PROCESSOR_ARCHITECTURE_ARM (5).  On AMD64
- * hosts winedbg maps this to machine = IMAGE_FILE_MACHINE_UNKNOWN (because
- * ARM is not in the if/elif chain that sets `machine`), which triggers the
- * incompatibility check on all supported host CPUs.
+ *   Offset  Size  Contents
+ *   ------  ----  --------
+ *        0    32  MINIDUMP_HEADER
+ *       32    12  MINIDUMP_DIRECTORY[0] - SystemInfoStream (AMD64 / Win10)
+ *       44    12  MINIDUMP_DIRECTORY[1] - Memory64ListStream
+ *       56    56  MINIDUMP_SYSTEM_INFO
+ *      112     8  MINIDUMP_MEMORY64_LIST.NumberOfMemoryRanges = 1
+ *      120     8  MINIDUMP_MEMORY64_LIST.BaseRva = 144
+ *      128    16  MINIDUMP_MEMORY_DESCRIPTOR64[0] (addr=0x12340000, size=8)
+ *      144     8  Raw memory: DE AD BE EF 12 34 56 78
+ *
+ * The dump has NO MemoryListStream, so any successful read must use the
+ * Memory64ListStream path added by the fix.
  */
+
+#define TEST_MEM_ADDR    0x12340000ULL
+#define MEM64_DUMP_SIZE  152
+
+static void build_memory64_dump(BYTE *out)
+{
+    static const BYTE pattern[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0x12, 0x34, 0x56, 0x78 };
+
+    memset(out, 0, MEM64_DUMP_SIZE);
+
+    put_u32(out+ 0, MDMP_SIGNATURE);
+    put_u32(out+ 4, MDMP_VERSION|(1u<<16));
+    put_u32(out+ 8, 2);   put_u32(out+12, 32);   put_u64(out+24, 1);
+
+    put_u32(out+32, SystemInfoStream);   put_u32(out+36, 56);  put_u32(out+40, 56);
+    put_u32(out+44, Memory64ListStream); put_u32(out+48, 32);  put_u32(out+52, 112);
+
+    /* MINIDUMP_SYSTEM_INFO: AMD64 / Win10 */
+    put_u16(out+56, 9);  put_u16(out+58, 6);
+    out[62]=1; out[63]=1;
+    put_u32(out+64, 10); put_u32(out+68, 0); put_u32(out+72, 19041);
+    put_u32(out+76, 2);
+
+    /* MINIDUMP_MEMORY64_LIST */
+    put_u64(out+112, 1); put_u64(out+120, 144);
+
+    /* MINIDUMP_MEMORY_DESCRIPTOR64[0] */
+    put_u64(out+128, TEST_MEM_ADDR); put_u64(out+136, 8);
+
+    memcpy(out+144, pattern, sizeof(pattern));
+}
+
+static void test_memory64_read(void)
+{
+    BYTE dump_buf[MEM64_DUMP_SIZE];
+    char dump_path[MAX_PATH], cmd[64], *output;
+
+    build_memory64_dump(dump_buf);
+
+    if (!write_temp_file(dump_buf, MEM64_DUMP_SIZE, dump_path))
+    { skip("Could not write temp minidump (%lu)\n", GetLastError()); return; }
+
+    snprintf(cmd, sizeof(cmd), "x /8bx 0x%I64x\nquit\n", TEST_MEM_ADDR);
+    output = run_winedbg(dump_path, cmd, NULL);
+    DeleteFileA(dump_path);
+
+    if (!output) { skip("Could not launch winedbg (%lu)\n", GetLastError()); return; }
+
+    ok(strstr(output, "de") != NULL, "Expected 0xde in output\n");
+    ok(strstr(output, "ad") != NULL, "Expected 0xad in output\n");
+    ok(strstr(output, "be") != NULL, "Expected 0xbe in output\n");
+    ok(strstr(output, "ef") != NULL, "Expected 0xef in output\n");
+    ok(strstr(output, "12340000") != NULL, "Expected address 0x12340000 in output\n");
+
+    HeapFree(GetProcessHeap(), 0, output);
+}
+
+/*
+ * test_incompatible_machine - verify winedbg exits with a non-zero status and
+ * does NOT enter the interactive prompt when the minidump machine type is
+ * incompatible with the host.
+ *
+ * Synthetic minidump (100 bytes): one stream, SystemInfoStream with
+ * ProcessorArchitecture=ARM (5).  ARM is not mapped to a machine constant in
+ * minidump_do_reload(), leaving machine=IMAGE_FILE_MACHINE_UNKNOWN, which
+ * triggers the incompatibility check on all host CPUs.
+ *
+ * Before the fix minidump_do_reload() returned FALSE (== start_ok == 0), so
+ * winedbg silently continued into the interactive loop.  After the fix it
+ * returns start_error_init and main() exits with -1.
+ */
+
+#define INCOMPAT_DUMP_SIZE 100
+
+static void build_incompatible_dump(BYTE *out, WORD proc_arch)
+{
+    memset(out, 0, INCOMPAT_DUMP_SIZE);
+
+    put_u32(out+ 0, MDMP_SIGNATURE);
+    put_u32(out+ 4, MDMP_VERSION|(1u<<16));
+    put_u32(out+ 8, 1); put_u32(out+12, 32); put_u64(out+24, 1);
+
+    put_u32(out+32, SystemInfoStream); put_u32(out+36, 56); put_u32(out+40, 44);
+
+    put_u16(out+44, proc_arch); put_u16(out+46, 6);
+    out[50]=1; out[51]=1;
+    put_u32(out+52, 10); put_u32(out+56, 0); put_u32(out+60, 19041);
+    put_u32(out+64, 2);
+}
+
 static void test_incompatible_machine(void)
 {
     BYTE dump_buf[INCOMPAT_DUMP_SIZE];
-    char dump_path[MAX_PATH];
-    char *output;
+    char dump_path[MAX_PATH], *output;
     DWORD exit_code = 0;
 
-    /* PROCESSOR_ARCHITECTURE_ARM = 5 — leaves machine = IMAGE_FILE_MACHINE_UNKNOWN */
     build_incompatible_dump(dump_buf, 5 /* PROCESSOR_ARCHITECTURE_ARM */);
 
     if (!write_temp_file(dump_buf, INCOMPAT_DUMP_SIZE, dump_path))
-    {
-        skip("Could not write temporary minidump file (%lu)\n", GetLastError());
-        return;
-    }
+    { skip("Could not write temp minidump (%lu)\n", GetLastError()); return; }
 
-    /* Pass "quit\n" so winedbg exits promptly even if it unexpectedly
-     * enters interactive mode (which would cause it to hang on EOF). */
     output = run_winedbg(dump_path, "quit\n", &exit_code);
     DeleteFileA(dump_path);
 
-    if (!output)
-    {
-        skip("Could not launch winedbg (%lu)\n", GetLastError());
-        return;
-    }
+    if (!output) { skip("Could not launch winedbg (%lu)\n", GetLastError()); return; }
 
-    /* The error message must always be printed regardless of fix state. */
-    ok(strstr(output, "incompatible") != NULL ||
-       strstr(output, "Cannot reload") != NULL,
-       "Expected incompatible-machine error in winedbg output; got:\n%s\n", output);
-
-    /* With the fix: winedbg exits with a non-zero / -1 code and must NOT
-     * reach the interactive "Wine-dbg>" prompt. */
+    ok(strstr(output, "incompatible") != NULL || strstr(output, "Cannot reload") != NULL,
+       "Expected incompatible-machine error; got:\n%s\n", output);
     ok(exit_code != 0,
-       "winedbg should exit non-zero for incompatible machine, got exit code %lu\n",
-       exit_code);
+       "winedbg should exit non-zero for incompatible machine (got %lu)\n", exit_code);
     ok(strstr(output, "Wine-dbg>") == NULL,
        "winedbg must not reach interactive prompt for incompatible machine\n");
 
@@ -252,5 +267,6 @@ static void test_incompatible_machine(void)
 
 START_TEST(minidump)
 {
+    test_memory64_read();
     test_incompatible_machine();
 }
