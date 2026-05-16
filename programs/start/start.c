@@ -266,6 +266,24 @@ static WCHAR *get_dos_filename( const WCHAR *unix_file )
     return path;
 }
 
+/* Quick check: is this a URL (scheme://...) rather than a filesystem path?
+ * URLs must never be passed through PATH search because (a) there is no file
+ * on disk to find, and (b) they routinely exceed the MAX_PATH bound that
+ * historical Win32 path-search code assumes. Detecting the URL up front
+ * avoids both the stack-buffer overflows and pointless I/O. */
+static BOOL is_url_like(const WCHAR *s)
+{
+    /* RFC 3986 scheme: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":" "/" "/" */
+    const WCHAR *p = s;
+    if (!p || !((*p >= L'a' && *p <= L'z') || (*p >= L'A' && *p <= L'Z')))
+        return FALSE;
+    p++;
+    while ((*p >= L'a' && *p <= L'z') || (*p >= L'A' && *p <= L'Z') ||
+           (*p >= L'0' && *p <= L'9') || *p == L'+' || *p == L'-' || *p == L'.')
+        p++;
+    return p[0] == L':' && p[1] == L'/' && p[2] == L'/';
+}
+
 static BOOL search_path(const WCHAR *firstParam, WCHAR **full_path)
 {
     /* Copied from WCMD_run_program() in programs/cmd/wcmdmain.c */
@@ -282,6 +300,21 @@ static BOOL search_path(const WCHAR *firstParam, WCHAR **full_path)
     BOOL  extensionsupplied = FALSE;
     DWORD len;
 
+    /* Bail immediately for URLs: there is no executable to find on PATH for
+     * "https://..." inputs, and continuing into the path-search code below
+     * would overflow stemofsearch[MAX_PATH] for any URL longer than 260 chars
+     * (OAuth/SAML URLs routinely are). The caller falls back to
+     * ShellExecuteExW with the original untruncated string. Without this
+     * early-out, Altium Designer 26's Sign In segfaulted start.exe
+     * (STATUS_ACCESS_VIOLATION at search_path's lstrcpyW), the browser
+     * never launched, and Altium's "Use your browser to complete the sign in
+     * process" dialog hung forever — a textbook silent failure mode. */
+    if (is_url_like(firstParam)) {
+        WINE_TRACE("input %s looks like a URL; skipping PATH search\n",
+                   wine_dbgstr_w(firstParam));
+        return FALSE;
+    }
+
     /* Calculate the search path and stem to search for */
     if (wcspbrk (firstParam, L"/\\:") == NULL) {  /* No explicit path given, search path */
         lstrcpyW(pathtosearch, L".;");
@@ -291,6 +324,9 @@ static BOOL search_path(const WCHAR *firstParam, WCHAR **full_path)
         }
         if (wcschr(firstParam, '.') != NULL) extensionsupplied = TRUE;
         if (lstrlenW(firstParam) >= MAX_PATH) {
+            WINE_WARN("input too long for path search (%u >= MAX_PATH); "
+                      "ShellExecuteExW will be tried with the full string\n",
+                      lstrlenW(firstParam));
             return FALSE;
         }
 
@@ -298,11 +334,28 @@ static BOOL search_path(const WCHAR *firstParam, WCHAR **full_path)
 
     } else {
 
+        /* Belt-and-suspenders even after the URL early-out: GetFullPathNameW
+         * can return a path longer than the source (e.g. relative paths get
+         * expanded), and lstrcpyW into stemofsearch[MAX_PATH] would overflow
+         * the stack buffer. Refuse rather than corrupt. */
+        if (lstrlenW(firstParam) >= MAX_PATH) {
+            WINE_WARN("input too long for path search (%u >= MAX_PATH); "
+                      "refusing to avoid buffer overflow in stemofsearch\n",
+                      lstrlenW(firstParam));
+            return FALSE;
+        }
+
         /* Convert eg. ..\fred to include a directory by removing file part */
         GetFullPathNameW(firstParam, ARRAY_SIZE(pathtosearch), pathtosearch, NULL);
         lastSlash = wcsrchr(pathtosearch, '\\');
         if (lastSlash && wcschr(lastSlash, '.') != NULL) extensionsupplied = TRUE;
-        lstrcpyW(stemofsearch, lastSlash+1);
+        if (lastSlash && lstrlenW(lastSlash + 1) >= MAX_PATH) {
+            WINE_WARN("expanded path's final component too long (%u >= MAX_PATH); "
+                      "refusing to avoid buffer overflow in stemofsearch\n",
+                      lstrlenW(lastSlash + 1));
+            return FALSE;
+        }
+        lstrcpyW(stemofsearch, lastSlash ? lastSlash + 1 : pathtosearch);
 
         /* Reduce pathtosearch to a path with trailing '\' to support c:\a.bat and
            c:\windows\a.bat syntax                                                 */
