@@ -444,19 +444,19 @@ static HRESULT create_local_service(REFCLSID rclsid)
         LPWSTR args[1] = { NULL };
 
         /*
-         * FIXME: I'm not really sure how to deal with the service parameters.
-         *        I suspect that the string returned from RegQueryValueExW
-         *        should be split into a number of arguments by spaces.
-         *        It would make more sense if ServiceParams contained a
-         *        REG_MULTI_SZ here, but it's a REG_SZ for the services
-         *        that I'm interested in for the moment.
+         * The AppID key may have a ServiceParameters value containing extra
+         * command-line arguments to pass to StartService. The correct registry
+         * value name is "ServiceParameters" (not "ServiceParams").
+         * The value is a REG_SZ; we pass it as a single argument to StartService.
+         * It would make more sense if it were a REG_MULTI_SZ, but in practice
+         * it is a REG_SZ (e.g. "/comsvc") for the services we care about.
          */
-        r = RegQueryValueExW(hkey, L"ServiceParams", NULL, &type, NULL, &sz);
+        r = RegQueryValueExW(hkey, L"ServiceParameters", NULL, &type, NULL, &sz);
         if (r == ERROR_SUCCESS && type == REG_SZ && sz)
         {
             args[0] = calloc(1, sz);
             num_args++;
-            RegQueryValueExW(hkey, L"ServiceParams", NULL, &type, (LPBYTE)args[0], &sz);
+            RegQueryValueExW(hkey, L"ServiceParameters", NULL, &type, (LPBYTE)args[0], &sz);
         }
         r = start_local_service(buf, num_args, (LPCWSTR *)args);
         if (r != ERROR_SUCCESS)
