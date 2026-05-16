@@ -144,6 +144,54 @@ static BOOL tgt_process_minidump_read(HANDLE hProcess, const void* addr,
             return TRUE;
         }
     }
+    /* Large minidumps (e.g. MiniDumpWithFullMemory) store memory in Memory64ListStream
+     * rather than MemoryListStream.  The stream header lists all ranges and a single
+     * BaseRva pointing to the flat block of memory bytes that follow the descriptors.
+     * Memory for range i starts at BaseRva + sum(DataSize[0..i-1]).
+     */
+    if (MiniDumpReadDumpStream(private_data(dbg_curr_process)->mapping,
+                               Memory64ListStream, NULL, &stream, NULL))
+    {
+        MINIDUMP_MEMORY64_LIST   *mml64 = stream;
+        MINIDUMP_MEMORY_DESCRIPTOR64 *mmd64 = mml64->MemoryRanges;
+        ULONG64                   i, found64 = (ULONG64)-1;
+        ULONG64                   range_offset = mml64->BaseRva; /* file offset of current range's data */
+        ULONG64                   found_range_offset = 0;
+        SIZE_T                    ilen, prev_len = 0;
+
+        for (i = 0; i < mml64->NumberOfMemoryRanges; i++, mmd64++)
+        {
+            if (mmd64->StartOfMemoryRange <= (DWORD_PTR)addr &&
+                (DWORD_PTR)addr < mmd64->StartOfMemoryRange + mmd64->DataSize)
+            {
+                ilen = min(len, (SIZE_T)(mmd64->StartOfMemoryRange + mmd64->DataSize - (DWORD_PTR)addr));
+                if (ilen == len) /* whole range is matched */
+                {
+                    found64 = i;
+                    found_range_offset = range_offset;
+                    prev_len = ilen;
+                    break;
+                }
+                if (found64 == (ULONG64)-1 || ilen > prev_len) /* partial match, keep largest one */
+                {
+                    found64 = i;
+                    found_range_offset = range_offset;
+                    prev_len = ilen;
+                }
+            }
+            range_offset += mmd64->DataSize;
+        }
+        if (found64 != (ULONG64)-1)
+        {
+            mmd64 = &mml64->MemoryRanges[found64];
+            memcpy(buffer,
+                   (char*)private_data(dbg_curr_process)->mapping + found_range_offset +
+                   (DWORD_PTR)addr - mmd64->StartOfMemoryRange,
+                   prev_len);
+            if (rlen) *rlen = prev_len;
+            return TRUE;
+        }
+    }
     /* The memory isn't present in minidump. Try to fetch read-only area from PE image. */
     {
         IMAGEHLP_MODULEW64 im = {.SizeOfStruct = sizeof(im)};
