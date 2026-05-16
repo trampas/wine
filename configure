@@ -690,6 +690,7 @@ SANE_LIBS
 SANE_CFLAGS
 HWLOC_LIBS
 HWLOC_CFLAGS
+GMP_LIBS
 GNUTLS_LIBS
 GNUTLS_CFLAGS
 DBUS_LIBS
@@ -961,6 +962,7 @@ with_gettext
 with_gettextpo
 with_gphoto
 with_gnutls
+with_gmp
 with_gssapi
 with_gstreamer
 with_hwloc
@@ -2613,6 +2615,7 @@ Optional Packages:
   --with-gettextpo        use the GetTextPO library to rebuild po files
   --without-gphoto        do not use gphoto (Digital Camera support)
   --without-gnutls        do not use GnuTLS (schannel support)
+  --without-gmp           do not use GMP (raw-RSA support in bcrypt)
   --without-gssapi        do not use GSSAPI (Kerberos SSP support)
   --without-gstreamer     do not use GStreamer (codecs support)
   --without-hwloc         do not use hwloc (CPU/cache topology detection on
@@ -4460,6 +4463,13 @@ fi
 if test ${with_gnutls+y}
 then :
   withval=$with_gnutls;
+fi
+
+
+# Check whether --with-gmp was given.
+if test ${with_gmp+y}
+then :
+  withval=$with_gmp;
 fi
 
 
@@ -17910,6 +17920,77 @@ esac
 
 fi
 
+if test "x$with_gmp" != "xno"
+then
+    ac_fn_c_check_header_compile "$LINENO" "gmp.h" "ac_cv_header_gmp_h" "$ac_includes_default"
+if test "x$ac_cv_header_gmp_h" = xyes
+then :
+  { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for __gmpz_powm in -lgmp" >&5
+printf %s "checking for __gmpz_powm in -lgmp... " >&6; }
+if test ${ac_cv_lib_gmp___gmpz_powm+y}
+then :
+  printf %s "(cached) " >&6
+else case e in #(
+  e) ac_check_lib_save_LIBS=$LIBS
+LIBS="-lgmp  $LIBS"
+cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+/* Override any GCC internal prototype to avoid an error.
+   Use char because int might match the return type of a GCC
+   builtin and then its argument prototype would still apply.
+   The 'extern "C"' is for builds by C++ compilers;
+   although this is not generally supported in C code supporting it here
+   has little cost and some practical benefit (sr 110532).  */
+#ifdef __cplusplus
+extern "C"
+#endif
+char __gmpz_powm (void);
+int
+main (void)
+{
+return __gmpz_powm ();
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_link "$LINENO"
+then :
+  ac_cv_lib_gmp___gmpz_powm=yes
+else case e in #(
+  e) ac_cv_lib_gmp___gmpz_powm=no ;;
+esac
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam \
+    conftest$ac_exeext conftest.$ac_ext
+LIBS=$ac_check_lib_save_LIBS ;;
+esac
+fi
+{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: $ac_cv_lib_gmp___gmpz_powm" >&5
+printf "%s\n" "$ac_cv_lib_gmp___gmpz_powm" >&6; }
+if test "x$ac_cv_lib_gmp___gmpz_powm" = xyes
+then :
+  GMP_LIBS="-lgmp"
+
+
+printf "%s\n" "#define HAVE_LIBGMP 1" >>confdefs.h
+
+fi
+
+fi
+
+fi
+if test "x$ac_cv_lib_gmp___gmpz_powm" != "xyes"
+then :
+  case "x$with_gmp" in
+  x)   as_fn_append wine_notices "|libgmp ${notice_platform}development files not found, bcrypt BCRYPT_PAD_NONE on RSA keys won't be supported." ;;
+  xno) ;;
+  *)   as_fn_error $? "libgmp ${notice_platform}development files not found, bcrypt BCRYPT_PAD_NONE on RSA keys won't be supported.
+This is an error since --with-gmp was requested." "$LINENO" 5 ;;
+esac
+
+fi
+
 if test "x$with_hwloc" != "xno"
 then
     case $host_os in
@@ -24150,6 +24231,7 @@ wine_fn_config_makefile programs/winebrowser enable_winebrowser
 wine_fn_config_makefile programs/winecfg enable_winecfg
 wine_fn_config_makefile programs/wineconsole enable_wineconsole
 wine_fn_config_makefile programs/winedbg enable_winedbg
+wine_fn_config_makefile programs/winedbg/tests enable_tests
 wine_fn_config_makefile programs/winedevice enable_winedevice
 wine_fn_config_makefile programs/winefile enable_winefile
 wine_fn_config_makefile programs/winemenubuilder enable_winemenubuilder
@@ -25216,6 +25298,7 @@ DBUS_CFLAGS = $DBUS_CFLAGS
 DBUS_LIBS = $DBUS_LIBS
 GNUTLS_CFLAGS = $GNUTLS_CFLAGS
 GNUTLS_LIBS = $GNUTLS_LIBS
+GMP_LIBS = $GMP_LIBS
 HWLOC_CFLAGS = $HWLOC_CFLAGS
 HWLOC_LIBS = $HWLOC_LIBS
 SANE_CFLAGS = $SANE_CFLAGS

@@ -132,6 +132,9 @@
 /* Define to 1 if you have the 'gettextpo' library (-lgettextpo). */
 #undef HAVE_LIBGETTEXTPO
 
+/* Define to 1 if you have libgmp (raw-RSA in bcrypt). */
+#undef HAVE_LIBGMP
+
 /* Define to 1 if you have the 'hwloc' library (-lhwloc). */
 #undef HAVE_LIBHWLOC
 

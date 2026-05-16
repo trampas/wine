@@ -47,6 +47,10 @@
 
 #include "wine/debug.h"
 
+#ifdef HAVE_LIBGMP
+#include <gmp.h>
+#endif
+
 WINE_DEFAULT_DEBUG_CHANNEL(bcrypt);
 WINE_DECLARE_DEBUG_CHANNEL(winediag);
 
@@ -2863,12 +2867,115 @@ static NTSTATUS privkey_set_rsa_oaep_params( gnutls_privkey_t key, gnutls_digest
     return STATUS_SUCCESS;
 }
 
+#ifdef HAVE_LIBGMP
+/* Raw-RSA private-key operation: compute m = c^d mod n.
+ *
+ * Used to implement BCryptDecrypt(..., flags = BCRYPT_PAD_NONE) on RSA keys.
+ * GnuTLS does not expose raw RSA decryption in its public API (every
+ * `gnutls_privkey_decrypt_data*` variant interprets the output as PKCS#1- or
+ * OAEP-padded), so we export the raw key parameters via gnutls and do the
+ * modular exponentiation through libgmp.
+ *
+ * Windows returns the full modulus-byte-sized buffer (including leading
+ * zeros). mpz_export drops leading zeros, so we zero-fill the output buffer
+ * first and right-align the mpz_export result.
+ *
+ * No timing-side-channel concerns: BCRYPT_PAD_NONE is used by callers that
+ * are verifying signatures (a public-information operation), not protecting
+ * a confidential payload. The private exponent is in process memory either
+ * way.
+ */
+static NTSTATUS key_asymmetric_decrypt_raw_rsa( const struct key_asymmetric_decrypt_params *params )
+{
+    gnutls_datum_t m = { 0 }, e = { 0 }, d = { 0 };
+    gnutls_datum_t p = { 0 }, q = { 0 }, u = { 0 }, e1 = { 0 }, e2 = { 0 };
+    NTSTATUS status = STATUS_SUCCESS;
+    mpz_t mp_c, mp_d, mp_n, mp_m;
+    size_t modulus_size, out_size;
+    int ret, mpz_initialized = 0;
+
+    if ((ret = pgnutls_privkey_export_rsa_raw( key_data(params->key)->a.privkey,
+                                               &m, &e, &d, &p, &q, &u, &e1, &e2 )))
+    {
+        pgnutls_perror( ret );
+        return STATUS_INTERNAL_ERROR;
+    }
+
+    modulus_size = m.size;
+    *params->ret_len = modulus_size;
+
+    if (params->input_len != modulus_size)
+    {
+        status = STATUS_INVALID_PARAMETER;
+        goto done;
+    }
+    if (!params->output)
+    {
+        /* caller just wants the size */
+        goto done;
+    }
+    if (params->output_len < modulus_size)
+    {
+        status = STATUS_BUFFER_TOO_SMALL;
+        goto done;
+    }
+
+    mpz_inits( mp_c, mp_d, mp_n, mp_m, NULL );
+    mpz_initialized = 1;
+    mpz_import( mp_c, params->input_len, 1, 1, 0, 0, params->input );
+    mpz_import( mp_d, d.size, 1, 1, 0, 0, d.data );
+    mpz_import( mp_n, m.size, 1, 1, 0, 0, m.data );
+
+    if (mpz_cmp( mp_c, mp_n ) >= 0)
+    {
+        status = STATUS_INVALID_PARAMETER;
+        goto done;
+    }
+
+    mpz_powm( mp_m, mp_c, mp_d, mp_n );
+
+    /* Write the plaintext at the start of the buffer, then right-align it.
+     * mpz_export drops leading zeros, so out_size <= modulus_size. */
+    out_size = 0;
+    mpz_export( params->output, &out_size, 1, 1, 0, 0, mp_m );
+    if (out_size > modulus_size)
+    {
+        /* Should be unreachable: m < n implies size(m) <= size(n). */
+        status = STATUS_INTERNAL_ERROR;
+        goto done;
+    }
+    if (out_size < modulus_size)
+    {
+        if (out_size)
+            memmove( params->output + (modulus_size - out_size), params->output, out_size );
+        memset( params->output, 0, modulus_size - out_size );
+    }
+
+done:
+    if (mpz_initialized) mpz_clears( mp_c, mp_d, mp_n, mp_m, NULL );
+    free( m.data ); free( e.data ); free( d.data );
+    free( p.data ); free( q.data ); free( u.data );
+    free( e1.data ); free( e2.data );
+    return status;
+}
+#endif /* HAVE_LIBGMP */
+
 static NTSTATUS key_asymmetric_decrypt( void *args )
 {
     const struct key_asymmetric_decrypt_params *params = args;
     gnutls_datum_t e, d = { 0 };
     NTSTATUS status = STATUS_SUCCESS;
     int ret;
+
+    if (params->key->alg_id == ALG_ID_RSA && (params->flags & BCRYPT_PAD_NONE))
+    {
+#ifdef HAVE_LIBGMP
+        return key_asymmetric_decrypt_raw_rsa( params );
+#else
+        FIXME( "BCRYPT_PAD_NONE not supported (build without libgmp)\n" );
+        return STATUS_NOT_IMPLEMENTED;
+#endif
+    }
 
     if (params->key->alg_id == ALG_ID_RSA && (params->flags & BCRYPT_PAD_OAEP))
     {

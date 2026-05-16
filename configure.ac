@@ -39,6 +39,7 @@ AC_ARG_WITH(gettextpo, AS_HELP_STRING([--with-gettextpo],[use the GetTextPO libr
             [if test "x$withval" = "xno"; then ac_cv_header_gettext_po_h=no; fi])
 AC_ARG_WITH(gphoto,    AS_HELP_STRING([--without-gphoto],[do not use gphoto (Digital Camera support)]))
 AC_ARG_WITH(gnutls,    AS_HELP_STRING([--without-gnutls],[do not use GnuTLS (schannel support)]))
+AC_ARG_WITH(gmp,       AS_HELP_STRING([--without-gmp],[do not use GMP (raw-RSA support in bcrypt)]))
 AC_ARG_WITH(gssapi,    AS_HELP_STRING([--without-gssapi],[do not use GSSAPI (Kerberos SSP support)]))
 AC_ARG_WITH(gstreamer, AS_HELP_STRING([--without-gstreamer],[do not use GStreamer (codecs support)]))
 AC_ARG_WITH(hwloc,     AS_HELP_STRING([--without-hwloc],[do not use hwloc (CPU/cache topology detection on FreeBSD)]))
@@ -1554,6 +1555,22 @@ then
 fi
 WINE_WARNING_WITH(gnutls,[test "x$ac_cv_lib_soname_gnutls" = "x"],
                  [libgnutls ${notice_platform}development files not found, no schannel support.])
+
+dnl **** Check for libgmp ****
+dnl Used by dlls/bcrypt to implement BCryptDecrypt with BCRYPT_PAD_NONE (raw
+dnl RSA private-key operation, m = c^d mod n). GnuTLS does not expose this in
+dnl its public API, so we drop down to libgmp's modular exponentiation when
+dnl libgmp is available. libgmp is a transitive runtime dependency of GnuTLS
+dnl on every Linux distro, so this rarely needs to be installed separately.
+if test "x$with_gmp" != "xno"
+then
+    AC_CHECK_HEADER([gmp.h],
+        [AC_CHECK_LIB(gmp,__gmpz_powm,
+            [AC_SUBST(GMP_LIBS,"-lgmp")
+             AC_DEFINE(HAVE_LIBGMP, 1, [Define to 1 if you have libgmp (raw-RSA in bcrypt).])])])
+fi
+WINE_NOTICE_WITH(gmp,[test "x$ac_cv_lib_gmp___gmpz_powm" != "xyes"],
+                 [libgmp ${notice_platform}development files not found, bcrypt BCRYPT_PAD_NONE on RSA keys won't be supported.])
 
 dnl **** Check for hwloc ***
 if test "x$with_hwloc" != "xno"
