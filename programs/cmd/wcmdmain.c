@@ -2020,12 +2020,35 @@ static RETURN_CODE search_command(WCHAR *command, struct search_command *sc, BOO
     }
     else
     {
+        const WCHAR *stem_src;
+
+        /* Match the length guard of the if-branch above so that long inputs
+         * containing '/', '\\' or ':' (including URLs that get passed to
+         * "cmd /c <url>") cannot overflow stemofsearch[MAX_PATH] below.
+         * Without this, the wcscpy at the end of this branch silently
+         * corrupted the stack — or in 64-bit builds segfaulted cmd entirely.
+         * Mirrors the equivalent fix in programs/start/start.c::search_path. */
+        if (wcslen(firstParam) >= MAX_PATH)
+        {
+            WCMD_output_asis_stderr(WCMD_LoadMessage(WCMD_LINETOOLONG));
+            return ERROR_INVALID_FUNCTION;
+        }
+
         /* Convert eg. ..\fred to include a directory by removing file part */
         if (!WCMD_get_fullpath(firstParam, ARRAY_SIZE(pathtosearch), pathtosearch, NULL))
             return ERROR_INVALID_FUNCTION;
         lastSlash = wcsrchr(pathtosearch, L'\\');
         sc->has_extension = wcschr(lastSlash ? lastSlash + 1 : firstParam, L'.') != NULL;
-        wcscpy(stemofsearch, lastSlash ? lastSlash + 1 : firstParam);
+        stem_src = lastSlash ? lastSlash + 1 : firstParam;
+        /* Belt-and-suspenders: WCMD_get_fullpath could have expanded a short
+         * relative path into something whose final component is longer than
+         * MAX_PATH. Refuse rather than overflow. */
+        if (wcslen(stem_src) >= MAX_PATH)
+        {
+            WCMD_output_asis_stderr(WCMD_LoadMessage(WCMD_LINETOOLONG));
+            return ERROR_INVALID_FUNCTION;
+        }
+        wcscpy(stemofsearch, stem_src);
 
         /* Reduce pathtosearch to a path with trailing '\' to support c:\a.bat and
            c:\windows\a.bat syntax                                                 */
