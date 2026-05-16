@@ -524,6 +524,53 @@ static int cmd_available(void)
     return FALSE;
 }
 
+/* Regression test for a buffer-overflow in search_command()
+ * (programs/cmd/wcmdmain.c).
+ *
+ * If the first parameter to a command contains '/', '\\' or ':' and is
+ * longer than MAX_PATH-1, the else-branch of the path-search code used
+ * to call wcscpy(stemofsearch, lastSlash ? lastSlash + 1 : firstParam)
+ * where stemofsearch was a WCHAR[MAX_PATH] stack array. Long path-like
+ * arguments — including URLs passed to "cmd /c <url>" via ShellExecute —
+ * overflowed that buffer, silently corrupted the stack on 32-bit builds
+ * and segfaulted cmd on 64-bit builds.
+ *
+ * The fix mirrors the existing length check in the no-separator branch:
+ * print "input line is too long" to stderr and return ERROR_INVALID_FUNCTION
+ * so the caller can handle the failure gracefully. The same pattern was
+ * fixed in programs/start/start.c::search_path. */
+static void test_long_path_no_crash(void)
+{
+    char cmdline[1024];
+    STARTUPINFOA si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    DWORD exit_code = 0xFFFFFFFF;
+    size_t i;
+
+    /* Build "cmd /c c:\<500 x's>" — a path-shaped argument well over MAX_PATH. */
+    strcpy(cmdline, "cmd /c c:\\");
+    for (i = strlen(cmdline); i < 600; i++)
+        cmdline[i] = 'x';
+    cmdline[i] = 0;
+
+    ok(CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                      NULL, NULL, &si, &pi),
+       "CreateProcessA failed: %lu\n", GetLastError());
+    if (WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0)
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+    else
+        TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+
+    /* The single thing we care about: cmd MUST NOT segfault. The command
+     * itself is allowed to fail (no such file), but exit code should be a
+     * normal cmd error code, not STATUS_ACCESS_VIOLATION. */
+    ok(exit_code != STATUS_ACCESS_VIOLATION,
+       "cmd crashed (STATUS_ACCESS_VIOLATION) on long path argument — "
+       "search_command() buffer overflow regression\n");
+}
+
 START_TEST(batch)
 {
     int argc;
@@ -533,6 +580,8 @@ START_TEST(batch)
         win_skip("cmd not installed, skipping cmd tests\n");
         return;
     }
+
+    test_long_path_no_crash();
 
     workdir_len = GetCurrentDirectoryA(sizeof(workdir), workdir);
     drive[0] = workdir[0];
