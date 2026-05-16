@@ -83,7 +83,8 @@ static const unsigned int net_wm_state_atoms[NB_NET_WM_STATES] =
     XATOM__NET_WM_STATE_ABOVE,
     XATOM__NET_WM_STATE_MAXIMIZED_VERT,
     XATOM__NET_WM_STATE_SKIP_PAGER,
-    XATOM__NET_WM_STATE_SKIP_TASKBAR
+    XATOM__NET_WM_STATE_SKIP_TASKBAR,
+    XATOM__NET_WM_STATE_MODAL
 };
 
 #define SWP_AGG_NOPOSCHANGE (SWP_NOSIZE | SWP_NOMOVE | SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE | SWP_NOZORDER)
@@ -1111,8 +1112,27 @@ static void set_style_hints( struct x11drv_win_data *data, DWORD style, DWORD ex
 
     if (owner)
     {
-        owner = NtUserGetAncestor( owner, GA_ROOT );
-        owner_win = X11DRV_get_whole_window( owner );
+        /* Pick the X11 window to anchor WM_TRANSIENT_FOR to. The traditional
+         * choice is the GA_ROOT ancestor of the Win32 owner, but some Delphi-
+         * based applications (notably Altium Designer) keep a tiny hidden
+         * 1×1 "session" window at the root of the owner chain — pinning the
+         * dialog there leaves modal children orphaned in the WM's eyes, so
+         * when the user activates the main visible window from the taskbar
+         * the modal dialog stays buried. Prefer the immediate owner when it
+         * has its own top-level X11 window distinct from the root owner's. */
+        HWND root_owner = NtUserGetAncestor( owner, GA_ROOT );
+        Window immediate_win = X11DRV_get_whole_window( owner );
+        Window root_win = X11DRV_get_whole_window( root_owner );
+
+        if (immediate_win && root_win && immediate_win != root_win)
+        {
+            owner_win = immediate_win;
+        }
+        else
+        {
+            owner = root_owner;
+            owner_win = root_win;
+        }
     }
 
     if (owner_win)
@@ -1509,6 +1529,42 @@ static void update_net_wm_states( struct x11drv_win_data *data )
             new_state |= (1 << NET_WM_STATE_SKIP_TASKBAR) | (1 << NET_WM_STATE_SKIP_PAGER) | (1 << KDE_NET_WM_STATE_SKIP_SWITCHER);
         else if (!(ex_style & WS_EX_APPWINDOW) && NtUserGetWindowRelative( data->hwnd, GW_OWNER ))
             new_state |= (1 << NET_WM_STATE_SKIP_TASKBAR);
+    }
+
+    /* Mark window as modal when its owner is disabled — the standard Win32
+     * convention for modal dialogs (DialogBox / MessageBox disable the
+     * parent for the duration of the dialog). Without _NET_WM_STATE_MODAL
+     * modern X11 window managers (Mutter, KWin, Sway) let the user move
+     * the dialog behind its parent, where it stays alive but invisible —
+     * the parent then beeps on every input because the modal grab is still
+     * held by the hidden dialog. Setting this hint tells the WM to keep
+     * the dialog stacked above its parent and to deny input focus to the
+     * parent while the dialog exists. */
+    {
+        HWND owner = NtUserGetWindowRelative( data->hwnd, GW_OWNER );
+        if (owner && (NtUserGetWindowLongW( owner, GWL_STYLE ) & WS_DISABLED))
+        {
+            new_state |= (1 << NET_WM_STATE_MODAL);
+
+            /* Additionally promote the dialog to ABOVE when its anchor
+             * (WM_TRANSIENT_FOR target) is too small to be a useful window
+             * from the WM's perspective. Some Delphi-based applications
+             * (Altium Designer is the canonical example) keep a 1×1 hidden
+             * "session" window at the top of the owner chain and root all
+             * their dialogs to it; pointing WM_TRANSIENT_FOR at that window
+             * leaves the dialog orphaned in the WM's stacking model — when
+             * the user activates the main visible window from the taskbar,
+             * the modal child is left buried somewhere with no clean way
+             * to surface it. Pinning ABOVE is a pragmatic workaround: the
+             * dialog stays visible above other apps until dismissed. */
+            {
+                HWND root_owner = NtUserGetAncestor( owner, GA_ROOT );
+                RECT r = { 0 };
+                NtUserGetWindowRect( root_owner, &r, NtUserGetWinMonitorDpi( root_owner, MDT_RAW_DPI ) );
+                if (r.right - r.left <= 16 || r.bottom - r.top <= 16)
+                    new_state |= (1 << NET_WM_STATE_ABOVE);
+            }
+        }
     }
 
     window_set_net_wm_state( data, new_state );
