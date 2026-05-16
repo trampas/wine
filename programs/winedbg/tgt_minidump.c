@@ -490,7 +490,7 @@ static enum dbg_start minidump_do_reload(struct tgt_process_minidump_data* data)
             )
         {
             dbg_printf("Cannot reload this minidump because of incompatible/unsupported machine %x\n", machine);
-            return FALSE;
+            return start_error_init;
         }
     }
 
