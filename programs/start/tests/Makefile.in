@@ -1,0 +1,5 @@
+TESTDLL   = start.exe
+IMPORTS   = advapi32
+
+SOURCES = \
+	start.c
