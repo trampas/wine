@@ -22187,6 +22187,139 @@ static void test_stencil_separate(void)
     release_test_context(&test_context);
 }
 
+/* Regression: wined3d Vulkan backend ignored the stencil-NOT_EQUAL test
+ * during an alpha-blend pass, writing the mask colour over stencilled-off
+ * (pad) pixels.  Pattern is: pass-1 stencil-write (no colour), pass-2
+ * alpha-blend with StencilFunc=NOT_EQUAL — used by Altium's 3D solder-mask
+ * renderer. */
+static void test_stencil_alpha_blend_mask(void)
+{
+    struct d3d11_test_context test_context;
+    ID3D11DepthStencilState *ds_write, *ds_test;
+    ID3D11BlendState *no_write_blend, *src_alpha_blend;
+    D3D11_DEPTH_STENCIL_DESC ds_desc;
+    ID3D11DepthStencilView *ds_view;
+    D3D11_TEXTURE2D_DESC texture_desc;
+    D3D11_BLEND_DESC blend_desc;
+    ID3D11DeviceContext *context;
+    ID3D11Texture2D *ds_texture;
+    ID3D11Device *device;
+    DWORD color;
+    HRESULT hr;
+
+    /* pad quad: NDC [-0.5, 0.5] maps to pixels [160,480] x [120,360]
+     * in the default 640x480 viewport */
+    static const struct vec3 pad_quad[] =
+    {
+        {-0.5f, -0.5f, 0.0f},
+        {-0.5f,  0.5f, 0.0f},
+        { 0.5f, -0.5f, 0.0f},
+        { 0.5f,  0.5f, 0.0f},
+    };
+    static const float white[] = {1.0f, 1.0f, 1.0f, 1.0f};
+    /* semi-transparent green solder mask (R=0, G=1, B=0, A=0.5) */
+    static const struct vec4 mask_colour = {0.0f, 1.0f, 0.0f, 0.5f};
+
+    if (!init_test_context(&test_context, NULL))
+        return;
+
+    device = test_context.device;
+    context = test_context.immediate_context;
+
+    texture_desc.Width = 640;
+    texture_desc.Height = 480;
+    texture_desc.MipLevels = 1;
+    texture_desc.ArraySize = 1;
+    texture_desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    texture_desc.SampleDesc.Count = 1;
+    texture_desc.SampleDesc.Quality = 0;
+    texture_desc.Usage = D3D11_USAGE_DEFAULT;
+    texture_desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    texture_desc.CPUAccessFlags = 0;
+    texture_desc.MiscFlags = 0;
+    hr = ID3D11Device_CreateTexture2D(device, &texture_desc, NULL, &ds_texture);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = ID3D11Device_CreateDepthStencilView(device, (ID3D11Resource *)ds_texture, NULL, &ds_view);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    /* pass-1: write stencil=ref wherever drawn, depth off */
+    memset(&ds_desc, 0, sizeof(ds_desc));
+    ds_desc.DepthEnable = FALSE;
+    ds_desc.StencilEnable = TRUE;
+    ds_desc.StencilReadMask = 0xff;
+    ds_desc.StencilWriteMask = 0xff;
+    ds_desc.FrontFace.StencilFailOp = D3D11_STENCIL_OP_KEEP;
+    ds_desc.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
+    ds_desc.FrontFace.StencilPassOp = D3D11_STENCIL_OP_REPLACE;
+    ds_desc.FrontFace.StencilFunc = D3D11_COMPARISON_ALWAYS;
+    ds_desc.BackFace = ds_desc.FrontFace;
+    hr = ID3D11Device_CreateDepthStencilState(device, &ds_desc, &ds_write);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    /* pass-2: draw only where stencil != ref (outside the pad area) */
+    ds_desc.FrontFace.StencilPassOp = D3D11_STENCIL_OP_KEEP;
+    ds_desc.FrontFace.StencilFunc = D3D11_COMPARISON_NOT_EQUAL;
+    ds_desc.BackFace = ds_desc.FrontFace;
+    hr = ID3D11Device_CreateDepthStencilState(device, &ds_desc, &ds_test);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    /* pass-1 blend: suppress all colour writes */
+    memset(&blend_desc, 0, sizeof(blend_desc));
+    blend_desc.RenderTarget[0].RenderTargetWriteMask = 0;
+    hr = ID3D11Device_CreateBlendState(device, &blend_desc, &no_write_blend);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    /* pass-2 blend: SRC_ALPHA / INV_SRC_ALPHA over all channels */
+    blend_desc.RenderTarget[0].BlendEnable = TRUE;
+    blend_desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    blend_desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    blend_desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    blend_desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_SRC_ALPHA;
+    blend_desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    blend_desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    blend_desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    hr = ID3D11Device_CreateBlendState(device, &blend_desc, &src_alpha_blend);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    ID3D11DeviceContext_OMSetRenderTargets(context, 1, &test_context.backbuffer_rtv, ds_view);
+    ID3D11DeviceContext_ClearRenderTargetView(context, test_context.backbuffer_rtv, white);
+    ID3D11DeviceContext_ClearDepthStencilView(context, ds_view, D3D11_CLEAR_STENCIL, 1.0f, 0);
+
+    /* pass 1: stamp stencil=1 onto the centre pad region, no colour output */
+    /* test_context.vb is NULL after init; replace with pad-quad vertex buffer */
+    test_context.vb = create_buffer(device, D3D11_BIND_VERTEX_BUFFER, sizeof(pad_quad), pad_quad);
+    ID3D11DeviceContext_OMSetDepthStencilState(context, ds_write, 1);
+    ID3D11DeviceContext_OMSetBlendState(context, no_write_blend, NULL, D3D11_DEFAULT_SAMPLE_MASK);
+    draw_color_quad(&test_context, &mask_colour);
+
+    /* pass 2: alpha-blend the mask over the full screen; stencil NOT_EQUAL
+     * must skip the pad area (stencil=1) and blend only the border (stencil=0) */
+    ID3D11Buffer_Release(test_context.vb);
+    test_context.vb = NULL; /* cleared so draw_quad recreates full-screen quad */
+    ID3D11DeviceContext_OMSetDepthStencilState(context, ds_test, 1);
+    ID3D11DeviceContext_OMSetBlendState(context, src_alpha_blend, NULL, D3D11_DEFAULT_SAMPLE_MASK);
+    draw_color_quad(&test_context, &mask_colour);
+
+    /* Border pixel (stencil=0, mask drawn): white blended with 50% green.
+     * R=0x80, G=0xff, B=0x80, A=0xbf → DWORD 0xbf80ff80. */
+    color = get_texture_color(test_context.backbuffer, 10, 10);
+    ok(compare_color(color, 0xbf80ff80, 2),
+            "Expected blended mask colour at border pixel, got 0x%08lx.\n", color);
+
+    /* Pad pixel (stencil=1, mask skipped): must keep background white. */
+    color = get_texture_color(test_context.backbuffer, 320, 240);
+    ok(compare_color(color, 0xffffffff, 2),
+            "Expected background colour at pad pixel (stencil excluded), got 0x%08lx.\n", color);
+
+    ID3D11BlendState_Release(src_alpha_blend);
+    ID3D11BlendState_Release(no_write_blend);
+    ID3D11DepthStencilState_Release(ds_test);
+    ID3D11DepthStencilState_Release(ds_write);
+    ID3D11DepthStencilView_Release(ds_view);
+    ID3D11Texture2D_Release(ds_texture);
+    release_test_context(&test_context);
+}
+
 static void test_uav_load(void)
 {
     struct shader
@@ -37658,6 +37791,7 @@ START_TEST(d3d11)
     queue_test(test_shader_input_registers_limits);
     queue_test(test_unbind_shader_resource_view);
     queue_test(test_stencil_separate);
+    queue_test(test_stencil_alpha_blend_mask);
     queue_test(test_uav_load);
     queue_test(test_cs_uav_store);
     queue_test(test_uav_store_immediate_constant);
