@@ -4761,7 +4761,12 @@ static BOOL HTTP_ParseDate(LPCWSTR value, FILETIME *ft)
 {
     BOOL ret;
 
-    if (!wcscmp(value, L"0"))
+    /* RFC 7234 §5.3: caches must interpret "invalid date formats, especially
+     * the value '0'", as a time in the past (i.e. already expired). Accept the
+     * stronger common-on-the-wild form "-1" the same way -- Microsoft IIS and
+     * many CDNs send "Expires: -1" to mean "do not cache" without using the
+     * Cache-Control header. Without this, every such response logs an ERR. */
+    if (!wcscmp(value, L"0") || !wcscmp(value, L"-1"))
     {
         ft->dwLowDateTime = ft->dwHighDateTime = 0;
         ret = TRUE;

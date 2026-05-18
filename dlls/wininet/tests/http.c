@@ -2848,6 +2848,14 @@ static DWORD CALLBACK server_thread(LPVOID param)
             static const char no_cache_response[] = "HTTP/1.1 200 OK\r\nCache-Control: junk, \t No-StOrE\r\n\r\nsome content";
             send(c, no_cache_response, sizeof(no_cache_response)-1, 0);
         }
+        if (strstr(buffer, "GET /test_expires_negative_one"))
+        {
+            /* Microsoft IIS / many CDNs send "Expires: -1" to mean
+             * "already expired". HTTP_ParseDate must accept it like "0". */
+            static const char expires_neg_one[] =
+                "HTTP/1.1 200 OK\r\nExpires: -1\r\nContent-Length: 12\r\n\r\nsome content";
+            send(c, expires_neg_one, sizeof(expires_neg_one)-1, 0);
+        }
         if (strstr(buffer, "GET /test_cache_gzip"))
         {
             static const char gzip_response[] = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Type: text/html\r\n\r\n"
@@ -4227,6 +4235,47 @@ static void test_no_cache(int port)
 
     ret = DeleteUrlCacheEntryA(cache_url);
     ok(!ret && GetLastError()==ERROR_FILE_NOT_FOUND, "cache entry should not exist\n");
+
+    InternetCloseHandle(con);
+    InternetCloseHandle(ses);
+}
+
+static void test_expires_negative_one(int port)
+{
+    /* Regression test for HTTP_ParseDate parsing of "Expires: -1".
+     * Without the fix, the server's Expires header (-1) failed to parse
+     * and logged ERR:wininet:HTTP_ParseDate unexpected date format L"-1".
+     * The request itself succeeded, but the cache entry got no explicit
+     * expiry and the ERR noise polluted application logs. */
+    static const char url[] = "/test_expires_negative_one";
+    static const char url_fmt[] = "http://localhost:%d%s";
+
+    char cache_url[256], buf[256];
+    HINTERNET ses, con, req;
+    DWORD read, size;
+    BOOL ret;
+
+    trace("Testing Expires: -1 header parsing\n");
+
+    ses = InternetOpenA("winetest", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
+    ok(ses != NULL, "InternetOpen failed with error %lu\n", GetLastError());
+
+    con = InternetConnectA(ses, "localhost", port, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    ok(con != NULL, "InternetConnect failed with error %lu\n", GetLastError());
+
+    req = HttpOpenRequestA(con, NULL, url, NULL, NULL, NULL, 0, 0);
+    ok(req != NULL, "HttpOpenRequest failed\n");
+
+    sprintf(cache_url, url_fmt, port, url);
+    DeleteUrlCacheEntryA(cache_url);
+
+    ret = HttpSendRequestA(req, NULL, 0, NULL, 0);
+    ok(ret, "HttpSendRequest failed with error %lu\n", GetLastError());
+    size = 0;
+    while (InternetReadFile(req, buf, sizeof(buf), &read) && read)
+        size += read;
+    ok(size == 12, "read %ld bytes of data\n", size);
+    InternetCloseHandle(req);
 
     InternetCloseHandle(con);
     InternetCloseHandle(ses);
@@ -6948,6 +6997,7 @@ static void test_http_connection(void)
     test_large_header(si.port);
     test_conn_close(si.port);
     test_no_cache(si.port);
+    test_expires_negative_one(si.port);
     test_cache_read_gzipped(si.port);
     test_http_status(si.port);
     test_premature_disconnect(si.port);
