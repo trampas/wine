@@ -3739,9 +3739,18 @@ static void rewrite_url( struct string_buffer *dst, const WCHAR *url, DWORD *fla
                 is_relative = true;
         }
     }
-    else if (scheme_uses_hostname( scheme ) && scheme_char_is_separator( scheme, src[0] )
+    else if (scheme != URL_SCHEME_INVALID && scheme != URL_SCHEME_UNKNOWN
+            && scheme_uses_hostname( scheme ) && scheme_char_is_separator( scheme, src[0] )
             && scheme_char_is_separator( scheme, src[1] ))
     {
+        /* Two-leading-slash form ("//host/path") only declares a hostname when
+         * the URL has a known scheme (e.g. "http://host/path"). Without a scheme
+         * the input is just a path that happens to start with two slashes, and
+         * native Windows / RFC 3986 require collapsing the duplicated leading
+         * slash. The previous code unconditionally treated "//" as scheme-less
+         * protocol-relative URLs and extracted a bogus hostname, which broke
+         * real-world HTTP request paths like "//servicediscovery/foo.asmx"
+         * (Altium 365 IIS returns 404 for the doubled-slash form). */
         append_char( dst, scheme_preserves_backslashes( scheme ) ? src[0] : '/' );
         append_char( dst, scheme_preserves_backslashes( scheme ) ? src[1] : '/' );
         src += 2;
@@ -3767,10 +3776,19 @@ static void rewrite_url( struct string_buffer *dst, const WCHAR *url, DWORD *fla
         {
             /* Special case: an unknown scheme starting with a single slash
              * considers the "root" to be the single slash.
-             * Most other schemes treat it as an empty path segment instead. */
+             * Most other schemes treat it as an empty path segment instead.
+             *
+             * Multiple consecutive leading slashes collapse to one (RFC 3986
+             * path normalization + native Windows behavior). The companion
+             * change to the scheme_uses_hostname check above redirects
+             * scheme-less "//path" inputs to this branch instead of treating
+             * them as protocol-relative URLs. */
             append_char( dst, *src++ );
 
             if (*src == '\\')
+                ++src;
+
+            while (is_slash( *src ))
                 ++src;
         }
         else if (scheme == URL_SCHEME_FILE)

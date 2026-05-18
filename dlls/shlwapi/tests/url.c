@@ -2232,6 +2232,31 @@ static void test_UrlCanonicalizeW(void)
     ok(!wcscmp(szReturnUrl, L"f\xe8ve:/"), "Got URL %s.\n", debugstr_w(szReturnUrl));
     ok(dwSize == wcslen(szReturnUrl), "got size %lu\n", dwSize);
 
+    /* Consecutive leading slashes in a scheme-less path must collapse to one.
+     * Real-world breakage: Altium Designer 26 built HTTP request paths of
+     * the form "//servicediscovery/foo.asmx" which Altium 365's IIS rejected
+     * with 302 -> 404, blocking workspace connection from Altium-on-Wine.
+     * Without the kernelbase/path.c fix, the multiple leading slashes were
+     * passed through verbatim. */
+    dwSize = ARRAY_SIZE(szReturnUrl);
+    hr = UrlCanonicalizeW(L"//foo/bar.asmx", szReturnUrl, &dwSize, URL_ESCAPE_SPACES_ONLY);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(!wcscmp(szReturnUrl, L"/foo/bar.asmx"),
+       "Expected leading // to collapse to /, got %s.\n", debugstr_w(szReturnUrl));
+
+    dwSize = ARRAY_SIZE(szReturnUrl);
+    hr = UrlCanonicalizeW(L"///foo", szReturnUrl, &dwSize, URL_ESCAPE_SPACES_ONLY);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(!wcscmp(szReturnUrl, L"/foo"),
+       "Expected leading /// to collapse to /, got %s.\n", debugstr_w(szReturnUrl));
+
+    /* Single leading slash must NOT be stripped — only consecutive runs collapse. */
+    dwSize = ARRAY_SIZE(szReturnUrl);
+    hr = UrlCanonicalizeW(L"/foo/bar.asmx", szReturnUrl, &dwSize, URL_ESCAPE_SPACES_ONLY);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(!wcscmp(szReturnUrl, L"/foo/bar.asmx"),
+       "Single leading / must be preserved, got %s.\n", debugstr_w(szReturnUrl));
+
     /* check that the characters 1..32 are chopped from the end of the string */
     for (i = 1; i < 65536; i++)
     {
