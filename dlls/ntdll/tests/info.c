@@ -1275,6 +1275,78 @@ static void test_query_logicalproc(void)
     HeapFree(GetProcessHeap(), 0, slpi);
 }
 
+/* SystemNumaProcessorMap (info class 55). Layout of the buffer (undocumented
+ * but consistent across Win 7..11):
+ *   ULONG     HighestNodeNumber;
+ *   ULONG     Reserved;
+ *   ULONGLONG ActiveProcessorsAffinityMask[MAXIMUM_NUMA_NODES];
+ * Caller passes a generous buffer; function returns ret_size = 8 +
+ * (HighestNodeNumber + 1) * 8.
+ *
+ * Real-world trigger: Intel OpenMP (libiomp5md.dll, bundled with many EDA
+ * tools) calls this for NUMA-aware thread placement; failure ends up handing
+ * a malformed topology to user code and may cause unhandled C++ exceptions
+ * deep inside the SDK. */
+static void test_query_numaprocmap(void)
+{
+    /* MAXIMUM_NUMA_NODES is 64 on modern Windows. Use a generously-sized
+     * stack buffer that fits any plausible layout. */
+    BYTE buffer[8 + 64 * 8];
+    ULONG ret_size = 0;
+    NTSTATUS status;
+    struct
+    {
+        ULONG     HighestNodeNumber;
+        ULONG     Reserved;
+        ULONGLONG ActiveProcessorsAffinityMask[64];
+    } *numa = (void *)buffer;
+
+    /* Wine versions before this fix returned STATUS_INVALID_INFO_CLASS for
+     * info class 55. The class is documented (in the wininternls / NtQuery
+     * SystemInformation tables) and present on every supported Windows
+     * version >= Vista, so all real Windows installs return SUCCESS. */
+    memset(buffer, 0xcc, sizeof(buffer));
+    status = pNtQuerySystemInformation(SystemNumaProcessorMap, buffer,
+                                       sizeof(buffer), &ret_size);
+    if (status == STATUS_INVALID_INFO_CLASS)
+    {
+        win_skip("SystemNumaProcessorMap not supported\n");
+        return;
+    }
+    ok(status == STATUS_SUCCESS,
+       "Expected STATUS_SUCCESS, got %08lx\n", status);
+    /* Header (8 bytes) plus at least one node's mask (8 bytes). */
+    ok(ret_size >= 16, "ret_size = %lu (expected >= 16)\n", ret_size);
+    ok((ret_size - 8) % 8 == 0,
+       "ret_size = %lu (expected 8 + multiple of 8)\n", ret_size);
+
+    /* HighestNodeNumber is 0-based, so 0 means "a single NUMA node".
+     * Real systems can have more; the only invariants are: at least one
+     * node, and the number of returned masks matches HighestNodeNumber+1. */
+    ok(numa->HighestNodeNumber < 64,
+       "HighestNodeNumber = %lu (unrealistic)\n", numa->HighestNodeNumber);
+    ok((numa->HighestNodeNumber + 1) * 8 + 8 == ret_size,
+       "ret_size %lu does not match HighestNodeNumber %lu\n",
+       ret_size, numa->HighestNodeNumber);
+
+    /* node[0].mask must be non-zero — at least one processor is in node 0
+     * (otherwise the system has no processors, which is impossible). */
+    ok(numa->ActiveProcessorsAffinityMask[0] != 0,
+       "node[0].ActiveProcessorsAffinityMask = 0 (expected non-zero)\n");
+
+    /* Reserved field is documented to be zero. */
+    ok(numa->Reserved == 0, "Reserved = %lu (expected 0)\n", numa->Reserved);
+
+    /* Buffer-too-small must return STATUS_INFO_LENGTH_MISMATCH and write
+     * nothing (other than possibly ret_size). */
+    ret_size = 0;
+    status = pNtQuerySystemInformation(SystemNumaProcessorMap, buffer, 4,
+                                       &ret_size);
+    ok(status == STATUS_INFO_LENGTH_MISMATCH,
+       "Expected STATUS_INFO_LENGTH_MISMATCH for tiny buffer, got %08lx\n",
+       status);
+}
+
 static void test_query_logicalprocex(void)
 {
     static const char * const names[] = { "Core", "NumaNode", "Cache", "Package", "Group", "Die", "NumaNodeEx", "Module" };
@@ -4409,6 +4481,7 @@ START_TEST(info)
     test_query_kerndebug();
     test_query_regquota();
     test_query_logicalproc();
+    test_query_numaprocmap();
     test_query_logicalprocex();
     test_query_cpusetinfo();
     test_query_firmware();

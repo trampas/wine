@@ -3650,6 +3650,54 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
         break;
     }
 
+    case SystemNumaProcessorMap:  /* 55 */
+    {
+        /* Return a single-NUMA-node topology: all active processors in node 0.
+         * This matches Wine's existing kernelbase GetNumaHighestNodeNumber
+         * semi-stub (which always reports 1 node) and Microsoft's documented
+         * behaviour on non-NUMA / single-socket desktop systems.
+         *
+         * Without this case the default arm returned STATUS_INVALID_INFO_CLASS,
+         * which Intel OpenMP (libiomp5md.dll — shipped with many commercial
+         * apps; in our case Altium Designer's bundled Simbeor signal-integrity
+         * SDK) interprets as "no NUMA info available" and proceeds to feed a
+         * zero/garbage topology into its thread-pool initialiser. A downstream
+         * topology validator then throws std::invalid_argument that the host
+         * app's catch-chain doesn't match -> process dies. See:
+         * <wine-bugzilla-id-here>.
+         *
+         * The returned structure is documented (in undoc form) as
+         * SYSTEM_NUMA_INFORMATION:
+         *   ULONG     HighestNodeNumber;
+         *   ULONG     Reserved;
+         *   ULONGLONG ActiveProcessorsAffinityMask[MAXIMUM_NUMA_NODES];
+         * Caller passes a generous buffer; we only fill (HighestNodeNumber+1)
+         * entries of the mask array and report ret_size accordingly.
+         */
+        struct
+        {
+            ULONG     HighestNodeNumber;
+            ULONG     Reserved;
+            ULONGLONG ActiveProcessorsAffinityMask[64]; /* MAXIMUM_NUMA_NODES */
+        } *numa = info;
+
+        len = offsetof(typeof(*numa), ActiveProcessorsAffinityMask) + sizeof(ULONGLONG);
+        if (size >= len)
+        {
+            unsigned int n = peb->NumberOfProcessors;
+            ULONGLONG mask;
+            if (n >= 64) mask = ~(ULONGLONG)0;
+            else if (n == 0) mask = 0;
+            else mask = ((ULONGLONG)1 << n) - 1;
+
+            numa->HighestNodeNumber = 0;
+            numa->Reserved = 0;
+            numa->ActiveProcessorsAffinityMask[0] = mask;
+        }
+        else ret = STATUS_INFO_LENGTH_MISMATCH;
+        break;
+    }
+
     case SystemExtendedProcessInformation:  /* 57 */
         ret = get_system_process_info( class, info, size, &len );
         break;
