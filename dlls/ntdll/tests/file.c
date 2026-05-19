@@ -7365,6 +7365,129 @@ static void test_file_map_large_size(void)
     DeleteFileA(source);
 }
 
+/* -----------------------------------------------------------------------
+ * test_nt_path_resolution_cache
+ *
+ * Verifies that NtQueryAttributesFile returns consistent, correct results
+ * across many repeated calls to the same path, and that the result
+ * reflects filesystem mutations (create / delete) immediately.
+ *
+ * On Wine this exercises the NT-path-to-Unix-path translation cache
+ * introduced in ntdll: cached results must be invalidated whenever the
+ * underlying file is created or deleted so that callers never observe a
+ * stale answer.
+ *
+ * A secondary timing check documents the expected performance benefit:
+ * 1 000 lookups of a non-existent path should complete in well under
+ * five seconds even on slow hardware once the cache is in place.
+ * ----------------------------------------------------------------------- */
+static void test_nt_path_resolution_cache(void)
+{
+    WCHAR tmp_dir[MAX_PATH], path[MAX_PATH + 32];
+    UNICODE_STRING nameW;
+    OBJECT_ATTRIBUTES attr;
+    FILE_BASIC_INFORMATION info;
+    IO_STATUS_BLOCK io;
+    HANDLE handle;
+    NTSTATUS status;
+    DWORD start_ms, elapsed_ms;
+    int i;
+
+    if (!pNtQueryAttributesFile || !pNtCreateFile || !pNtDeleteFile)
+    {
+        skip("NtQueryAttributesFile / NtCreateFile / NtDeleteFile not available\n");
+        return;
+    }
+
+    if (!GetTempPathW( ARRAY_SIZE(tmp_dir), tmp_dir ))
+    {
+        skip("GetTempPath failed %lu\n", GetLastError());
+        return;
+    }
+
+    /* Build a path that is guaranteed not to exist */
+    wcscpy( path, tmp_dir );
+    wcscat( path, L"wine_path_cache_test_nonexistent_2f4a9b.tmp" );
+
+    /* Make sure it really does not exist */
+    DeleteFileW( path );
+
+    pRtlDosPathNameToNtPathName_U( path, &nameW, NULL, NULL );
+    InitializeObjectAttributes( &attr, &nameW, OBJ_CASE_INSENSITIVE, 0, NULL );
+
+    /* --- Part 1: repeated NOT-FOUND lookups are stable --- */
+
+    start_ms = GetTickCount();
+    for (i = 0; i < 1000; i++)
+    {
+        status = pNtQueryAttributesFile( &attr, &info );
+        ok( status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_NO_SUCH_FILE,
+            "lookup %d: expected NOT_FOUND, got %#lx\n", i, status );
+    }
+    elapsed_ms = GetTickCount() - start_ms;
+    trace( "1000 lookups of non-existent path: %lu ms\n", elapsed_ms );
+    /* Generous threshold: even without a cache, 5 s for 1 000 NT lookups
+     * is extremely slow.  This will fail on unpatched Wine if the
+     * per-lookup cost is dominated by repeated directory scans.        */
+    ok( elapsed_ms < 5000, "1000 NtQueryAttributesFile calls took %lu ms (expected < 5000 ms)\n",
+        elapsed_ms );
+
+    /* --- Part 2: create the file — cache must be invalidated --- */
+
+    status = pNtCreateFile( &handle, GENERIC_WRITE | SYNCHRONIZE, &attr, &io,
+                            NULL, FILE_ATTRIBUTE_NORMAL, 0, FILE_CREATE,
+                            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                            NULL, 0 );
+    ok( status == STATUS_SUCCESS, "NtCreateFile failed %#lx\n", status );
+    if (status)
+    {
+        pRtlFreeUnicodeString( &nameW );
+        return;
+    }
+    NtClose( handle );
+
+    /* Now the file exists: query must return SUCCESS */
+    status = pNtQueryAttributesFile( &attr, &info );
+    ok( status == STATUS_SUCCESS,
+        "after create: expected STATUS_SUCCESS, got %#lx (cache not invalidated?)\n", status );
+
+    /* --- Part 3: delete the file — cache must be invalidated again --- */
+
+    status = pNtDeleteFile( &attr );
+    ok( status == STATUS_SUCCESS, "NtDeleteFile failed %#lx\n", status );
+
+    status = pNtQueryAttributesFile( &attr, &info );
+    ok( status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_NO_SUCH_FILE,
+        "after delete: expected NOT_FOUND, got %#lx (stale cache entry?)\n", status );
+
+    /* --- Part 4: repeated existing-file lookups are stable (create again) --- */
+
+    status = pNtCreateFile( &handle, GENERIC_WRITE | SYNCHRONIZE, &attr, &io,
+                            NULL, FILE_ATTRIBUTE_NORMAL, 0, FILE_CREATE,
+                            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                            NULL, 0 );
+    ok( status == STATUS_SUCCESS, "NtCreateFile (2nd) failed %#lx\n", status );
+    if (status == STATUS_SUCCESS)
+    {
+        NtClose( handle );
+        start_ms = GetTickCount();
+        for (i = 0; i < 1000; i++)
+        {
+            status = pNtQueryAttributesFile( &attr, &info );
+            ok( status == STATUS_SUCCESS,
+                "existing lookup %d: expected SUCCESS, got %#lx\n", i, status );
+        }
+        elapsed_ms = GetTickCount() - start_ms;
+        trace( "1000 lookups of existing path: %lu ms\n", elapsed_ms );
+        ok( elapsed_ms < 5000, "1000 NtQueryAttributesFile (existing) took %lu ms\n",
+            elapsed_ms );
+
+        pNtDeleteFile( &attr );
+    }
+
+    pRtlFreeUnicodeString( &nameW );
+}
+
 START_TEST(file)
 {
     HMODULE hkernel32 = GetModuleHandleA("kernel32.dll");
@@ -7446,4 +7569,5 @@ START_TEST(file)
     test_mailslot_name();
     test_reparse_points();
     test_file_map_large_size();
+    test_nt_path_resolution_cache();
 }
