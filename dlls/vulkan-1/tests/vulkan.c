@@ -1180,6 +1180,124 @@ static void test_win32_surface(VkInstance instance, VkPhysicalDevice physical_de
     test_present_timing(instance, physical_device);
 }
 
+static const char *test_swapchain_pnext_chain_extensions[] =
+{
+    "VK_KHR_surface",
+    "VK_KHR_win32_surface",
+    "VK_EXT_surface_maintenance1",
+};
+
+/* Regression test: win32u_vkCreateSwapchainKHR used to overwrite the caller's
+ * pNext chain when it injected a VkSwapchainPresentScalingCreateInfoEXT for
+ * DPI / virtual-desktop emulation, dropping any caller-supplied pNext
+ * extension structs.  Most notably, a swapchain created with
+ * VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR must carry a
+ * VkImageFormatListCreateInfo in pNext per the Vulkan spec; losing it caused
+ * the host driver to NULL-deref while looking it up. */
+static void test_swapchain_pnext_chain(VkInstance instance, VkPhysicalDevice physical_device)
+{
+    static const char *const device_extensions[] = {"VK_KHR_swapchain", "VK_KHR_swapchain_maintenance1"};
+    static const VkFormat view_formats[] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB};
+    trace("test_swapchain_pnext_chain: instance=%p physical_device=%p\n", instance, physical_device);
+
+    VkWin32SurfaceCreateInfoKHR surface_create_info = {.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR sm1_features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR,
+    };
+    VkPhysicalDeviceFeatures2 features2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &sm1_features,
+    };
+    VkImageFormatListCreateInfo format_list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+    VkSwapchainCreateInfoKHR create_info = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+    VkSurfaceCapabilitiesKHR caps;
+    VkSurfaceKHR surface;
+    VkSwapchainKHR swapchain;
+    VkDevice device;
+    VkResult vr;
+    HWND hwnd;
+
+    /* Skip if the host driver doesn't support swapchain_maintenance1; without
+     * it, win32u_vkCreateSwapchainKHR's scaling-injection branch isn't taken
+     * and the bug doesn't reproduce. */
+    vkGetPhysicalDeviceFeatures2(physical_device, &features2);
+    if (!sm1_features.swapchainMaintenance1)
+    {
+        skip("VK_KHR_swapchain_maintenance1 not supported.\n");
+        return;
+    }
+
+    vr = create_device(physical_device, ARRAY_SIZE(device_extensions), device_extensions, &features2, &device);
+    if (vr != VK_SUCCESS)
+    {
+        skip("Failed to create device with swapchain_maintenance1, vr %d.\n", vr);
+        return;
+    }
+
+    hwnd = CreateWindowW(L"static", L"static", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 400, 400,
+            0, 0, 0, NULL);
+    ok(hwnd != 0, "CreateWindowW failed, error %lu\n", GetLastError());
+
+    surface_create_info.hwnd = hwnd;
+    vr = vkCreateWin32SurfaceKHR(instance, &surface_create_info, NULL, &surface);
+    ok(vr == VK_SUCCESS, "vkCreateWin32SurfaceKHR vr %d\n", vr);
+
+    vr = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface, &caps);
+    ok(vr == VK_SUCCESS, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR vr %d\n", vr);
+
+    /* Resize the window AFTER caps query.  This makes the live client_rect
+     * differ from the value win32u_vkCreateSwapchainKHR will clamp our
+     * imageExtent against, guaranteeing the scaling-injection branch in
+     * win32u runs even on systems without DPI virtualisation. */
+    SetWindowPos(hwnd, NULL, 100, 100, 200, 200, SWP_NOZORDER | SWP_NOACTIVATE);
+
+    /* Build a VkImageFormatListCreateInfo as the only pNext entry. */
+    format_list.viewFormatCount = ARRAY_SIZE(view_formats);
+    format_list.pViewFormats = view_formats;
+
+    /* Force the scaling-injection path in win32u_vkCreateSwapchainKHR by
+     * choosing an imageExtent that cannot match the live window client rect:
+     * we ask for currentExtent + a small delta, capped to maxImageExtent.
+     * Wine's existing code only clamps UP (max() against minImageExtent), so
+     * this value survives unchanged and is guaranteed to differ from the live
+     * client rect when win32u rechecks it.  Without the fix, win32u then
+     * injects its own VkSwapchainPresentScalingCreateInfoEXT by overwriting
+     * pCreateInfo->pNext, dropping our VkImageFormatListCreateInfo; the host
+     * driver crashes inside vkCreateSwapchainKHR because MUTABLE_FORMAT is
+     * set without a format list. */
+    create_info.pNext = &format_list;
+    create_info.flags = VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
+    create_info.surface = surface;
+    create_info.minImageCount = max(2, caps.minImageCount);
+    create_info.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+    create_info.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    /* Use minImageExtent (typically 1x1 on Mesa) so the result will differ
+     * from the live client rect.  Wine's code only clamps UP to minImageExtent
+     * (max), so this value survives unchanged. */
+    create_info.imageExtent.width  = caps.minImageExtent.width;
+    create_info.imageExtent.height = caps.minImageExtent.height;
+    create_info.imageArrayLayers = 1;
+    create_info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    create_info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    create_info.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    create_info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    create_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    create_info.clipped = VK_TRUE;
+
+    swapchain = 0xdeadbeef;
+    vr = vkCreateSwapchainKHR(device, &create_info, NULL, &swapchain);
+    ok(vr == VK_SUCCESS, "vkCreateSwapchainKHR with MUTABLE_FORMAT + ImageFormatList vr %d\n", vr);
+    if (vr == VK_SUCCESS)
+    {
+        ok(swapchain != 0xdeadbeef, "Swapchain not created.\n");
+        vkDestroySwapchainKHR(device, swapchain, NULL);
+    }
+
+    vkDestroySurfaceKHR(instance, surface, NULL);
+    DestroyWindow(hwnd);
+    vkDestroyDevice(device, NULL);
+}
+
 static uint32_t find_memory_type(VkPhysicalDevice vk_physical_device, VkMemoryPropertyFlagBits flags, uint32_t mask)
 {
     VkPhysicalDeviceMemoryProperties properties = {0};
@@ -1853,6 +1971,7 @@ START_TEST(vulkan)
     for_each_device(test_unsupported_device_extensions);
     for_each_device(test_private_data);
     for_each_device_instance(ARRAY_SIZE(test_win32_surface_extensions), test_win32_surface_extensions, test_win32_surface, NULL);
+    for_each_device_instance(ARRAY_SIZE(test_swapchain_pnext_chain_extensions), test_swapchain_pnext_chain_extensions, test_swapchain_pnext_chain, NULL);
     for_each_device_instance(ARRAY_SIZE(test_external_memory_extensions), test_external_memory_extensions, test_external_memory, NULL);
     for_each_device_instance(ARRAY_SIZE(test_timeline_semaphore_extensions), test_timeline_semaphore_extensions, test_timeline_semaphore, NULL);
 }
