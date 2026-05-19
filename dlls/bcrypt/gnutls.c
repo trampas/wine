@@ -2901,7 +2901,11 @@ static NTSTATUS key_asymmetric_decrypt_raw_rsa( const struct key_asymmetric_decr
         return STATUS_INTERNAL_ERROR;
     }
 
-    modulus_size = m.size;
+    /* Use the key's declared bitlength as the canonical modulus size.
+     * gnutls_privkey_export_rsa_raw returns DER-encoded bignums which may
+     * include a leading 0x00 byte when the MSB is set; the canonical RSA
+     * block size is always (bitlen / 8) bytes. */
+    modulus_size = (params->key->u.a.bitlen + 7) / 8;
     *params->ret_len = modulus_size;
 
     if (params->input_len != modulus_size)
