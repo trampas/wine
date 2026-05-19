@@ -293,6 +293,19 @@ unsigned int server_call_unlocked( void *req_ptr )
 }
 
 
+/* return non-zero if the request is fire-and-forget (server will not send a reply,
+ * client must not wait for one). Currently restricted to send_message requests that
+ * carry the SEND_MSG_NO_REPLY flag; widen the predicate here if other no-reply
+ * request types are added. */
+static inline int is_no_reply_request( const struct __server_request_info *req )
+{
+    if (req->u.req.request_header.req == REQ_send_message &&
+        (req->u.req.send_message_request.flags & SEND_MSG_NO_REPLY))
+        return 1;
+    return 0;
+}
+
+
 /***********************************************************************
  *           wine_server_call
  *
@@ -300,11 +313,20 @@ unsigned int server_call_unlocked( void *req_ptr )
  */
 unsigned int CDECL wine_server_call( void *req_ptr )
 {
+    struct __server_request_info * const req = req_ptr;
     sigset_t old_set;
     unsigned int ret;
 
     pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
-    ret = server_call_unlocked( req_ptr );
+    if (is_no_reply_request( req ))
+    {
+        struct thread_data *data = get_thread_data();
+        ret = send_request( data->request_fd, req );
+    }
+    else
+    {
+        ret = server_call_unlocked( req_ptr );
+    }
     pthread_sigmask( SIG_SETMASK, &old_set, NULL );
     return ret;
 }
