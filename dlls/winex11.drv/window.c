@@ -930,7 +930,16 @@ static void set_size_hints( struct x11drv_win_data *data, DWORD style )
     {
         if (data->hwnd != NtUserGetDesktopWindow())  /* don't force position of desktop */
         {
-            POINT pt = virtual_screen_to_root( data->rects.visible.left, data->rects.visible.top );
+            /* data->rects is in COORDS_PARENT.  Translate to screen for
+             * child windows; see create_whole_window for the full
+             * rationale. */
+            POINT origin = { 0, 0 };
+            HWND parent = NtUserGetAncestor( data->hwnd, GA_PARENT );
+            POINT pt;
+            if (parent && parent != NtUserGetDesktopWindow())
+                NtUserClientToScreen( parent, &origin );
+            pt = virtual_screen_to_root( data->rects.visible.left + origin.x,
+                                         data->rects.visible.top  + origin.y );
             size_hints->x = pt.x;
             size_hints->y = pt.y;
             size_hints->flags |= PPosition;
