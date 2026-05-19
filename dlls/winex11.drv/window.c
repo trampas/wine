@@ -1468,7 +1468,16 @@ static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL abo
 
     if (old_rect->left != new_rect->left || old_rect->top != new_rect->top)
     {
-        POINT pt = virtual_screen_to_root( new_rect->left, new_rect->top );
+        /* See create_whole_window for why: child-window rects are in
+         * parent-client coords but X11 child-of-root windows take screen
+         * coords. */
+        POINT origin = { 0, 0 };
+        HWND parent = NtUserGetAncestor( data->hwnd, GA_PARENT );
+        POINT pt;
+        if (parent && parent != NtUserGetDesktopWindow())
+            NtUserClientToScreen( parent, &origin );
+        pt = virtual_screen_to_root( new_rect->left + origin.x,
+                                     new_rect->top  + origin.y );
         changes.x = pt.x;
         changes.y = pt.y;
         mask |= CWX | CWY;
@@ -2488,7 +2497,21 @@ static void create_whole_window( struct x11drv_win_data *data )
     if (!(cy = data->rects.visible.bottom - data->rects.visible.top)) cy = 1;
     else if (cy > 65535) cy = 65535;
 
-    pos = virtual_screen_to_root( data->rects.visible.left, data->rects.visible.top );
+    /* data->rects is in COORDS_PARENT (parent-client coords for child
+     * windows, screen coords for top-level).  X11 child-of-root windows
+     * are positioned in screen coords, so for a WS_CHILD window with its
+     * own whole_window (the WS_EX_LAYERED + WS_CHILD case) we must
+     * translate parent-client -> screen before feeding virtual_screen_to_root.
+     * For top-level windows parent == desktop and parent-client == screen
+     * so the offset is (0, 0).  See ecad docs/bugs/101-bug-b-api-vs-wine.md. */
+    {
+        POINT origin = { 0, 0 };
+        HWND parent = NtUserGetAncestor( data->hwnd, GA_PARENT );
+        if (parent && parent != NtUserGetDesktopWindow())
+            NtUserClientToScreen( parent, &origin );
+        pos = virtual_screen_to_root( data->rects.visible.left + origin.x,
+                                      data->rects.visible.top  + origin.y );
+    }
     data->whole_window = XCreateWindow( data->display, root_window, pos.x, pos.y,
                                         cx, cy, 0, data->vis.depth, InputOutput,
                                         data->vis.visual, mask, &attr );
