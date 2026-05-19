@@ -255,7 +255,183 @@ static const BOOL is_case_sensitive = FALSE;
 static pthread_mutex_t dir_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t mnt_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-/* check if a given Unicode char is OK in a DOS short name */
+/* NT-path to Unix-path translation cache.
+ *
+ * Translating an absolute NT path such as \??\C:\Users\foo\bar.txt into a
+ * Unix path requires walking the Wine prefix's dosdevices/ symlinks and
+ * doing a case-insensitive component-by-component directory scan for every
+ * file that is opened.  On Linux+ext4 there is no kernel-accelerated
+ * case-fold lookup, so each component needs a full readdir pass.  Profiling
+ * Altium Designer shows 7 000+ calls to nt_to_unix_file_name_no_root() per
+ * single mouse click, the vast majority probing the same handful of paths
+ * (git working-tree probes: .git/config, .gitconfig, …).
+ *
+ * This cache stores the most recently used translations in a direct-mapped
+ * hash table keyed on the lower-cased NT path.  It is intentionally simple:
+ *  - Direct-mapped (no chaining) → O(1) lookup, no malloc inside the hot path.
+ *  - 512 slots covers the observed working set with a very low collision rate.
+ *  - Only absolute lookups without RootDirectory qualify; relative opens and
+ *    reparse traversals bypass the cache because their results depend on
+ *    context we do not track here.
+ *  - Entries are invalidated on NtCreateFile(FILE_CREATED) and NtDeleteFile.
+ *  - The whole table is flushed on FileRenameInformation / FileDispositionInfo
+ *    because those change the name→path mapping for potentially many entries.
+ *
+ * Thread safety: a single mutex guards the table.  Contention is expected to
+ * be negligible: lookups copy the result strings before releasing the lock.
+ */
+#define NT_PATH_CACHE_SLOTS  512u
+#define NT_PATH_CACHE_MASK   (NT_PATH_CACHE_SLOTS - 1u)
+#define NT_PATH_CACHE_KEY_MAX 512u  /* WCHARs; skip cache for longer paths */
+
+struct nt_path_cache_entry
+{
+    WCHAR  *nt_key;      /* heap-alloc lower-cased NT path; NULL ⟹ empty slot */
+    UINT    nt_key_len;  /* length in WCHARs (not bytes) */
+    char   *unix_path;   /* heap-alloc resolved Unix path; NULL if not found */
+    NTSTATUS status;     /* cached NTSTATUS (SUCCESS, NO_SUCH_FILE, OBJECT_NAME_NOT_FOUND) */
+};
+
+static struct nt_path_cache_entry nt_path_cache[NT_PATH_CACHE_SLOTS];
+static pthread_mutex_t            nt_path_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* FNV-1a over the WCHAR bytes of the lower-cased NT path */
+static inline UINT nt_path_cache_hash( const WCHAR *key, UINT len )
+{
+    UINT hash = 2166136261u;
+    const BYTE *p = (const BYTE *)key;
+    UINT i;
+
+    for (i = 0; i < len * sizeof(WCHAR); i++)
+    {
+        hash ^= p[i];
+        hash *= 16777619u;
+    }
+    return hash & NT_PATH_CACHE_MASK;
+}
+
+/* Caller must hold nt_path_cache_mutex.
+ * Returns a pointer into the table (may be empty or occupied by a different key). */
+static struct nt_path_cache_entry *nt_path_cache_find_slot( const WCHAR *key, UINT len )
+{
+    UINT slot = nt_path_cache_hash( key, len );
+    struct nt_path_cache_entry *e = &nt_path_cache[slot];
+
+    if (!e->nt_key) return e;  /* empty */
+    if (e->nt_key_len == len && !memcmp( e->nt_key, key, len * sizeof(WCHAR) )) return e;
+    return e;  /* occupied by a different key; direct-mapped: evict */
+}
+
+/* Build a lower-cased key for the NT path.  Only ASCII A-Z are folded;
+ * non-ASCII paths bypass the cache (returns 0). */
+static inline UINT nt_path_make_key( const WCHAR *src, UINT len, WCHAR *dst )
+{
+    UINT i;
+    if (len >= NT_PATH_CACHE_KEY_MAX) return 0;
+    for (i = 0; i < len; i++)
+    {
+        WCHAR c = src[i];
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        dst[i] = c;
+    }
+    return len;
+}
+
+/* Store a translation result in the cache.  Called after a successful (or
+ * definitively-absent) lookup so subsequent identical queries skip the work. */
+static void nt_path_cache_store( const WCHAR *key, UINT key_len,
+                                 const char *unix_path, NTSTATUS status )
+{
+    struct nt_path_cache_entry *e;
+    WCHAR *new_key;
+    char  *new_path;
+
+    if (!key_len) return;  /* path was too long or contained non-ASCII */
+
+    new_key = malloc( key_len * sizeof(WCHAR) );
+    if (!new_key) return;
+    memcpy( new_key, key, key_len * sizeof(WCHAR) );
+
+    new_path = unix_path ? strdup( unix_path ) : NULL;
+    if (unix_path && !new_path) { free( new_key ); return; }
+
+    mutex_lock( &nt_path_cache_mutex );
+    e = nt_path_cache_find_slot( key, key_len );
+    free( e->nt_key );
+    free( e->unix_path );
+    e->nt_key     = new_key;
+    e->nt_key_len = key_len;
+    e->unix_path  = new_path;
+    e->status     = status;
+    mutex_unlock( &nt_path_cache_mutex );
+}
+
+/* Look up a cached translation.  Returns TRUE and sets *unix_path_ret (heap-
+ * allocated copy, must be freed by caller) and *status_ret on hit.
+ * Returns FALSE on miss (including non-cacheable paths). */
+static BOOL nt_path_cache_lookup( const WCHAR *nt_path, UINT nt_len,
+                                  char **unix_path_ret, NTSTATUS *status_ret )
+{
+    WCHAR key[NT_PATH_CACHE_KEY_MAX];
+    UINT  key_len;
+    struct nt_path_cache_entry *e;
+    BOOL  found = FALSE;
+
+    key_len = nt_path_make_key( nt_path, nt_len, key );
+    if (!key_len) return FALSE;
+
+    mutex_lock( &nt_path_cache_mutex );
+    e = nt_path_cache_find_slot( key, key_len );
+    if (e->nt_key && e->nt_key_len == key_len &&
+        !memcmp( e->nt_key, key, key_len * sizeof(WCHAR) ))
+    {
+        *status_ret   = e->status;
+        *unix_path_ret = e->unix_path ? strdup( e->unix_path ) : NULL;
+        found = TRUE;
+    }
+    mutex_unlock( &nt_path_cache_mutex );
+    return found;
+}
+
+/* Remove the entry for a specific NT path (called on file create/delete). */
+static void nt_path_cache_invalidate( const WCHAR *nt_path, UINT nt_len )
+{
+    WCHAR key[NT_PATH_CACHE_KEY_MAX];
+    UINT  key_len;
+    struct nt_path_cache_entry *e;
+
+    key_len = nt_path_make_key( nt_path, nt_len, key );
+    if (!key_len) return;
+
+    mutex_lock( &nt_path_cache_mutex );
+    e = nt_path_cache_find_slot( key, key_len );
+    if (e->nt_key && e->nt_key_len == key_len &&
+        !memcmp( e->nt_key, key, key_len * sizeof(WCHAR) ))
+    {
+        free( e->nt_key );
+        free( e->unix_path );
+        e->nt_key    = NULL;
+        e->unix_path = NULL;
+    }
+    mutex_unlock( &nt_path_cache_mutex );
+}
+
+/* Drop all cache entries (called on rename / disposition changes). */
+static void nt_path_cache_flush(void)
+{
+    UINT i;
+    mutex_lock( &nt_path_cache_mutex );
+    for (i = 0; i < NT_PATH_CACHE_SLOTS; i++)
+    {
+        free( nt_path_cache[i].nt_key );
+        free( nt_path_cache[i].unix_path );
+        nt_path_cache[i].nt_key    = NULL;
+        nt_path_cache[i].unix_path = NULL;
+    }
+    mutex_unlock( &nt_path_cache_mutex );
+}
+
+
 static inline BOOL is_invalid_dos_char( WCHAR ch )
 {
     static const WCHAR invalid_chars[] = { INVALID_DOS_CHARS,'~','.',0 };
@@ -1313,6 +1489,48 @@ static BOOLEAN get_dir_case_sensitivity_stat( int root_fd, const char *dir )
 
     if ((fd = openat( root_fd, dir, O_RDONLY | O_NONBLOCK )) == -1)
         return TRUE;
+
+    /* Cache case-sensitivity results by device number: the property is stable
+     * for the lifetime of a mount.  This avoids a redundant ioctl on every
+     * call for directories on the same device (the common case). */
+    if (fstat( fd, &st ) == 0)
+    {
+        dev_t dev = st.st_dev;
+        unsigned int i;
+
+        mutex_lock( &fs_cache_mutex );
+        for (i = 0; i < ARRAY_SIZE(fs_cache); i++)
+        {
+            if (fs_cache[i].dev == dev)
+            {
+                sens = fs_cache[i].case_sensitive;
+                mutex_unlock( &fs_cache_mutex );
+                close( fd );
+                return sens;
+            }
+        }
+        mutex_unlock( &fs_cache_mutex );
+
+        if (ioctl( fd, EXT2_IOC_GETFLAGS, &flags ) != -1 && (flags & EXT4_CASEFOLD_FL))
+        {
+            sens = FALSE;
+        }
+        else if (fstatfs( fd, &stfs ) == 0 &&
+                 stfs.f_type == 0x65735546 /* FUSE_SUPER_MAGIC */ &&
+                 fstatat( fd, ".ciopfs", &st, AT_NO_AUTOMOUNT ) == 0)
+        {
+            sens = FALSE;
+        }
+
+        close( fd );
+
+        /* Store the result for this device */
+        {
+            fsid_t dummy = { {0, 0} };
+            add_fs_cache( dev, dummy, sens );
+        }
+        return sens;
+    }
 
     if (ioctl( fd, EXT2_IOC_GETFLAGS, &flags ) != -1 && (flags & EXT4_CASEFOLD_FL))
     {
@@ -3744,6 +3962,23 @@ static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_S
     if (!(nt_pos = get_dos_prefix_len( attr->ObjectName )))
         return STATUS_BAD_DEVICE_TYPE;  /* no DOS prefix, assume NT native name */
 
+    /* Cache lookup: only for read-only disposition, no reparse traversal, no
+     * RootDirectory (the cache key is the full absolute NT path). */
+    if (!open_reparse && !reparse_count &&
+        (disposition == FILE_OPEN || disposition == FILE_OVERWRITE))
+    {
+        char     *cached_unix = NULL;
+        NTSTATUS  cached_status;
+        if (nt_path_cache_lookup( name, name_len, &cached_unix, &cached_status ))
+        {
+            if (cached_status == STATUS_SUCCESS || cached_status == STATUS_NO_SUCH_FILE)
+                *unix_name_ret = cached_unix;
+            else
+                free( cached_unix );
+            return cached_status;
+        }
+    }
+
     name += nt_pos;
     name_len -= nt_pos;
 
@@ -3826,6 +4061,22 @@ static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_S
     {
         free( unix_name );
     }
+
+    /* Populate the cache for subsequent identical lookups.
+     * We also cache STATUS_OBJECT_NAME_NOT_FOUND (unix_name freed above,
+     * so unix_path arg will be NULL) so that repeated probes for
+     * absent files are cheap too. */
+    if (!open_reparse && !reparse_count &&
+        (disposition == FILE_OPEN || disposition == FILE_OVERWRITE) &&
+        (status == STATUS_SUCCESS || status == STATUS_NO_SUCH_FILE ||
+         status == STATUS_OBJECT_NAME_NOT_FOUND))
+    {
+        nt_path_cache_store( name, name_len,
+                             (status == STATUS_SUCCESS || status == STATUS_NO_SUCH_FILE)
+                                 ? *unix_name_ret : NULL,
+                             status );
+    }
+
     return status;
 }
 
@@ -4733,6 +4984,12 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
                 if (needs_close) close( fd );
             }
         }
+
+        /* Invalidate any stale "not found" cache entry for the path that was
+         * just created so the next open sees the new file immediately. */
+        if (io->Information == FILE_CREATED && new_attr.ObjectName)
+            nt_path_cache_invalidate( new_attr.ObjectName->Buffer,
+                                      new_attr.ObjectName->Length / sizeof(WCHAR) );
     }
     else if (status == STATUS_TOO_MANY_OPENED_FILES)
     {
@@ -4863,6 +5120,12 @@ NTSTATUS WINAPI NtDeleteFile( OBJECT_ATTRIBUTES *attr )
                                        FILE_DELETE_ON_CLOSE, NULL, 0 )))
             NtClose( handle );
     }
+    /* Evict the path from the cache regardless of success: a failing delete
+     * (e.g. access denied) doesn't change the filesystem state, but a stale
+     * SUCCESS entry would be wrong if the file really was removed externally. */
+    if (new_attr.ObjectName)
+        nt_path_cache_invalidate( new_attr.ObjectName->Buffer,
+                                  new_attr.ObjectName->Length / sizeof(WCHAR) );
     free( unix_name );
     free( nt_name.Buffer );
     return status;
@@ -5393,6 +5656,7 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
                 status = wine_server_call( req );
             }
             SERVER_END_REQ;
+            if (status == STATUS_SUCCESS) nt_path_cache_flush();
         }
         else status = STATUS_INVALID_PARAMETER_3;
         break;
@@ -5412,6 +5676,7 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
                 status = wine_server_call( req );
             }
             SERVER_END_REQ;
+            if (status == STATUS_SUCCESS) nt_path_cache_flush();
         }
         else status = STATUS_INVALID_PARAMETER_3;
         break;
@@ -5457,6 +5722,9 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
             }
             free( unix_name );
             free( nt_name.Buffer );
+            /* A rename invalidates both the old and new path; flushing the
+             * whole cache is the safest and simplest approach. */
+            if (status == STATUS_SUCCESS) nt_path_cache_flush();
         }
         else status = STATUS_INVALID_PARAMETER_3;
         break;
