@@ -3161,6 +3161,11 @@ DECL_HANDLER(send_message)
     struct msg_queue *recv_queue = NULL;
     struct thread *thread = NULL;
 
+    /* fire-and-forget posted messages: caller will not read the reply, so suppress it
+     * unconditionally — the result (success/failure) is dropped, matching the contract
+     * established when the flag was set. */
+    if (req->flags & SEND_MSG_NO_REPLY) current->suppress_reply = 1;
+
     if (!(thread = get_thread_from_id( req->id ))) return;
 
     if (!(recv_queue = thread->queue))
