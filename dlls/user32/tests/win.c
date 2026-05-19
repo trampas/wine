@@ -9629,6 +9629,149 @@ static void test_layered_child_window(void)
     DeleteObject( hbm );
 }
 
+/* Asserts MSDN's documented coordinate semantics for UpdateLayeredWindow
+ * on WS_EX_LAYERED + WS_CHILD windows:
+ *
+ *     pptDst — "the new screen position of the layered window"
+ *
+ * MSDN does not exempt child windows from the "screen position" wording,
+ * and WS_EX_LAYERED on child windows has been a supported combination
+ * since Windows 8.  So calling UpdateLayeredWindow(child, pts_dst=(X,Y))
+ * is documented to position the child at screen (X, Y), independent of
+ * the parent's position.
+ *
+ * This test fails on stock Wine because Wine stores pts_dst verbatim as
+ * the new parent-relative window-rect origin — see the offset arithmetic
+ * in dlls/win32u/window.c::NtUserUpdateLayeredWindow.  Real Windows
+ * appears to honour the screen-coord wording; without this assertion,
+ * Altium-on-Wine's HUD (a WS_EX_LAYERED + WS_CHILD window) ends up at
+ * the wrong on-screen position because Altium passes pts_dst in
+ * screen coords as MSDN documents.
+ *
+ * The fix should convert pts_dst from screen to parent-client coords
+ * before computing the new parent-relative position.  See
+ * docs/bugs/101-bug-b-api-vs-wine.md in the ecad project for the full
+ * comparison; the previous attempt (R03) is being re-tried with this
+ * test as a contract.
+ */
+static void test_layered_child_window_pts_dst_screen_coords(void)
+{
+    HWND parent, child;
+    BYTE *bits;
+    HBITMAP hbm;
+    HDC mem_hdc, hdc;
+    BITMAPINFO bmi = { 0 };
+    BLENDFUNCTION blend = { AC_SRC_OVER, 0, 0xff, AC_SRC_ALPHA };
+    POINT src_pt = { 0, 0 };
+    POINT dst_pt;
+    SIZE sz = { 200, 80 };
+    RECT pcr, cr;
+    LONG_PTR ex;
+    BOOL ret;
+    int i;
+
+    if (!pUpdateLayeredWindow)
+    {
+        win_skip( "UpdateLayeredWindow not available\n" );
+        return;
+    }
+
+    /* 32-bit ARGB DIB. */
+    bmi.bmiHeader.biSize        = sizeof(bmi.bmiHeader);
+    bmi.bmiHeader.biWidth       = 200;
+    bmi.bmiHeader.biHeight      = -80;
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    hdc = GetDC( NULL );
+    hbm = CreateDIBSection( hdc, &bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0 );
+    ReleaseDC( NULL, hdc );
+    ok( hbm != NULL, "CreateDIBSection failed: %lu\n", GetLastError() );
+    for (i = 0; i < 200 * 80; ++i)
+    {
+        bits[i * 4 + 0] = 0x40;
+        bits[i * 4 + 1] = 0x00;
+        bits[i * 4 + 2] = 0x40;
+        bits[i * 4 + 3] = 0x80;
+    }
+    mem_hdc = CreateCompatibleDC( NULL );
+    SelectObject( mem_hdc, hbm );
+
+    /* Parent at a known on-screen position.  Use coordinates large enough
+     * that "parent_relative interpretation" of pts_dst would land the
+     * child somewhere visibly different from "screen interpretation". */
+    parent = CreateWindowExA( 0, "MainWindowClass", "layered-child-msdn-parent",
+                              WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                              300, 200, 800, 400, 0, 0, 0, NULL );
+    ok( parent != NULL, "CreateWindowEx(parent) error %lu\n", GetLastError() );
+    flush_events( TRUE );
+
+    /* Child created without WS_EX_LAYERED (matches Altium pattern). */
+    child = CreateWindowExA( 0, "static", "child", WS_CHILD | WS_VISIBLE,
+                             10, 10, 200, 80, parent, 0, 0, NULL );
+    ok( child != NULL, "CreateWindowEx(child) error %lu\n", GetLastError() );
+
+    /* Compute parent's screen client origin so we can build pts_dst
+     * values that differ between interpretations. */
+    pcr.left = pcr.top = 0;
+    ClientToScreen( parent, (POINT *)&pcr );
+
+    /* Add WS_EX_LAYERED post-creation (Altium does the same). */
+    ex = GetWindowLongPtrA( child, GWL_EXSTYLE );
+    SetWindowLongPtrA( child, GWL_EXSTYLE, ex | WS_EX_LAYERED );
+
+    /* --- Case 1: pts_dst chosen so screen and parent-relative
+     *             interpretations differ by parent_client_screen_origin. */
+    dst_pt.x = pcr.left + 50;   /* screen X */
+    dst_pt.y = pcr.top  + 30;   /* screen Y */
+    ret = pUpdateLayeredWindow( child, NULL, &dst_pt, &sz, mem_hdc, &src_pt, 0, &blend, ULW_ALPHA );
+    ok( ret, "UpdateLayeredWindow(child, pts_dst=(%ld,%ld)) failed: %lu\n",
+        dst_pt.x, dst_pt.y, GetLastError() );
+    GetWindowRect( child, &cr );
+    ok( cr.left == dst_pt.x && cr.top == dst_pt.y,
+        "MSDN says pts_dst is screen coords.  "
+        "Passed pts_dst=(%ld,%ld); GetWindowRect=(%ld,%ld); "
+        "expected (%ld,%ld) (parent_client_screen_origin = (%ld,%ld))\n",
+        dst_pt.x, dst_pt.y, cr.left, cr.top, dst_pt.x, dst_pt.y,
+        pcr.left, pcr.top );
+
+    /* --- Case 2: a different screen position to rule out coincidence
+     *             (e.g. parent at screen (0,0) when DWM has shifted). */
+    dst_pt.x = pcr.left + 150;
+    dst_pt.y = pcr.top  + 90;
+    ret = pUpdateLayeredWindow( child, NULL, &dst_pt, &sz, mem_hdc, &src_pt, 0, &blend, ULW_ALPHA );
+    ok( ret, "UpdateLayeredWindow(child, pts_dst=(%ld,%ld)) failed: %lu\n",
+        dst_pt.x, dst_pt.y, GetLastError() );
+    GetWindowRect( child, &cr );
+    ok( cr.left == dst_pt.x && cr.top == dst_pt.y,
+        "MSDN says pts_dst is screen coords.  "
+        "Passed pts_dst=(%ld,%ld); GetWindowRect=(%ld,%ld); "
+        "expected (%ld,%ld)\n",
+        dst_pt.x, dst_pt.y, cr.left, cr.top, dst_pt.x, dst_pt.y );
+
+    /* --- Case 3: pts_dst at screen (0, 0) — far away from parent
+     *             at screen (300+, 200+).  Screen interpretation puts
+     *             child at desktop origin; parent-relative puts it at
+     *             parent_screen_origin (where the existing buggy Wine
+     *             behaviour also lands). */
+    dst_pt.x = 0;
+    dst_pt.y = 0;
+    ret = pUpdateLayeredWindow( child, NULL, &dst_pt, &sz, mem_hdc, &src_pt, 0, &blend, ULW_ALPHA );
+    ok( ret, "UpdateLayeredWindow(child, pts_dst=(0,0)) failed: %lu\n", GetLastError() );
+    GetWindowRect( child, &cr );
+    ok( cr.left == 0 && cr.top == 0,
+        "MSDN says pts_dst=(0,0) is screen origin.  "
+        "GetWindowRect=(%ld,%ld); expected (0,0) "
+        "(parent_client_screen_origin = (%ld,%ld) — if we get that "
+        "instead, Wine is treating pts_dst as parent-relative)\n",
+        cr.left, cr.top, pcr.left, pcr.top );
+
+    DestroyWindow( child );
+    DestroyWindow( parent );
+    DeleteDC( mem_hdc );
+    DeleteObject( hbm );
+}
+
 
 static MONITORINFO mi;
 
@@ -14709,6 +14852,7 @@ START_TEST(win)
     test_Expose();
     test_layered_window();
     test_layered_child_window();
+    test_layered_child_window_pts_dst_screen_coords();
 
     test_SetForegroundWindow(hwndMain);
     test_handles( hwndMain );
