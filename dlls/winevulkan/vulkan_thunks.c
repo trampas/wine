@@ -59030,63 +59030,13 @@ static NTSTATUS thunk32_vkCreateShadersEXT(void *args)
 }
 
 #ifdef _WIN64
-/* Bug 107 workaround: VK_EXT/KHR_swapchain_maintenance1 + Mesa WSI crashes
- * for swapchains created on Wine's composite-redirected offscreen X11 child
- * windows.  We see a NULL+0x10 deref inside libvulkan_intel.so /
- * libvulkan_lvp.so when DXVK 2.7.1 passes VkSwapchainPresentModesCreateInfoEXT
- * in pNext with VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_EXT set.
- * Native (non-Wine) X11 callers with the same inputs work fine.
- *
- * Strip the maintenance1-specific inputs before forwarding to the host.  When
- * the extension is enabled at the device level the host driver should still
- * accept the call; we just lose the per-present mode-switching and deferred-
- * allocation hint.  TODO: move this out of the auto-generated file when we
- * upstream the fix (add vkCreateSwapchainKHR to MANUAL_UNIX_THUNKS). */
-/* Strip VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR before forwarding to the
- * host driver.  This is the *minimum* mutation needed (bisected): the same
- * VkSwapchainCreateInfoKHR with the bit cleared completes cleanly.  Without
- * MUTABLE_FORMAT, DXVK loses the ability to alias UNORM and sRGB views on the
- * swapchain image, so apps that rely on linear-vs-sRGB transcoding for output
- * compositing will see reduced color management.  Better than a crash.
- *
- * The reproducer at tests/wine-d3d11-child-present/ verifies before/after.
- * Set WINE_VULKAN_BUG107_DISABLE=1 to bypass the workaround for A/B testing.
- *
- * TODO: also reproduce natively (no Wine, no DXVK) and report upstream to
- * Mesa.  Once Mesa is fixed, this workaround can be removed. */
-static void wine_bug107_fixup_swapchain_create_info(VkSwapchainCreateInfoKHR *ci)
-{
-    static int disabled = -1;
-    if (disabled == -1)
-    {
-        const char *e = getenv("WINE_VULKAN_BUG107_DISABLE");
-        disabled = (e && atoi(e)) ? 1 : 0;
-    }
-    if (disabled || !ci) return;
-    if (ci->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)
-    {
-        FIXME("BUG107-WA: clearing VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR (Mesa WSI crash on composite-redirected X11 child window).\n");
-        ci->flags &= ~VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
-    }
-}
-
 static NTSTATUS thunk64_vkCreateSwapchainKHR(void *args)
 {
     struct vkCreateSwapchainKHR_params *params = args;
-    VkSwapchainCreateInfoKHR patched;
 
     TRACE("%p, %p, %p, %p\n", params->device, params->pCreateInfo, params->pAllocator, params->pSwapchain);
 
-    if (params->pCreateInfo)
-    {
-        patched = *params->pCreateInfo;
-        wine_bug107_fixup_swapchain_create_info(&patched);
-        params->result = vk_funcs->p_vkCreateSwapchainKHR(params->device, &patched, params->pAllocator, params->pSwapchain);
-    }
-    else
-    {
-        params->result = vk_funcs->p_vkCreateSwapchainKHR(params->device, params->pCreateInfo, params->pAllocator, params->pSwapchain);
-    }
+    params->result = vk_funcs->p_vkCreateSwapchainKHR(params->device, params->pCreateInfo, params->pAllocator, params->pSwapchain);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -59109,8 +59059,6 @@ static NTSTATUS thunk32_vkCreateSwapchainKHR(void *args)
 
     init_conversion_context(ctx);
     convert_VkSwapchainCreateInfoKHR_win32_to_unwrapped_host(ctx, (const VkSwapchainCreateInfoKHR32 *)UlongToPtr(params->pCreateInfo), &pCreateInfo_host);
-    /* Bug 107: same workaround as thunk64.  See comment above thunk64_vkCreateSwapchainKHR. */
-    wine_bug107_fixup_swapchain_create_info(&pCreateInfo_host);
     params->result = vk_funcs->p_vkCreateSwapchainKHR((VkDevice)UlongToPtr(params->device), &pCreateInfo_host, (const VkAllocationCallbacks *)UlongToPtr(params->pAllocator), (VkSwapchainKHR *)UlongToPtr(params->pSwapchain));
     free_conversion_context(ctx);
     return STATUS_SUCCESS;
