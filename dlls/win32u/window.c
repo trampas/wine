@@ -2642,8 +2642,22 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
 
     if (pts_dst)
     {
-        offset.cx = pts_dst->x - new_rects.window.left;
-        offset.cy = pts_dst->y - new_rects.window.top;
+        POINT dst = *pts_dst;
+        HWND parent;
+
+        /* MSDN documents pts_dst as "the new screen position of the
+         * layered window".  new_rects is in COORDS_PARENT (parent-client
+         * coords for child windows), so for a WS_CHILD layered window
+         * convert pts_dst from screen to parent-client coords before
+         * computing the offset.  Top-level windows have desktop as
+         * parent (where parent-client == screen), so no conversion is
+         * needed in that case. */
+        parent = NtUserGetAncestor( hwnd, GA_PARENT );
+        if (parent && parent != get_desktop_window())
+            screen_to_client( parent, &dst );
+
+        offset.cx = dst.x - new_rects.window.left;
+        offset.cy = dst.y - new_rects.window.top;
         OffsetRect( &new_rects.client, offset.cx, offset.cy );
         OffsetRect( &new_rects.window, offset.cx, offset.cy );
         OffsetRect( &new_rects.visible, offset.cx, offset.cy );
