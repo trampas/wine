@@ -3693,6 +3693,15 @@ static BOOL put_message_in_queue( const struct send_message_info *info, size_t *
         req->timeout = timeout;
 
         if (info->flags & SMTO_ABORTIFHUNG) req->flags |= SEND_MSG_ABORT_IF_HUNG;
+        /* Cross-thread MSG_POSTED carries no useful reply payload — the wineserver
+         * just acks the enqueue. Skip the reply wait when caller has no result_size
+         * (the post_dde_message path uses MSG_POSTED but expects a status, so it
+         * cannot opt in; that path goes through post_dde_message_call which sets
+         * its own req). */
+        if (info->type == MSG_POSTED && info->dest_tid &&
+            info->dest_tid != GetCurrentThreadId() &&
+            !(info->msg >= WM_DDE_FIRST && info->msg <= WM_DDE_LAST))
+            req->flags |= SEND_MSG_NO_REPLY;
         for (i = 0; i < data.count; i++) wine_server_add_data( req, data.data[i], data.size[i] );
         res = wine_server_call( req );
     }
