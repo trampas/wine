@@ -1851,10 +1851,6 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
         physical_device->extensions.has_VK_KHR_swapchain_maintenance1)
     {
         scaling.scalingBehavior = VK_PRESENT_SCALING_STRETCH_BIT_EXT;
-        /* Prepend the scaling info to the existing pNext chain to preserve
-         * any caller-supplied extension structs (e.g. VkImageFormatListCreateInfo
-         * required when VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR is set). */
-        scaling.pNext = create_info_host.pNext;
         create_info_host.pNext = &scaling;
     }
 
