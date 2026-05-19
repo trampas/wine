@@ -295,6 +295,7 @@ static void call_req_handler( struct thread *thread )
 
     current = thread;
     current->reply_size = 0;
+    current->suppress_reply = 0;
     clear_error();
     memset( &reply, 0, sizeof(reply) );
 
@@ -309,10 +310,19 @@ static void call_req_handler( struct thread *thread )
     {
         if (current->reply_fd)
         {
-            reply.reply_header.error = current->error;
-            reply.reply_header.reply_size = current->reply_size;
-            if (debug_level) trace_reply( req, &reply );
-            send_reply( &reply );
+            if (current->suppress_reply)
+            {
+                /* fire-and-forget request: drop the reply payload, keep the fd open */
+                free( current->reply_data );
+                current->reply_data = NULL;
+            }
+            else
+            {
+                reply.reply_header.error = current->error;
+                reply.reply_header.reply_size = current->reply_size;
+                if (debug_level) trace_reply( req, &reply );
+                send_reply( &reply );
+            }
         }
         else
         {

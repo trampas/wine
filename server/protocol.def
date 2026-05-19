@@ -2375,6 +2375,7 @@ enum message_type
     MSG_HOOK_LL         /* low-level hardware hook */
 };
 #define SEND_MSG_ABORT_IF_HUNG  0x01
+#define SEND_MSG_NO_REPLY       0x02  /* fire-and-forget: do not write a reply */
 
 
 /* Send a hardware message to a thread queue */
