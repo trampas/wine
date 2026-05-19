@@ -2962,6 +2962,78 @@ done:
     free( e1.data ); free( e2.data );
     return status;
 }
+
+/* Raw RSA public-key operation: c = m^e mod n.
+ * Used to implement BCryptEncrypt(..., flags = BCRYPT_PAD_NONE) on RSA keys.
+ * The input must be exactly (bitlen/8) bytes (i.e. equal to the modulus size).
+ */
+static NTSTATUS key_asymmetric_encrypt_raw_rsa( const struct key_asymmetric_encrypt_params *params )
+{
+    gnutls_datum_t m = { 0 }, e = { 0 };
+    NTSTATUS status = STATUS_SUCCESS;
+    mpz_t mp_m, mp_e, mp_n, mp_c;
+    size_t modulus_size, out_size;
+    int ret, mpz_initialized = 0;
+
+    if ((ret = pgnutls_pubkey_export_rsa_raw( key_data(params->key)->a.pubkey, &m, &e )))
+    {
+        pgnutls_perror( ret );
+        return STATUS_INTERNAL_ERROR;
+    }
+
+    /* Use the key's declared bitlength as the canonical modulus size (same
+     * reasoning as in key_asymmetric_decrypt_raw_rsa: DER leading-zero). */
+    modulus_size = (params->key->u.a.bitlen + 7) / 8;
+    *params->ret_len = modulus_size;
+
+    if (params->input_len != modulus_size)
+    {
+        status = STATUS_INVALID_PARAMETER;
+        goto done;
+    }
+    if (!params->output)
+    {
+        goto done;
+    }
+    if (params->output_len < modulus_size)
+    {
+        status = STATUS_BUFFER_TOO_SMALL;
+        goto done;
+    }
+
+    mpz_inits( mp_m, mp_e, mp_n, mp_c, NULL );
+    mpz_initialized = 1;
+    mpz_import( mp_m, params->input_len, 1, 1, 0, 0, params->input );
+    mpz_import( mp_e, e.size, 1, 1, 0, 0, e.data );
+    mpz_import( mp_n, m.size, 1, 1, 0, 0, m.data );
+
+    if (mpz_cmp( mp_m, mp_n ) >= 0)
+    {
+        status = STATUS_INVALID_PARAMETER;
+        goto done;
+    }
+
+    mpz_powm( mp_c, mp_m, mp_e, mp_n );
+
+    out_size = 0;
+    mpz_export( params->output, &out_size, 1, 1, 0, 0, mp_c );
+    if (out_size > modulus_size)
+    {
+        status = STATUS_INTERNAL_ERROR;
+        goto done;
+    }
+    if (out_size < modulus_size)
+    {
+        if (out_size)
+            memmove( params->output + (modulus_size - out_size), params->output, out_size );
+        memset( params->output, 0, modulus_size - out_size );
+    }
+
+done:
+    if (mpz_initialized) mpz_clears( mp_m, mp_e, mp_n, mp_c, NULL );
+    free( m.data ); free( e.data );
+    return status;
+}
 #endif /* HAVE_LIBGMP */
 
 static NTSTATUS key_asymmetric_decrypt( void *args )
@@ -3066,6 +3138,17 @@ static NTSTATUS key_asymmetric_encrypt( void *args )
     {
         *params->ret_len = len_from_bitlen( params->key->u.a.bitlen );
         return !params->output ? STATUS_SUCCESS : STATUS_BUFFER_TOO_SMALL;
+    }
+
+    if (params->key->alg_id == ALG_ID_RSA && (params->flags & BCRYPT_PAD_NONE))
+    {
+#ifdef HAVE_LIBGMP
+        /* Raw RSA public-key operation: c = m^e mod n. */
+        return key_asymmetric_encrypt_raw_rsa( params );
+#else
+        FIXME( "BCRYPT_PAD_NONE not supported (build without libgmp)\n" );
+        return STATUS_NOT_IMPLEMENTED;
+#endif
     }
 
     if (params->key->alg_id == ALG_ID_RSA && (params->flags & BCRYPT_PAD_OAEP))
