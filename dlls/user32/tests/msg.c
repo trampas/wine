@@ -10361,6 +10361,115 @@ static void test_interthread_messages(void)
     ReleaseActCtx(context);
 }
 
+/* Cross-thread PostMessage burst — functional + soft perf regression guard.
+ *
+ * Posts N=10000 messages from main thread to a worker thread, then verifies
+ * the worker received all of them in order. The total wallclock time of the
+ * PostThreadMessage loop is also asserted to be under a generous 5s ceiling;
+ * on a healthy build this loop completes in ~10ms (fast path) or ~50ms (no
+ * fast path), so 5s leaves three orders of magnitude of slack for slow CI
+ * hosts while still catching a serious regression to >500us per call.
+ *
+ * Motivation: wineserver's send_message reply for MSG_POSTED carries no
+ * useful information for the caller; suppressing it makes the producer
+ * side meaningfully faster on Wine. This test guards the behavioural
+ * contract of that path (all messages delivered, in order) and gives a
+ * coarse regression alarm on producer-side latency.
+ */
+#define INTERTHREAD_BURST_N 10000
+
+struct burst_ctx
+{
+    HANDLE     ready_event;
+    HANDLE     done_event;
+    DWORD      tid;
+    LONG       received;
+    LONG       last_seq;
+    BOOL       out_of_order;
+};
+
+static DWORD WINAPI burst_drain_thread(void *param)
+{
+    struct burst_ctx *ctx = param;
+    MSG msg;
+
+    /* Force creation of the thread message queue, then signal ready. */
+    PeekMessageA(&msg, NULL, 0, 0, PM_NOREMOVE);
+    SetEvent(ctx->ready_event);
+
+    while (GetMessageA(&msg, 0, 0, 0))
+    {
+        if (msg.message == WM_USER + 100)
+        {
+            LONG seq = (LONG)msg.wParam;
+            if (seq != ctx->received) ctx->out_of_order = TRUE;
+            ctx->received++;
+            ctx->last_seq = seq;
+            if (ctx->received == INTERTHREAD_BURST_N)
+                SetEvent(ctx->done_event);
+        }
+        else if (msg.message == WM_USER + 101)
+        {
+            PostQuitMessage(0);
+        }
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+    return 0;
+}
+
+static void test_interthread_post_message_burst(void)
+{
+    struct burst_ctx ctx = { 0 };
+    HANDLE hThread;
+    LARGE_INTEGER freq, t0, t1;
+    DWORD elapsed_ms;
+    int i;
+    BOOL ret;
+
+    ctx.ready_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+    ctx.done_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+    ok(ctx.ready_event && ctx.done_event, "CreateEvent failed\n");
+
+    QueryPerformanceFrequency(&freq);
+
+    hThread = CreateThread(NULL, 0, burst_drain_thread, &ctx, 0, &ctx.tid);
+    ok(hThread != NULL, "CreateThread failed: %ld\n", GetLastError());
+    ok(WaitForSingleObject(ctx.ready_event, 5000) == WAIT_OBJECT_0, "worker did not ready\n");
+
+    QueryPerformanceCounter(&t0);
+    for (i = 0; i < INTERTHREAD_BURST_N; i++)
+    {
+        ret = PostThreadMessageA(ctx.tid, WM_USER + 100, (WPARAM)i, 0);
+        ok(ret, "PostThreadMessage[%d] failed: %ld\n", i, GetLastError());
+    }
+    QueryPerformanceCounter(&t1);
+
+    ok(WaitForSingleObject(ctx.done_event, 30000) == WAIT_OBJECT_0,
+       "worker did not drain in 30s (received %ld of %d)\n",
+       ctx.received, INTERTHREAD_BURST_N);
+
+    ok(ctx.received == INTERTHREAD_BURST_N,
+       "received %ld, expected %d\n", ctx.received, INTERTHREAD_BURST_N);
+    ok(!ctx.out_of_order, "messages received out of order\n");
+
+    /* soft perf ceiling — see comment above the test. */
+    elapsed_ms = (DWORD)(((t1.QuadPart - t0.QuadPart) * 1000) / freq.QuadPart);
+    ok(elapsed_ms < 5000,
+       "PostThreadMessage burst took %lu ms for %d msgs (avg %lu ns/post) -- regression?\n",
+       elapsed_ms, INTERTHREAD_BURST_N,
+       (ULONG)((ULONGLONG)elapsed_ms * 1000000 / INTERTHREAD_BURST_N));
+    trace("interthread burst: %lu ms for %d msgs (avg %lu ns/post)\n",
+          elapsed_ms, INTERTHREAD_BURST_N,
+          (ULONG)((ULONGLONG)elapsed_ms * 1000000 / INTERTHREAD_BURST_N));
+
+    PostThreadMessageA(ctx.tid, WM_USER + 101, 0, 0);
+    WaitForSingleObject(hThread, 5000);
+    CloseHandle(hThread);
+    CloseHandle(ctx.ready_event);
+    CloseHandle(ctx.done_event);
+}
+
 
 static const struct message WmVkN[] = {
     { HCBT_KEYSKIPPED, hook|wparam|lparam|optional, 'N', 1 }, /* XP */
@@ -21507,6 +21616,7 @@ START_TEST(msg)
     run_in_temp_desktop(test_swp_paint_region_on_extend_zerosize);
     run_in_temp_desktop(test_hvredraw);
     test_interthread_messages();
+    test_interthread_post_message_burst();
     test_message_conversion();
     test_accelerators();
     test_timers();
