@@ -10707,6 +10707,91 @@ static void test_font_download_queue(void)
     ok(ref == 0, "factory not released, %lu\n", ref);
 }
 
+/* Test glyph rendering at multiple em sizes on the same font face; exercises the
+ * FreeType size-switch path and ensures correctness when the pixel size changes. */
+static void test_glyph_rendering_sizes(void)
+{
+    /* Forward, backward, and repeated sizes. */
+    static const float sizes[] = { 8.0f, 12.0f, 16.0f, 24.0f, 36.0f, 48.0f,
+                                    36.0f, 24.0f, 12.0f, 8.0f, 12.0f };
+    IDWriteGlyphRunAnalysis *analysis;
+    IDWriteFontFace *fontface;
+    IDWriteFactory *factory;
+    IDWriteFontFile *file;
+    DWRITE_GLYPH_RUN run;
+    RECT rects[ARRAY_SIZE(sizes)];
+    float advances[1] = {0.0f};
+    UINT16 glyph;
+    UINT32 codepoint;
+    HRESULT hr;
+    WCHAR *path;
+    ULONG ref;
+    unsigned int i;
+
+    factory = create_factory();
+
+    path = create_testfontfile(test_fontfile);
+    hr = IDWriteFactory_CreateFontFileReference(factory, path, NULL, &file);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IDWriteFactory_CreateFontFace(factory, DWRITE_FONT_FACE_TYPE_TRUETYPE, 1, &file,
+            0, DWRITE_FONT_SIMULATIONS_NONE, &fontface);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    IDWriteFontFile_Release(file);
+
+    codepoint = 'A';
+    hr = IDWriteFontFace_GetGlyphIndices(fontface, &codepoint, 1, &glyph);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(glyph > 0, "Unexpected glyph index %u.\n", glyph);
+
+    run.fontFace      = fontface;
+    run.fontEmSize    = 0.0f;
+    run.glyphCount    = 1;
+    run.glyphIndices  = &glyph;
+    run.glyphAdvances = advances;
+    run.glyphOffsets  = NULL;
+    run.isSideways    = FALSE;
+    run.bidiLevel     = 0;
+
+    for (i = 0; i < ARRAY_SIZE(sizes); i++)
+    {
+        run.fontEmSize = sizes[i];
+        hr = IDWriteFactory_CreateGlyphRunAnalysis(factory, &run, 1.0f, NULL,
+                DWRITE_RENDERING_MODE_NATURAL, DWRITE_MEASURING_MODE_NATURAL,
+                0.0f, 0.0f, &analysis);
+        ok(hr == S_OK, "size %.0f: Unexpected hr %#lx.\n", sizes[i], hr);
+        if (hr != S_OK) continue;
+
+        SetRectEmpty(&rects[i]);
+        hr = IDWriteGlyphRunAnalysis_GetAlphaTextureBounds(analysis,
+                DWRITE_TEXTURE_CLEARTYPE_3x1, &rects[i]);
+        ok(hr == S_OK, "size %.0f: Unexpected hr %#lx.\n", sizes[i], hr);
+        ok(!IsRectEmpty(&rects[i]), "size %.0f: Expected non-empty bounds.\n", sizes[i]);
+        IDWriteGlyphRunAnalysis_Release(analysis);
+    }
+
+    /* Revisiting a size must reproduce the same bounding box. */
+    ok(EqualRect(&rects[8], &rects[1]),
+            "size 12 revisit: bounding box changed after size switch.\n");
+    ok(EqualRect(&rects[6], &rects[4]),
+            "size 36 revisit: bounding box changed after size switch.\n");
+    ok(EqualRect(&rects[9], &rects[0]),
+            "size 8 revisit: bounding box changed after size switch.\n");
+    ok(EqualRect(&rects[10], &rects[1]),
+            "size 12 repeated: bounding box changed on consecutive same-size request.\n");
+
+    /* Larger em size must produce a wider bounding box. */
+    ok((rects[3].right - rects[3].left) >= (rects[1].right - rects[1].left),
+            "size 24 bbox not wider than size 12.\n");
+    ok((rects[4].right - rects[4].left) >= (rects[3].right - rects[3].left),
+            "size 36 bbox not wider than size 24.\n");
+
+    IDWriteFontFace_Release(fontface);
+    ref = IDWriteFactory_Release(factory);
+    ok(ref == 0, "factory not released, %lu\n", ref);
+    DELETE_FONTFILE(path);
+}
+
 START_TEST(font)
 {
     IDWriteFactory *factory;
@@ -10782,6 +10867,7 @@ START_TEST(font)
     test_system_font_set();
     test_CreateFontCollectionFromFontSet();
     test_GetMatchingFontsByLOGFONT();
+    test_glyph_rendering_sizes();
     test_font_download_queue();
 
     IDWriteFactory_Release(factory);
