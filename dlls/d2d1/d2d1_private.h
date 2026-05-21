@@ -606,6 +606,29 @@ struct d2d_geometry
         size_t arc_face_count;
     } outline;
 
+    /* Cached D3D11 vertex/index buffers.  Created on first draw and reused on
+     * subsequent draws with the same device.  Geometries are immutable after
+     * Close(), so the CPU tessellation data (fill.* / outline.*) never changes
+     * and the GPU buffers can be retained for the lifetime of the geometry. */
+    struct d2d_geometry_buf_cache
+    {
+        ID3D11Device1 *device;
+
+        /* fill sub-geometry */
+        ID3D11Buffer *fill_ib;        /* fill.faces           -> index buffer  */
+        ID3D11Buffer *fill_vb;        /* fill.vertices        -> vertex buffer */
+        ID3D11Buffer *fill_bezier_vb; /* fill.bezier_vertices -> vertex buffer */
+        ID3D11Buffer *fill_arc_vb;    /* fill.arc_vertices    -> vertex buffer */
+
+        /* outline sub-geometry */
+        ID3D11Buffer *outline_ib;
+        ID3D11Buffer *outline_vb;
+        ID3D11Buffer *outline_bezier_ib;
+        ID3D11Buffer *outline_bezier_vb;
+        ID3D11Buffer *outline_arc_ib;
+        ID3D11Buffer *outline_arc_vb;
+    } d3d_buf_cache;
+
     union
     {
         struct
@@ -650,6 +673,25 @@ struct d2d_geometry
         } group;
     } u;
 };
+
+/* Release all cached D3D11 buffers and the device reference.  Called on device
+ * change (from device.c draw/fill functions) and on geometry destruction (from
+ * geometry.c d2d_geometry_cleanup). */
+static inline void d2d_geometry_buf_cache_evict(struct d2d_geometry_buf_cache *c)
+{
+    if (c->fill_ib)          { ID3D11Buffer_Release(c->fill_ib);          c->fill_ib          = NULL; }
+    if (c->fill_vb)          { ID3D11Buffer_Release(c->fill_vb);          c->fill_vb          = NULL; }
+    if (c->fill_bezier_vb)   { ID3D11Buffer_Release(c->fill_bezier_vb);   c->fill_bezier_vb   = NULL; }
+    if (c->fill_arc_vb)      { ID3D11Buffer_Release(c->fill_arc_vb);      c->fill_arc_vb      = NULL; }
+    if (c->outline_ib)       { ID3D11Buffer_Release(c->outline_ib);       c->outline_ib       = NULL; }
+    if (c->outline_vb)       { ID3D11Buffer_Release(c->outline_vb);       c->outline_vb       = NULL; }
+    if (c->outline_bezier_ib){ ID3D11Buffer_Release(c->outline_bezier_ib);c->outline_bezier_ib= NULL; }
+    if (c->outline_bezier_vb){ ID3D11Buffer_Release(c->outline_bezier_vb);c->outline_bezier_vb= NULL; }
+    if (c->outline_arc_ib)   { ID3D11Buffer_Release(c->outline_arc_ib);   c->outline_arc_ib   = NULL; }
+    if (c->outline_arc_vb)   { ID3D11Buffer_Release(c->outline_arc_vb);   c->outline_arc_vb   = NULL; }
+    ID3D11Device1_Release(c->device);
+    c->device = NULL;
+}
 
 HRESULT d2d_ellipse_geometry_init(struct d2d_geometry *geometry,
         ID2D1Factory *factory, const D2D1_ELLIPSE *ellipse);

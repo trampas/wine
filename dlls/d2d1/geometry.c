@@ -3246,6 +3246,8 @@ static BOOL d2d_geometry_fill_add_arc_triangle(struct d2d_geometry *geometry,
 
 static void d2d_geometry_cleanup(struct d2d_geometry *geometry)
 {
+    if (geometry->d3d_buf_cache.device)
+        d2d_geometry_buf_cache_evict(&geometry->d3d_buf_cache);
     free(geometry->outline.arc_faces);
     free(geometry->outline.arcs);
     free(geometry->outline.bezier_faces);
