@@ -1576,9 +1576,16 @@ static void update_net_wm_states( struct x11drv_win_data *data )
              * to surface it. Pinning ABOVE is a pragmatic workaround: the
              * dialog stays visible above other apps until dismissed. */
             {
-                HWND root_owner = NtUserGetAncestor( owner, GA_ROOT );
+                HWND top_owner = owner, next_owner;
                 RECT r = { 0 };
-                NtUserGetWindowRect( root_owner, &r, NtUserGetWinMonitorDpi( root_owner, MDT_RAW_DPI ) );
+                unsigned int depth = 0;
+
+                /* Walk the full owner chain so ABOVE promotion is transitive
+                 * through intermediary redirector windows. */
+                while ((next_owner = NtUserGetWindowRelative( top_owner, GW_OWNER )) && depth++ < 256)
+                    top_owner = next_owner;
+
+                NtUserGetWindowRect( top_owner, &r, NtUserGetWinMonitorDpi( top_owner, MDT_RAW_DPI ) );
                 if (r.right - r.left <= 16 || r.bottom - r.top <= 16)
                     new_state |= (1 << NET_WM_STATE_ABOVE);
             }
