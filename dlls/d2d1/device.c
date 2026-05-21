@@ -1033,9 +1033,9 @@ static HRESULT d2d_device_context_update_vs_cb(struct d2d_device_context *contex
 static void d2d_device_context_draw_geometry(struct d2d_device_context *render_target,
         const struct d2d_geometry *geometry, struct d2d_brush *brush, float stroke_width)
 {
+    struct d2d_geometry_buf_cache *c = &((struct d2d_geometry *)geometry)->d3d_buf_cache;
     D3D11_SUBRESOURCE_DATA buffer_data;
     D3D11_BUFFER_DESC buffer_desc;
-    ID3D11Buffer *ib, *vb;
     HRESULT hr;
 
     if (FAILED(hr = d2d_device_context_update_vs_cb(render_target, &geometry->transform, stroke_width)))
@@ -1050,7 +1050,18 @@ static void d2d_device_context_draw_geometry(struct d2d_device_context *render_t
         return;
     }
 
-    buffer_desc.Usage = D3D11_USAGE_DEFAULT;
+    /* Evict all cached buffers when the device has changed. */
+    if (c->device && c->device != render_target->d3d_device)
+        d2d_geometry_buf_cache_evict(c);
+
+    if (!c->device)
+    {
+        ID3D11Device1_AddRef(render_target->d3d_device);
+        c->device = render_target->d3d_device;
+    }
+
+    /* Use IMMUTABLE since geometry tessellation data never changes after Close(). */
+    buffer_desc.Usage = D3D11_USAGE_IMMUTABLE;
     buffer_desc.CPUAccessFlags = 0;
     buffer_desc.MiscFlags = 0;
 
@@ -1059,95 +1070,104 @@ static void d2d_device_context_draw_geometry(struct d2d_device_context *render_t
 
     if (geometry->outline.face_count)
     {
-        buffer_desc.ByteWidth = geometry->outline.face_count * sizeof(*geometry->outline.faces);
-        buffer_desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
-        buffer_data.pSysMem = geometry->outline.faces;
-
-        if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device, &buffer_desc, &buffer_data, &ib)))
+        if (!c->outline_ib)
         {
-            WARN("Failed to create index buffer, hr %#lx.\n", hr);
-            return;
+            buffer_desc.ByteWidth = geometry->outline.face_count * sizeof(*geometry->outline.faces);
+            buffer_desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
+            buffer_data.pSysMem = geometry->outline.faces;
+            if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device,
+                    &buffer_desc, &buffer_data, &c->outline_ib)))
+            {
+                WARN("Failed to create index buffer, hr %#lx.\n", hr);
+            }
+            else
+            {
+                buffer_desc.ByteWidth = geometry->outline.vertex_count * sizeof(*geometry->outline.vertices);
+                buffer_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+                buffer_data.pSysMem = geometry->outline.vertices;
+                if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device,
+                        &buffer_desc, &buffer_data, &c->outline_vb)))
+                {
+                    ERR("Failed to create vertex buffer, hr %#lx.\n", hr);
+                    ID3D11Buffer_Release(c->outline_ib);
+                    c->outline_ib = NULL;
+                }
+            }
         }
 
-        buffer_desc.ByteWidth = geometry->outline.vertex_count * sizeof(*geometry->outline.vertices);
-        buffer_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-        buffer_data.pSysMem = geometry->outline.vertices;
-
-        if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device, &buffer_desc, &buffer_data, &vb)))
-        {
-            ERR("Failed to create vertex buffer, hr %#lx.\n", hr);
-            ID3D11Buffer_Release(ib);
-            return;
-        }
-
-        d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_OUTLINE, ib, 3 * geometry->outline.face_count, vb,
-                sizeof(*geometry->outline.vertices), brush, NULL);
-
-        ID3D11Buffer_Release(vb);
-        ID3D11Buffer_Release(ib);
+        if (c->outline_ib)
+            d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_OUTLINE, c->outline_ib,
+                    3 * geometry->outline.face_count, c->outline_vb,
+                    sizeof(*geometry->outline.vertices), brush, NULL);
     }
 
     if (geometry->outline.bezier_face_count)
     {
-        buffer_desc.ByteWidth = geometry->outline.bezier_face_count * sizeof(*geometry->outline.bezier_faces);
-        buffer_desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
-        buffer_data.pSysMem = geometry->outline.bezier_faces;
-
-        if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device, &buffer_desc, &buffer_data, &ib)))
+        if (!c->outline_bezier_ib)
         {
-            WARN("Failed to create curves index buffer, hr %#lx.\n", hr);
-            return;
+            buffer_desc.ByteWidth = geometry->outline.bezier_face_count * sizeof(*geometry->outline.bezier_faces);
+            buffer_desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
+            buffer_data.pSysMem = geometry->outline.bezier_faces;
+            if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device,
+                    &buffer_desc, &buffer_data, &c->outline_bezier_ib)))
+            {
+                WARN("Failed to create curves index buffer, hr %#lx.\n", hr);
+            }
+            else
+            {
+                buffer_desc.ByteWidth = geometry->outline.bezier_count * sizeof(*geometry->outline.beziers);
+                buffer_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+                buffer_data.pSysMem = geometry->outline.beziers;
+                if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device,
+                        &buffer_desc, &buffer_data, &c->outline_bezier_vb)))
+                {
+                    ERR("Failed to create curves vertex buffer, hr %#lx.\n", hr);
+                    ID3D11Buffer_Release(c->outline_bezier_ib);
+                    c->outline_bezier_ib = NULL;
+                }
+            }
         }
 
-        buffer_desc.ByteWidth = geometry->outline.bezier_count * sizeof(*geometry->outline.beziers);
-        buffer_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-        buffer_data.pSysMem = geometry->outline.beziers;
-
-        if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device, &buffer_desc, &buffer_data, &vb)))
-        {
-            ERR("Failed to create curves vertex buffer, hr %#lx.\n", hr);
-            ID3D11Buffer_Release(ib);
-            return;
-        }
-
-        d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_BEZIER_OUTLINE, ib,
-                3 * geometry->outline.bezier_face_count, vb,
-                sizeof(*geometry->outline.beziers), brush, NULL);
-
-        ID3D11Buffer_Release(vb);
-        ID3D11Buffer_Release(ib);
+        if (c->outline_bezier_ib)
+            d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_BEZIER_OUTLINE, c->outline_bezier_ib,
+                    3 * geometry->outline.bezier_face_count, c->outline_bezier_vb,
+                    sizeof(*geometry->outline.beziers), brush, NULL);
     }
 
     if (geometry->outline.arc_face_count)
     {
-        buffer_desc.ByteWidth = geometry->outline.arc_face_count * sizeof(*geometry->outline.arc_faces);
-        buffer_desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
-        buffer_data.pSysMem = geometry->outline.arc_faces;
-
-        if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device, &buffer_desc, &buffer_data, &ib)))
+        if (!c->outline_arc_ib)
         {
-            WARN("Failed to create arcs index buffer, hr %#lx.\n", hr);
-            return;
+            buffer_desc.ByteWidth = geometry->outline.arc_face_count * sizeof(*geometry->outline.arc_faces);
+            buffer_desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
+            buffer_data.pSysMem = geometry->outline.arc_faces;
+            if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device,
+                    &buffer_desc, &buffer_data, &c->outline_arc_ib)))
+            {
+                WARN("Failed to create arcs index buffer, hr %#lx.\n", hr);
+            }
+            else
+            {
+                buffer_desc.ByteWidth = geometry->outline.arc_count * sizeof(*geometry->outline.arcs);
+                buffer_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+                buffer_data.pSysMem = geometry->outline.arcs;
+                if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device,
+                        &buffer_desc, &buffer_data, &c->outline_arc_vb)))
+                {
+                    ERR("Failed to create arcs vertex buffer, hr %#lx.\n", hr);
+                    ID3D11Buffer_Release(c->outline_arc_ib);
+                    c->outline_arc_ib = NULL;
+                }
+            }
         }
 
-        buffer_desc.ByteWidth = geometry->outline.arc_count * sizeof(*geometry->outline.arcs);
-        buffer_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-        buffer_data.pSysMem = geometry->outline.arcs;
-
-        if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device, &buffer_desc, &buffer_data, &vb)))
+        if (c->outline_arc_ib)
         {
-            ERR("Failed to create arcs vertex buffer, hr %#lx.\n", hr);
-            ID3D11Buffer_Release(ib);
-            return;
+            if (SUCCEEDED(d2d_device_context_update_ps_cb(render_target, brush, NULL, TRUE, TRUE)))
+                d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_ARC_OUTLINE, c->outline_arc_ib,
+                        3 * geometry->outline.arc_face_count, c->outline_arc_vb,
+                        sizeof(*geometry->outline.arcs), brush, NULL);
         }
-
-        if (SUCCEEDED(d2d_device_context_update_ps_cb(render_target, brush, NULL, TRUE, TRUE)))
-            d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_ARC_OUTLINE, ib,
-                    3 * geometry->outline.arc_face_count, vb,
-                    sizeof(*geometry->outline.arcs), brush, NULL);
-
-        ID3D11Buffer_Release(vb);
-        ID3D11Buffer_Release(ib);
     }
 }
 
@@ -1193,17 +1213,20 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawGeometry(ID2D1DeviceContext
 static void d2d_device_context_fill_geometry(struct d2d_device_context *render_target,
         const struct d2d_geometry *geometry, struct d2d_brush *brush, struct d2d_brush *opacity_brush)
 {
+    struct d2d_geometry_buf_cache *c = &((struct d2d_geometry *)geometry)->d3d_buf_cache;
     D3D11_SUBRESOURCE_DATA buffer_data;
     D3D11_BUFFER_DESC buffer_desc;
-    ID3D11Buffer *ib, *vb;
     HRESULT hr;
 
-    buffer_desc.Usage = D3D11_USAGE_DEFAULT;
-    buffer_desc.CPUAccessFlags = 0;
-    buffer_desc.MiscFlags = 0;
+    /* Evict all cached buffers when the device has changed. */
+    if (c->device && c->device != render_target->d3d_device)
+        d2d_geometry_buf_cache_evict(c);
 
-    buffer_data.SysMemPitch = 0;
-    buffer_data.SysMemSlicePitch = 0;
+    if (!c->device)
+    {
+        ID3D11Device1_AddRef(render_target->d3d_device);
+        c->device = render_target->d3d_device;
+    }
 
     if (FAILED(hr = d2d_device_context_update_vs_cb(render_target, &geometry->transform, 0.0f)))
     {
@@ -1217,71 +1240,84 @@ static void d2d_device_context_fill_geometry(struct d2d_device_context *render_t
         return;
     }
 
+    /* Use IMMUTABLE since geometry tessellation data never changes after Close(). */
+    buffer_desc.Usage = D3D11_USAGE_IMMUTABLE;
+    buffer_desc.CPUAccessFlags = 0;
+    buffer_desc.MiscFlags = 0;
+
+    buffer_data.SysMemPitch = 0;
+    buffer_data.SysMemSlicePitch = 0;
+
     if (geometry->fill.face_count)
     {
-        buffer_desc.ByteWidth = geometry->fill.face_count * sizeof(*geometry->fill.faces);
-        buffer_desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
-        buffer_data.pSysMem = geometry->fill.faces;
-
-        if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device, &buffer_desc, &buffer_data, &ib)))
+        if (!c->fill_ib)
         {
-            WARN("Failed to create index buffer, hr %#lx.\n", hr);
-            return;
+            buffer_desc.ByteWidth = geometry->fill.face_count * sizeof(*geometry->fill.faces);
+            buffer_desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
+            buffer_data.pSysMem = geometry->fill.faces;
+            if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device,
+                    &buffer_desc, &buffer_data, &c->fill_ib)))
+            {
+                WARN("Failed to create index buffer, hr %#lx.\n", hr);
+            }
+            else
+            {
+                buffer_desc.ByteWidth = geometry->fill.vertex_count * sizeof(*geometry->fill.vertices);
+                buffer_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+                buffer_data.pSysMem = geometry->fill.vertices;
+                if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device,
+                        &buffer_desc, &buffer_data, &c->fill_vb)))
+                {
+                    ERR("Failed to create vertex buffer, hr %#lx.\n", hr);
+                    ID3D11Buffer_Release(c->fill_ib);
+                    c->fill_ib = NULL;
+                }
+            }
         }
 
-        buffer_desc.ByteWidth = geometry->fill.vertex_count * sizeof(*geometry->fill.vertices);
-        buffer_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-        buffer_data.pSysMem = geometry->fill.vertices;
-
-        if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device, &buffer_desc, &buffer_data, &vb)))
-        {
-            ERR("Failed to create vertex buffer, hr %#lx.\n", hr);
-            ID3D11Buffer_Release(ib);
-            return;
-        }
-
-        d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_TRIANGLE, ib, 3 * geometry->fill.face_count, vb,
-                sizeof(*geometry->fill.vertices), brush, opacity_brush);
-
-        ID3D11Buffer_Release(vb);
-        ID3D11Buffer_Release(ib);
+        if (c->fill_ib)
+            d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_TRIANGLE, c->fill_ib,
+                    3 * geometry->fill.face_count, c->fill_vb,
+                    sizeof(*geometry->fill.vertices), brush, opacity_brush);
     }
 
     if (geometry->fill.bezier_vertex_count)
     {
-        buffer_desc.ByteWidth = geometry->fill.bezier_vertex_count * sizeof(*geometry->fill.bezier_vertices);
-        buffer_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-        buffer_data.pSysMem = geometry->fill.bezier_vertices;
-
-        if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device, &buffer_desc, &buffer_data, &vb)))
+        if (!c->fill_bezier_vb)
         {
-            ERR("Failed to create curves vertex buffer, hr %#lx.\n", hr);
-            return;
+            buffer_desc.ByteWidth = geometry->fill.bezier_vertex_count * sizeof(*geometry->fill.bezier_vertices);
+            buffer_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+            buffer_data.pSysMem = geometry->fill.bezier_vertices;
+            if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device,
+                    &buffer_desc, &buffer_data, &c->fill_bezier_vb)))
+                ERR("Failed to create curves vertex buffer, hr %#lx.\n", hr);
         }
 
-        d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_CURVE, NULL, geometry->fill.bezier_vertex_count, vb,
-                sizeof(*geometry->fill.bezier_vertices), brush, opacity_brush);
-
-        ID3D11Buffer_Release(vb);
+        if (c->fill_bezier_vb)
+            d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_CURVE, NULL,
+                    geometry->fill.bezier_vertex_count, c->fill_bezier_vb,
+                    sizeof(*geometry->fill.bezier_vertices), brush, opacity_brush);
     }
 
     if (geometry->fill.arc_vertex_count)
     {
-        buffer_desc.ByteWidth = geometry->fill.arc_vertex_count * sizeof(*geometry->fill.arc_vertices);
-        buffer_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-        buffer_data.pSysMem = geometry->fill.arc_vertices;
-
-        if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device, &buffer_desc, &buffer_data, &vb)))
+        if (!c->fill_arc_vb)
         {
-            ERR("Failed to create arc vertex buffer, hr %#lx.\n", hr);
-            return;
+            buffer_desc.ByteWidth = geometry->fill.arc_vertex_count * sizeof(*geometry->fill.arc_vertices);
+            buffer_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+            buffer_data.pSysMem = geometry->fill.arc_vertices;
+            if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device,
+                    &buffer_desc, &buffer_data, &c->fill_arc_vb)))
+                ERR("Failed to create arc vertex buffer, hr %#lx.\n", hr);
         }
 
-        if (SUCCEEDED(d2d_device_context_update_ps_cb(render_target, brush, opacity_brush, FALSE, TRUE)))
-            d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_CURVE, NULL, geometry->fill.arc_vertex_count, vb,
-                    sizeof(*geometry->fill.arc_vertices), brush, opacity_brush);
-
-        ID3D11Buffer_Release(vb);
+        if (c->fill_arc_vb)
+        {
+            if (SUCCEEDED(d2d_device_context_update_ps_cb(render_target, brush, opacity_brush, FALSE, TRUE)))
+                d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_CURVE, NULL,
+                        geometry->fill.arc_vertex_count, c->fill_arc_vb,
+                        sizeof(*geometry->fill.arc_vertices), brush, opacity_brush);
+        }
     }
 }
 
