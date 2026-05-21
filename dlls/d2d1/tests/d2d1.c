@@ -17718,6 +17718,144 @@ static void test_geometry_realization(BOOL d3d11)
     release_test_context(&ctx);
 }
 
+/* Test that DrawGeometryRealization produces the same visual output as
+ * FillGeometry/DrawGeometry.  On unpatched Wine, DrawGeometryRealization is a
+ * FIXME stub that draws nothing, so the inner pixels remain the background
+ * colour and the test fails (RED).  After the fix they should match (GREEN). */
+static void test_geometry_realization_draw(BOOL d3d11)
+{
+    ID2D1GeometryRealization *filled_realization, *stroked_realization;
+    ID2D1RectangleGeometry *rect_geom;
+    ID2D1DeviceContext1 *device_context;
+    struct d2d1_test_context ctx;
+    struct resource_readback rb;
+    ID2D1SolidColorBrush *brush;
+    D2D1_COLOR_F color;
+    D2D1_RECT_F rect;
+    HRESULT hr;
+    DWORD colour;
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+
+    if (!ctx.factory2)
+    {
+        skip("Geometry realizations are not supported.\n");
+        release_test_context(&ctx);
+        return;
+    }
+
+    hr = ID2D1DeviceContext_QueryInterface(ctx.context, &IID_ID2D1DeviceContext1,
+            (void **)&device_context);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    ID2D1RenderTarget_SetDpi(ctx.rt, 96.0f, 96.0f);
+    ID2D1RenderTarget_SetAntialiasMode(ctx.rt, D2D1_ANTIALIAS_MODE_ALIASED);
+
+    /* Red brush, blue background. */
+    set_color(&color, 1.0f, 0.0f, 0.0f, 1.0f);
+    hr = ID2D1DeviceContext1_CreateSolidColorBrush(device_context, &color, NULL, &brush);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    /* Rectangle in the upper-left quadrant: (40,40)-(280,240). */
+    set_rect(&rect, 40.0f, 40.0f, 280.0f, 240.0f);
+    hr = ID2D1Factory_CreateRectangleGeometry(ctx.factory, &rect, &rect_geom);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    /* ---- Reference: draw with FillGeometry ---- */
+    ID2D1RenderTarget_BeginDraw(ctx.rt);
+    set_color(&color, 0.0f, 0.0f, 1.0f, 1.0f);
+    ID2D1RenderTarget_Clear(ctx.rt, &color);
+    ID2D1RenderTarget_FillGeometry(ctx.rt, (ID2D1Geometry *)rect_geom,
+            (ID2D1Brush *)brush, NULL);
+    hr = ID2D1RenderTarget_EndDraw(ctx.rt, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    /* Pixel inside the rect should be red; pixel outside should be blue. */
+    get_surface_readback(&ctx, &rb);
+    colour = get_readback_colour(&rb, 160, 140);
+    ok(compare_colour(colour, 0xffff0000, 1),
+            "FillGeometry: inner pixel got 0x%08lx, expected red.\n", colour);
+    colour = get_readback_colour(&rb, 400, 350);
+    ok(compare_colour(colour, 0xff0000ff, 1),
+            "FillGeometry: outer pixel got 0x%08lx, expected blue.\n", colour);
+    release_resource_readback(&rb);
+
+    /* ---- Create filled realization ---- */
+    hr = ID2D1DeviceContext1_CreateFilledGeometryRealization(device_context,
+            (ID2D1Geometry *)rect_geom, D2D1_DEFAULT_FLATTENING_TOLERANCE,
+            &filled_realization);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    /* ---- Test: draw with DrawGeometryRealization ---- */
+    ID2D1DeviceContext1_BeginDraw(device_context);
+    set_color(&color, 0.0f, 0.0f, 1.0f, 1.0f);
+    ID2D1DeviceContext1_Clear(device_context, &color);
+    ID2D1DeviceContext1_DrawGeometryRealization(device_context, filled_realization,
+            (ID2D1Brush *)brush);
+    hr = ID2D1DeviceContext1_EndDraw(device_context, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    get_surface_readback(&ctx, &rb);
+    colour = get_readback_colour(&rb, 160, 140);
+    ok(compare_colour(colour, 0xffff0000, 1),
+            "DrawGeometryRealization (filled): inner pixel got 0x%08lx, expected red.\n", colour);
+    colour = get_readback_colour(&rb, 400, 350);
+    ok(compare_colour(colour, 0xff0000ff, 1),
+            "DrawGeometryRealization (filled): outer pixel got 0x%08lx, expected blue.\n", colour);
+    release_resource_readback(&rb);
+
+    /* ---- Create stroked realization ---- */
+    hr = ID2D1DeviceContext1_CreateStrokedGeometryRealization(device_context,
+            (ID2D1Geometry *)rect_geom, D2D1_DEFAULT_FLATTENING_TOLERANCE,
+            4.0f, NULL, &stroked_realization);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    /* Reference: stroke via DrawGeometry. */
+    ID2D1RenderTarget_BeginDraw(ctx.rt);
+    set_color(&color, 0.0f, 0.0f, 1.0f, 1.0f);
+    ID2D1RenderTarget_Clear(ctx.rt, &color);
+    ID2D1RenderTarget_DrawGeometry(ctx.rt, (ID2D1Geometry *)rect_geom,
+            (ID2D1Brush *)brush, 4.0f, NULL);
+    hr = ID2D1RenderTarget_EndDraw(ctx.rt, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    /* A pixel on the top stroke edge (centered on the edge at y=40). */
+    get_surface_readback(&ctx, &rb);
+    colour = get_readback_colour(&rb, 160, 40);
+    ok(compare_colour(colour, 0xffff0000, 1),
+            "DrawGeometry (stroke ref): stroke pixel got 0x%08lx, expected red.\n", colour);
+    colour = get_readback_colour(&rb, 160, 140);
+    ok(compare_colour(colour, 0xff0000ff, 1),
+            "DrawGeometry (stroke ref): interior pixel got 0x%08lx, expected blue.\n", colour);
+    release_resource_readback(&rb);
+
+    /* Test: stroked realization. */
+    ID2D1DeviceContext1_BeginDraw(device_context);
+    set_color(&color, 0.0f, 0.0f, 1.0f, 1.0f);
+    ID2D1DeviceContext1_Clear(device_context, &color);
+    ID2D1DeviceContext1_DrawGeometryRealization(device_context, stroked_realization,
+            (ID2D1Brush *)brush);
+    hr = ID2D1DeviceContext1_EndDraw(device_context, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    get_surface_readback(&ctx, &rb);
+    colour = get_readback_colour(&rb, 160, 40);
+    ok(compare_colour(colour, 0xffff0000, 1),
+            "DrawGeometryRealization (stroked): stroke pixel got 0x%08lx, expected red.\n", colour);
+    colour = get_readback_colour(&rb, 160, 140);
+    ok(compare_colour(colour, 0xff0000ff, 1),
+            "DrawGeometryRealization (stroked): interior pixel got 0x%08lx, expected blue.\n", colour);
+    release_resource_readback(&rb);
+
+    ID2D1GeometryRealization_Release(stroked_realization);
+    ID2D1GeometryRealization_Release(filled_realization);
+    ID2D1RectangleGeometry_Release(rect_geom);
+    ID2D1SolidColorBrush_Release(brush);
+    ID2D1DeviceContext1_Release(device_context);
+    release_test_context(&ctx);
+}
+
 static void test_path_geometry_stream(BOOL d3d11)
 {
     static const struct geometry_segment expected_segments[] =
@@ -18124,6 +18262,7 @@ START_TEST(d2d1)
     queue_test(test_no_target);
     queue_test(test_mesh);
     queue_test(test_geometry_realization);
+    queue_test(test_geometry_realization_draw);
     queue_d3d10_test(test_path_geometry_stream);
     queue_d3d10_test(test_transformed_geometry);
     queue_d3d10_test(test_glyph_run_world_bounds);
