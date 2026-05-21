@@ -18,6 +18,7 @@
 
 #include "d2d1_private.h"
 #include <d3dcompiler.h>
+#include <stdlib.h>
 
 WINE_DEFAULT_DEBUG_CHANNEL(d2d);
 
@@ -29,6 +30,183 @@ static const D2D1_MATRIX_3X2_F identity =
     0.0f, 1.0f,
     0.0f, 0.0f,
 }}};
+
+static void d2d_glyph_run_cache_entry_cleanup(struct d2d_glyph_run_cache_entry *entry)
+{
+    if (entry->fontface)
+        IDWriteFontFace_Release(entry->fontface);
+    if (entry->opacity_bitmap)
+        ID2D1Bitmap_Release(entry->opacity_bitmap);
+    free(entry->glyph_indices);
+    free(entry->glyph_advances);
+    free(entry->glyph_offsets);
+    memset(entry, 0, sizeof(*entry));
+}
+
+static void d2d_glyph_run_cache_cleanup(struct d2d_glyph_run_cache *cache)
+{
+    size_t i;
+
+    for (i = 0; i < cache->count; ++i)
+        d2d_glyph_run_cache_entry_cleanup(&cache->entries[i]);
+    free(cache->entries);
+    memset(cache, 0, sizeof(*cache));
+}
+
+static size_t d2d_glyph_run_cache_size_from_env(void)
+{
+    const char *enabled = getenv("WINE_D2D_GLYPH_RUN_CACHE");
+    const char *size_env = getenv("WINE_D2D_GLYPH_RUN_CACHE_SIZE");
+    char *end;
+    unsigned long value;
+
+    if (enabled && !strcmp(enabled, "0"))
+        return 0;
+
+    if (!size_env || !*size_env)
+        return 256;
+
+    value = strtoul(size_env, &end, 10);
+    if (end == size_env)
+        return 256;
+
+    return value;
+}
+
+static BOOL d2d_glyph_run_cache_init(struct d2d_glyph_run_cache *cache)
+{
+    cache->size = d2d_glyph_run_cache_size_from_env();
+    if (!cache->size)
+        return TRUE;
+
+    if (!(cache->entries = calloc(cache->size, sizeof(*cache->entries))))
+        return FALSE;
+
+    return TRUE;
+}
+
+static BOOL d2d_glyph_run_cache_matches(const struct d2d_glyph_run_cache_entry *entry,
+        const struct d2d_device_context *context, D2D1_POINT_2F baseline_origin,
+        const DWRITE_GLYPH_RUN *glyph_run, DWRITE_RENDERING_MODE rendering_mode,
+        DWRITE_MEASURING_MODE measuring_mode, DWRITE_TEXT_ANTIALIAS_MODE antialias_mode)
+{
+    if (entry->fontface != glyph_run->fontFace || entry->baseline_origin.x != baseline_origin.x
+            || entry->baseline_origin.y != baseline_origin.y
+            || memcmp(&entry->transform, &context->drawing_state.transform, sizeof(entry->transform))
+            || entry->em_size != glyph_run->fontEmSize || entry->dpi_x != context->desc.dpiX
+            || entry->dpi_y != context->desc.dpiY || entry->glyph_count != glyph_run->glyphCount
+            || entry->rendering_mode != rendering_mode || entry->measuring_mode != measuring_mode
+            || entry->antialias_mode != antialias_mode || entry->is_sideways != glyph_run->isSideways
+            || entry->bidi_level != glyph_run->bidiLevel)
+        return FALSE;
+
+    if (!!entry->glyph_advances != !!glyph_run->glyphAdvances || !!entry->glyph_offsets != !!glyph_run->glyphOffsets)
+        return FALSE;
+
+    if (glyph_run->glyphCount && memcmp(entry->glyph_indices, glyph_run->glyphIndices,
+            glyph_run->glyphCount * sizeof(*glyph_run->glyphIndices)))
+        return FALSE;
+
+    if (glyph_run->glyphAdvances && memcmp(entry->glyph_advances, glyph_run->glyphAdvances,
+            glyph_run->glyphCount * sizeof(*glyph_run->glyphAdvances)))
+        return FALSE;
+
+    if (glyph_run->glyphOffsets && memcmp(entry->glyph_offsets, glyph_run->glyphOffsets,
+            glyph_run->glyphCount * sizeof(*glyph_run->glyphOffsets)))
+        return FALSE;
+
+    return TRUE;
+}
+
+static struct d2d_glyph_run_cache_entry *d2d_glyph_run_cache_find(struct d2d_glyph_run_cache *cache,
+        const struct d2d_device_context *context, D2D1_POINT_2F baseline_origin,
+        const DWRITE_GLYPH_RUN *glyph_run, DWRITE_RENDERING_MODE rendering_mode,
+        DWRITE_MEASURING_MODE measuring_mode, DWRITE_TEXT_ANTIALIAS_MODE antialias_mode)
+{
+    size_t i;
+
+    for (i = 0; i < cache->count; ++i)
+    {
+        if (d2d_glyph_run_cache_matches(&cache->entries[i], context, baseline_origin, glyph_run,
+                rendering_mode, measuring_mode, antialias_mode))
+        {
+            cache->entries[i].age = ++cache->age;
+            return &cache->entries[i];
+        }
+    }
+
+    return NULL;
+}
+
+static void d2d_glyph_run_cache_store(struct d2d_glyph_run_cache *cache,
+        const struct d2d_device_context *context, D2D1_POINT_2F baseline_origin,
+        const DWRITE_GLYPH_RUN *glyph_run, DWRITE_RENDERING_MODE rendering_mode,
+        DWRITE_MEASURING_MODE measuring_mode, DWRITE_TEXT_ANTIALIAS_MODE antialias_mode,
+        const RECT *bounds, ID2D1Bitmap *opacity_bitmap)
+{
+    struct d2d_glyph_run_cache_entry *entry;
+
+    if (!cache->size || !opacity_bitmap || !glyph_run->glyphCount)
+        return;
+
+    if (cache->count < cache->size)
+        entry = &cache->entries[cache->count++];
+    else
+    {
+        size_t i, lru = 0;
+
+        for (i = 1; i < cache->count; ++i)
+        {
+            if (cache->entries[i].age < cache->entries[lru].age)
+                lru = i;
+        }
+        entry = &cache->entries[lru];
+        d2d_glyph_run_cache_entry_cleanup(entry);
+    }
+
+    if (!(entry->glyph_indices = malloc(glyph_run->glyphCount * sizeof(*glyph_run->glyphIndices))))
+        return;
+    memcpy(entry->glyph_indices, glyph_run->glyphIndices,
+            glyph_run->glyphCount * sizeof(*glyph_run->glyphIndices));
+
+    if (glyph_run->glyphAdvances)
+    {
+        if (!(entry->glyph_advances = malloc(glyph_run->glyphCount * sizeof(*glyph_run->glyphAdvances))))
+        {
+            d2d_glyph_run_cache_entry_cleanup(entry);
+            return;
+        }
+        memcpy(entry->glyph_advances, glyph_run->glyphAdvances,
+                glyph_run->glyphCount * sizeof(*glyph_run->glyphAdvances));
+    }
+
+    if (glyph_run->glyphOffsets)
+    {
+        if (!(entry->glyph_offsets = malloc(glyph_run->glyphCount * sizeof(*glyph_run->glyphOffsets))))
+        {
+            d2d_glyph_run_cache_entry_cleanup(entry);
+            return;
+        }
+        memcpy(entry->glyph_offsets, glyph_run->glyphOffsets,
+                glyph_run->glyphCount * sizeof(*glyph_run->glyphOffsets));
+    }
+
+    IDWriteFontFace_AddRef(entry->fontface = glyph_run->fontFace);
+    ID2D1Bitmap_AddRef(entry->opacity_bitmap = opacity_bitmap);
+    entry->baseline_origin = baseline_origin;
+    entry->transform = context->drawing_state.transform;
+    entry->bounds = *bounds;
+    entry->em_size = glyph_run->fontEmSize;
+    entry->dpi_x = context->desc.dpiX;
+    entry->dpi_y = context->desc.dpiY;
+    entry->glyph_count = glyph_run->glyphCount;
+    entry->rendering_mode = rendering_mode;
+    entry->measuring_mode = measuring_mode;
+    entry->antialias_mode = antialias_mode;
+    entry->is_sideways = glyph_run->isSideways;
+    entry->bidi_level = glyph_run->bidiLevel;
+    entry->age = ++cache->age;
+}
 
 struct d2d_draw_text_layout_ctx
 {
@@ -271,6 +449,7 @@ static ULONG STDMETHODCALLTYPE d2d_device_context_inner_Release(IUnknown *iface)
         unsigned int i, j, k;
 
         d2d_clip_stack_cleanup(&context->clip_stack);
+        d2d_glyph_run_cache_cleanup(&context->glyph_run_cache);
         IDWriteRenderingParams_Release(context->default_text_rendering_params);
         if (context->text_rendering_params)
             IDWriteRenderingParams_Release(context->text_rendering_params);
@@ -1477,11 +1656,12 @@ static void d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *
         DWRITE_RENDERING_MODE rendering_mode, DWRITE_MEASURING_MODE measuring_mode,
         DWRITE_TEXT_ANTIALIAS_MODE antialias_mode)
 {
+    struct d2d_glyph_run_cache_entry *cache_entry;
     ID2D1RectangleGeometry *geometry = NULL;
     ID2D1BitmapBrush *opacity_brush = NULL;
     D2D1_BITMAP_PROPERTIES bitmap_desc;
     ID2D1Bitmap *opacity_bitmap = NULL;
-    IDWriteGlyphRunAnalysis *analysis;
+    IDWriteGlyphRunAnalysis *analysis = NULL;
     DWRITE_TEXTURE_TYPE texture_type;
     D2D1_BRUSH_PROPERTIES brush_desc;
     D2D1_MATRIX_3X2_F *transform, m;
@@ -1490,8 +1670,17 @@ static void d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *
     D2D1_SIZE_U bitmap_size;
     float scale_x, scale_y;
     D2D1_RECT_F run_rect;
-    RECT bounds;
+    RECT bounds = {0};
     HRESULT hr;
+
+    if ((cache_entry = d2d_glyph_run_cache_find(&context->glyph_run_cache, context, baseline_origin,
+            glyph_run, rendering_mode, measuring_mode, antialias_mode)))
+    {
+        opacity_bitmap = cache_entry->opacity_bitmap;
+        ID2D1Bitmap_AddRef(opacity_bitmap);
+        bounds = cache_entry->bounds;
+        goto create_brush;
+    }
 
     hr = d2d_device_context_get_glyph_run_analysis(context, baseline_origin, glyph_run,
             rendering_mode, measuring_mode, antialias_mode, &texture_type, &analysis);
@@ -1543,6 +1732,10 @@ static void d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *
         goto done;
     }
 
+    d2d_glyph_run_cache_store(&context->glyph_run_cache, context, baseline_origin, glyph_run,
+            rendering_mode, measuring_mode, antialias_mode, &bounds, opacity_bitmap);
+
+create_brush:
     scale_x = context->desc.dpiX / 96.0f;
     scale_y = context->desc.dpiY / 96.0f;
     d2d_rect_set(&run_rect, bounds.left / scale_x, bounds.top / scale_y,
@@ -1583,7 +1776,8 @@ done:
     if (opacity_bitmap)
         ID2D1Bitmap_Release(opacity_bitmap);
     free(opacity_values);
-    IDWriteGlyphRunAnalysis_Release(analysis);
+    if (analysis)
+        IDWriteGlyphRunAnalysis_Release(analysis);
 }
 
 static HRESULT d2d_device_context_get_text_rendering_mode(struct d2d_device_context *context,
@@ -4382,12 +4576,20 @@ static HRESULT d2d_device_context_init(struct d2d_device_context *render_target,
         goto err;
     }
 
+    if (!d2d_glyph_run_cache_init(&render_target->glyph_run_cache))
+    {
+        WARN("Failed to initialize glyph run cache.\n");
+        hr = E_OUTOFMEMORY;
+        goto err;
+    }
+
     render_target->desc.dpiX = 96.0f;
     render_target->desc.dpiY = 96.0f;
 
     return S_OK;
 
 err:
+    d2d_glyph_run_cache_cleanup(&render_target->glyph_run_cache);
     if (render_target->default_text_rendering_params)
         IDWriteRenderingParams_Release(render_target->default_text_rendering_params);
     if (render_target->rs)

@@ -384,6 +384,7 @@ static D2D1_COLOR_F (WINAPI *pD2D1ConvertColorSpace)(D2D1_COLOR_SPACE src_colour
         D2D1_COLOR_SPACE dst_colour_space, const D2D1_COLOR_F *colour);
 
 static BOOL use_mt = TRUE;
+static BOOL run_glyph_run_benchmark;
 
 static struct test_entry
 {
@@ -18057,6 +18058,187 @@ not_found:
     return fontface;
 }
 
+static BOOL init_tahoma_glyph_run(IDWriteFactory *factory, const WCHAR *string, UINT32 length,
+        FLOAT em_size, DWRITE_GLYPH_RUN *glyph_run, IDWriteFontFace **fontface,
+        UINT16 **indices)
+{
+    UINT32 *codepoints;
+    HRESULT hr;
+    UINT32 i;
+
+    *fontface = get_tahoma(factory);
+    if (!*fontface)
+    {
+        skip("Tahoma is not available, skipping glyph run test.\n");
+        return FALSE;
+    }
+
+    if (!(*indices = calloc(length, sizeof(**indices)))
+            || !(codepoints = calloc(length, sizeof(*codepoints))))
+    {
+        free(*indices);
+        *indices = NULL;
+        IDWriteFontFace_Release(*fontface);
+        *fontface = NULL;
+        ok(FALSE, "Out of memory.\n");
+        return FALSE;
+    }
+
+    for (i = 0; i < length; ++i)
+        codepoints[i] = string[i];
+
+    hr = IDWriteFontFace_GetGlyphIndices(*fontface, codepoints, length, *indices);
+    free(codepoints);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (FAILED(hr))
+    {
+        free(*indices);
+        *indices = NULL;
+        IDWriteFontFace_Release(*fontface);
+        *fontface = NULL;
+        return FALSE;
+    }
+
+    glyph_run->fontFace = *fontface;
+    glyph_run->fontEmSize = em_size;
+    glyph_run->glyphCount = length;
+    glyph_run->glyphIndices = *indices;
+    glyph_run->glyphAdvances = NULL;
+    glyph_run->glyphOffsets = NULL;
+    glyph_run->isSideways = FALSE;
+    glyph_run->bidiLevel = 0;
+    return TRUE;
+}
+
+static void test_glyph_run_repeat_draw(BOOL d3d11)
+{
+    static const WCHAR text[] = L"R123 GND VCC";
+    ID2D1SolidColorBrush *brush;
+    IDWriteFactory *dwrite_factory;
+    struct d2d1_test_context ctx;
+    DWRITE_GLYPH_RUN glyph_run;
+    struct resource_readback rb;
+    IDWriteFontFace *fontface;
+    D2D1_POINT_2F origin;
+    D2D1_COLOR_F color;
+    BOOL found_drawn_pixel = FALSE;
+    UINT16 *indices;
+    unsigned int x, y;
+    HRESULT hr;
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+
+    hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IID_IDWriteFactory, (IUnknown **)&dwrite_factory);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    if (!init_tahoma_glyph_run(dwrite_factory, text, ARRAY_SIZE(text) - 1, 48.0f, &glyph_run, &fontface, &indices))
+    {
+        IDWriteFactory_Release(dwrite_factory);
+        release_test_context(&ctx);
+        return;
+    }
+
+    set_color(&color, 1.0f, 0.0f, 0.0f, 1.0f);
+    hr = ID2D1DeviceContext_CreateSolidColorBrush(ctx.context, &color, NULL, &brush);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    set_point(&origin, 32.0f, 96.0f);
+    ID2D1DeviceContext_BeginDraw(ctx.context);
+    set_color(&color, 1.0f, 1.0f, 1.0f, 1.0f);
+    ID2D1DeviceContext_Clear(ctx.context, &color);
+        ID2D1DeviceContext_DrawGlyphRun(ctx.context, origin, &glyph_run, NULL,
+            (ID2D1Brush *)brush, DWRITE_MEASURING_MODE_NATURAL);
+        ID2D1DeviceContext_DrawGlyphRun(ctx.context, origin, &glyph_run, NULL,
+            (ID2D1Brush *)brush, DWRITE_MEASURING_MODE_NATURAL);
+    hr = ID2D1DeviceContext_EndDraw(ctx.context, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    get_surface_readback(&ctx, &rb);
+    for (y = 0; y < rb.height && !found_drawn_pixel; ++y)
+    {
+        for (x = 0; x < rb.width; ++x)
+        {
+            if (!compare_colour(get_readback_colour(&rb, x, y), 0xffffffff, 8))
+            {
+                found_drawn_pixel = TRUE;
+                break;
+            }
+        }
+    }
+    ok(found_drawn_pixel, "Expected repeated glyph draw to modify the surface.\n");
+    release_resource_readback(&rb);
+
+    ID2D1SolidColorBrush_Release(brush);
+    free(indices);
+    IDWriteFontFace_Release(fontface);
+    IDWriteFactory_Release(dwrite_factory);
+    release_test_context(&ctx);
+}
+
+static void benchmark_glyph_run_repeat_draw(BOOL d3d11)
+{
+    static const WCHAR text[] = L"R123 GND VCC NET_LABEL";
+    LARGE_INTEGER start, stop, freq;
+    ID2D1SolidColorBrush *brush;
+    IDWriteFactory *dwrite_factory;
+    struct d2d1_test_context ctx;
+    DWRITE_GLYPH_RUN glyph_run;
+    IDWriteFontFace *fontface;
+    D2D1_POINT_2F origin;
+    D2D1_COLOR_F color;
+    UINT16 *indices;
+    HRESULT hr;
+    UINT32 i;
+    double elapsed_ms;
+    const UINT32 iterations = 400;
+
+    if (!run_glyph_run_benchmark || !d3d11)
+        return;
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+
+    hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IID_IDWriteFactory, (IUnknown **)&dwrite_factory);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    if (!init_tahoma_glyph_run(dwrite_factory, text, ARRAY_SIZE(text) - 1, 48.0f, &glyph_run, &fontface, &indices))
+    {
+        IDWriteFactory_Release(dwrite_factory);
+        release_test_context(&ctx);
+        return;
+    }
+
+    set_color(&color, 0.0f, 0.0f, 0.0f, 1.0f);
+    hr = ID2D1DeviceContext_CreateSolidColorBrush(ctx.context, &color, NULL, &brush);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    set_point(&origin, 32.0f, 96.0f);
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&start);
+    for (i = 0; i < iterations; ++i)
+    {
+        ID2D1DeviceContext_BeginDraw(ctx.context);
+        set_color(&color, 1.0f, 1.0f, 1.0f, 1.0f);
+        ID2D1DeviceContext_Clear(ctx.context, &color);
+        ID2D1DeviceContext_DrawGlyphRun(ctx.context, origin, &glyph_run, NULL,
+            (ID2D1Brush *)brush, DWRITE_MEASURING_MODE_NATURAL);
+        hr = ID2D1DeviceContext_EndDraw(ctx.context, NULL, NULL);
+        ok(hr == S_OK, "Got unexpected hr %#lx in iteration %u.\n", hr, i);
+    }
+    QueryPerformanceCounter(&stop);
+
+    elapsed_ms = (double)(stop.QuadPart - start.QuadPart) * 1000.0 / freq.QuadPart;
+        winetest_printf("glyph_run_repeat_draw benchmark (%s): %u iterations in %.2f ms (%.3f ms/iter)\n",
+            d3d11 ? "d3d11" : "d3d10", iterations, elapsed_ms, elapsed_ms / iterations);
+
+    ID2D1SolidColorBrush_Release(brush);
+    free(indices);
+    IDWriteFontFace_Release(fontface);
+    IDWriteFactory_Release(dwrite_factory);
+    release_test_context(&ctx);
+}
+
 static void test_glyph_run_world_bounds(BOOL d3d11)
 {
     ID2D1DeviceContext *device_context, *device_context2;
@@ -18168,9 +18350,19 @@ START_TEST(d2d1)
     {
         if (!strcmp(argv[i], "--single"))
             use_mt = FALSE;
+        else if (!strcmp(argv[i], "--benchmark-glyph-run"))
+            run_glyph_run_benchmark = TRUE;
     }
 
     print_adapter_info();
+
+    if (run_glyph_run_benchmark)
+    {
+        queue_test(test_glyph_run_repeat_draw);
+        queue_test(benchmark_glyph_run_repeat_draw);
+        run_queued_tests();
+        return;
+    }
 
     queue_test(test_clip);
     queue_test(test_state_block);
@@ -18265,6 +18457,7 @@ START_TEST(d2d1)
     queue_test(test_geometry_realization_draw);
     queue_d3d10_test(test_path_geometry_stream);
     queue_d3d10_test(test_transformed_geometry);
+    queue_test(test_glyph_run_repeat_draw);
     queue_d3d10_test(test_glyph_run_world_bounds);
 
     run_queued_tests();

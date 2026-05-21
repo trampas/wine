@@ -170,6 +170,36 @@ struct d2d_indexed_objects
     size_t count;
 };
 
+struct d2d_glyph_run_cache_entry
+{
+    IDWriteFontFace *fontface;
+    D2D1_POINT_2F baseline_origin;
+    D2D1_MATRIX_3X2_F transform;
+    RECT bounds;
+    FLOAT em_size;
+    FLOAT dpi_x;
+    FLOAT dpi_y;
+    UINT32 glyph_count;
+    UINT16 *glyph_indices;
+    FLOAT *glyph_advances;
+    DWRITE_GLYPH_OFFSET *glyph_offsets;
+    UINT8 rendering_mode;
+    UINT8 measuring_mode;
+    UINT8 antialias_mode;
+    BOOL is_sideways;
+    UINT32 bidi_level;
+    ID2D1Bitmap *opacity_bitmap;
+    unsigned int age;
+};
+
+struct d2d_glyph_run_cache
+{
+    struct d2d_glyph_run_cache_entry *entries;
+    size_t size;
+    size_t count;
+    unsigned int age;
+};
+
 struct d2d_device_context
 {
     ID2D1DeviceContext6 ID2D1DeviceContext6_iface;
@@ -219,6 +249,7 @@ struct d2d_device_context
     D2D1_RENDER_TARGET_PROPERTIES desc;
     D2D1_SIZE_U pixel_size;
     struct d2d_clip_stack clip_stack;
+    struct d2d_glyph_run_cache glyph_run_cache;
 
     struct d2d_indexed_objects vertex_buffers;
 };
