@@ -402,6 +402,112 @@ static int link_window( struct window *win, struct window *previous )
     return old_prev != win->entry.prev;
 }
 
+/* check whether "win" is owned, directly or transitively, by "ancestor" */
+static int is_owned_by( struct window *win, const struct window *ancestor )
+{
+    struct window *owner;
+
+    while (win->owner && (owner = get_user_object( win->owner, NTUSER_OBJ_WINDOW )))
+    {
+        if (owner == ancestor) return 1;
+        win = owner;
+    }
+    return 0;
+}
+
+/* find the root owner (top of the owner chain) of a window */
+static struct window *get_root_owner( struct window *win )
+{
+    struct window *owner;
+
+    while (win->owner && (owner = get_user_object( win->owner, NTUSER_OBJ_WINDOW )))
+        win = owner;
+    return win;
+}
+
+/* test whether a window belongs to win's owner group (the root owner and every
+ * window the root owner transitively owns) */
+static int in_owner_group( struct window *win, struct window *root )
+{
+    return win == root || is_owned_by( win, root );
+}
+
+/* check if any topmost window sits below "win" in the z-order */
+static int has_topmost_below( struct window *win )
+{
+    struct window *next = get_next_window( win );
+
+    while (next)
+    {
+        if (next->ex_style & WS_EX_TOPMOST) return 1;
+        next = get_next_window( next );
+    }
+    return 0;
+}
+
+/* A topmost window cannot own a non-topmost window, so explicitly clearing
+ * topmost on any window must clear it across the whole owner group. Clear the
+ * WS_EX_TOPMOST flags here, before win is (re)linked, so that link_window()
+ * can't re-acquire topmost for any member from a still-topmost owner and the
+ * members keep their relative z-order. */
+static void clear_owner_group_topmost( struct window *win )
+{
+    struct window *child, *root = get_root_owner( win );
+    struct list *ptr;
+
+    if (!win->parent) return;
+
+    LIST_FOR_EACH( ptr, &win->parent->children )
+    {
+        child = LIST_ENTRY( ptr, struct window, entry );
+        if ((child->ex_style & WS_EX_TOPMOST) && in_owner_group( child, root ))
+            child->ex_style &= ~WS_EX_TOPMOST;
+    }
+}
+
+/* enforce the documented owned-window topmost rules that the per-window
+ * link_window() can't on its own: a topmost window drags its (transitively)
+ * owned popups into the topmost band above itself, and clearing topmost on any
+ * window clears it across the whole owner group. Owned popups are top-level
+ * siblings of their owner, so the group lives in win->parent->children. */
+static int propagate_owned_topmost( struct window *win, int clearing )
+{
+    struct window *child, *root;
+    struct list *ptr, *next;
+    int changed = 0;
+
+    if (!win->parent) return 0;
+
+    if (clearing)
+    {
+        /* The flags were already cleared by clear_owner_group_topmost(); just
+         * move down any member that would otherwise be left stranded above a
+         * still-topmost window. */
+        root = get_root_owner( win );
+        LIST_FOR_EACH_SAFE( ptr, next, &win->parent->children )
+        {
+            child = LIST_ENTRY( ptr, struct window, entry );
+            if (!(child->ex_style & WS_EX_TOPMOST) && in_owner_group( child, root ) &&
+                has_topmost_below( child ))
+                changed |= link_window( child, WINPTR_TOP );
+        }
+    }
+    else if (win->ex_style & WS_EX_TOPMOST)
+    {
+        /* A window made topmost drags every window it (transitively) owns into
+         * the topmost band, keeping them above itself. Walk the siblings from
+         * the bottom up so that re-linking each owned window to the top of the
+         * band preserves their relative z-order. */
+        LIST_FOR_EACH_SAFE_REV( ptr, next, &win->parent->children )
+        {
+            child = LIST_ENTRY( ptr, struct window, entry );
+            if (child != win && !(child->ex_style & WS_EX_TOPMOST) && is_owned_by( child, win ))
+                changed |= link_window( child, WINPTR_TOPMOST );
+        }
+    }
+    return changed;
+}
+
 /* change the parent of a window (or unlink the window if the new parent is NULL) */
 static int set_parent_window( struct window *win, struct window *parent )
 {
@@ -1957,7 +2063,13 @@ static void set_window_pos( struct window *win, struct window *previous,
     win->visible_rect = *visible_rect;
     win->surface_rect = *surface_rect;
     win->client_rect  = *client_rect;
-    if (!(swp_flags & SWP_NOZORDER) && win->parent) zorder_changed |= link_window( win, previous );
+    if (!(swp_flags & SWP_NOZORDER) && win->parent)
+    {
+        int clearing = (previous == WINPTR_NOTOPMOST || previous == WINPTR_BOTTOM);
+        if (clearing) clear_owner_group_topmost( win );
+        zorder_changed |= link_window( win, previous );
+        zorder_changed |= propagate_owned_topmost( win, clearing );
+    }
     if (swp_flags & SWP_SHOWWINDOW) win->style |= WS_VISIBLE;
     else if (swp_flags & SWP_HIDEWINDOW) win->style &= ~WS_VISIBLE;
 

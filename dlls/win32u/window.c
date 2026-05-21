@@ -3779,6 +3779,28 @@ static UINT calc_ncsize( WINDOWPOS *winpos, const struct window_rects *old_rects
     return wvr_flags;
 }
 
+/* check whether hwnd (transitively) owns a topmost popup */
+static BOOL owns_topmost_popup( HWND hwnd )
+{
+    HWND owner, *list;
+    BOOL ret = FALSE;
+    unsigned int i;
+
+    if (!(list = list_window_children( 0 ))) return FALSE;
+    for (i = 0; list[i] && !ret; i++)
+    {
+        for (owner = get_window_relative( list[i], GW_OWNER ); owner;
+             owner = get_window_relative( owner, GW_OWNER ))
+        {
+            if (owner != hwnd) continue;
+            ret = (get_window_long( list[i], GWL_EXSTYLE ) & WS_EX_TOPMOST) != 0;
+            break;
+        }
+    }
+    free( list );
+    return ret;
+}
+
 /* fix redundant flags and values in the WINDOWPOS structure */
 static BOOL fixup_swp_flags( WINDOWPOS *winpos, const RECT *old_window_rect, int parent_x, int parent_y )
 {
@@ -3823,9 +3845,19 @@ static BOOL fixup_swp_flags( WINDOWPOS *winpos, const RECT *old_window_rect, int
 
     if ((win->dwStyle & (WS_POPUP | WS_CHILD)) != WS_CHILD)
     {
+        /* An explicit lowering request (HWND_BOTTOM or below a specific sibling)
+         * is honoured rather than rewritten to HWND_TOP when the window owns a
+         * topmost popup, so that lowering it clears topmost across the owner
+         * group (handled in server/window.c). */
+        BOOL explicit_pos = !(winpos->flags & SWP_NOZORDER) &&
+                            winpos->hwndInsertAfter != HWND_TOP &&
+                            winpos->hwndInsertAfter != HWND_TOPMOST &&
+                            winpos->hwndInsertAfter != HWND_NOTOPMOST;
+
         if (!(winpos->flags & (SWP_NOACTIVATE|SWP_HIDEWINDOW)) && /* Bring to the top when activating */
             (winpos->flags & SWP_NOZORDER ||
-             (winpos->hwndInsertAfter != HWND_TOPMOST && winpos->hwndInsertAfter != HWND_NOTOPMOST)))
+             (winpos->hwndInsertAfter != HWND_TOPMOST && winpos->hwndInsertAfter != HWND_NOTOPMOST)) &&
+            !(explicit_pos && owns_topmost_popup( winpos->hwnd )))
         {
             winpos->flags &= ~SWP_NOZORDER;
             winpos->hwndInsertAfter = HWND_TOP;
@@ -3854,7 +3886,10 @@ static BOOL fixup_swp_flags( WINDOWPOS *winpos, const RECT *old_window_rect, int
     }
     else if (winpos->hwndInsertAfter == HWND_NOTOPMOST)
     {
-        if (!(win->dwExStyle & WS_EX_TOPMOST))
+        /* keep the z-order pass when the window owns a topmost popup: clearing
+         * topmost must propagate to the owner group even if the window itself
+         * is already non-topmost (handled in server/window.c) */
+        if (!(win->dwExStyle & WS_EX_TOPMOST) && !owns_topmost_popup( winpos->hwnd ))
             winpos->flags |= SWP_NOZORDER;
     }
     else
@@ -3866,6 +3901,60 @@ static BOOL fixup_swp_flags( WINDOWPOS *winpos, const RECT *old_window_rect, int
  done:
     release_win_ptr( win );
     return ret;
+}
+
+/***********************************************************************
+ *           refresh_window_exstyle
+ *
+ * Refresh a window's cached WS_EX_TOPMOST from the authoritative server state.
+ */
+static void refresh_window_exstyle( HWND hwnd )
+{
+    UINT server_exstyle = 0;
+    WND *win;
+
+    SERVER_START_REQ( get_window_info )
+    {
+        req->handle = wine_server_user_handle( hwnd );
+        req->offset = GWL_EXSTYLE;
+        req->size = sizeof(LONG);
+        if (!wine_server_call( req )) server_exstyle = reply->info;
+    }
+    SERVER_END_REQ;
+
+    if (!(win = get_win_ptr( hwnd )) || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return;
+    win->dwExStyle = (win->dwExStyle & ~WS_EX_TOPMOST) | (server_exstyle & WS_EX_TOPMOST);
+    release_win_ptr( win );
+}
+
+/***********************************************************************
+ *           sync_owner_group_exstyle
+ *
+ * The server propagates WS_EX_TOPMOST across a window's whole owner group when
+ * its topmost state changes (see propagate_owned_topmost() in server/window.c).
+ * That re-bands sibling top-level windows the client never round-trips, so
+ * refresh the client-side WS_EX_TOPMOST cache for the group here.
+ */
+static void sync_owner_group_exstyle( HWND hwnd )
+{
+    HWND root, owner, *list;
+    unsigned int i;
+
+    if (NtUserGetAncestor( hwnd, GA_PARENT ) != get_desktop_window()) return;
+    if (get_window_long( hwnd, GWL_STYLE ) & WS_CHILD) return;
+
+    for (root = hwnd; (owner = get_window_relative( root, GW_OWNER )); root = owner) {}
+
+    if (!(list = list_window_children( 0 ))) return;
+    for (i = 0; list[i]; i++)
+    {
+        BOOL in_group = (list[i] == root);
+        for (owner = get_window_relative( list[i], GW_OWNER ); owner && !in_group;
+             owner = get_window_relative( owner, GW_OWNER ))
+            if (owner == root) in_group = TRUE;
+        if (in_group) refresh_window_exstyle( list[i] );
+    }
+    free( list );
 }
 
 /***********************************************************************
@@ -3884,6 +3973,13 @@ static HWND swp_owner_popups( HWND hwnd, HWND after )
     TRACE( "(%p) after = %p\n", hwnd, after );
 
     if (get_window_long( hwnd, GWL_STYLE ) & WS_CHILD) return after;
+
+    /* Topmost-band changes are propagated across the owner group server-side
+     * (see propagate_owned_topmost() in server/window.c), which keeps owned
+     * popups above their owner. Moving them here would chain the returned
+     * insert position onto a concrete sibling and strip the topmost intent of
+     * the window being positioned, so leave the pseudo-handle untouched. */
+    if (after == HWND_TOPMOST || after == HWND_NOTOPMOST) return after;
 
     if ((owner = get_window_relative( hwnd, GW_OWNER )))
     {
@@ -4026,6 +4122,8 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
         goto done;
     }
     if (surface) window_surface_release( surface );
+
+    if (!(winpos->flags & SWP_NOZORDER)) sync_owner_group_exstyle( winpos->hwnd );
 
     if (winpos->flags & SWP_HIDEWINDOW)
     {
