@@ -18110,6 +18110,172 @@ static BOOL init_tahoma_glyph_run(IDWriteFactory *factory, const WCHAR *string, 
     return TRUE;
 }
 
+static void test_geometry_buf_cache(BOOL d3d11)
+{
+    struct d2d1_test_context ctx;
+    ID2D1SolidColorBrush *brush;
+    ID2D1PathGeometry *geometry;
+    ID2D1GeometrySink *sink;
+    D2D1_BEZIER_SEGMENT bezier;
+    struct resource_readback rb;
+    D2D1_POINT_2F pt;
+    D2D1_COLOR_F color;
+    BOOL found_pixel;
+    unsigned int x, y, i;
+    HRESULT hr;
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+
+    hr = ID2D1Factory_CreatePathGeometry(ctx.factory, &geometry);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = ID2D1PathGeometry_Open(geometry, &sink);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    /* Simple filled shape with bezier curves (schematic wire arc). */
+    set_point(&pt, 20.0f, 80.0f);
+    ID2D1GeometrySink_BeginFigure(sink, pt, D2D1_FIGURE_BEGIN_FILLED);
+    set_point(&pt, 140.0f, 80.0f);
+    ID2D1GeometrySink_AddLine(sink, pt);
+    set_point(&bezier.point1, 160.0f, 80.0f);
+    set_point(&bezier.point2, 160.0f, 100.0f);
+    set_point(&bezier.point3, 140.0f, 100.0f);
+    ID2D1GeometrySink_AddBezier(sink, &bezier);
+    set_point(&pt, 20.0f, 100.0f);
+    ID2D1GeometrySink_AddLine(sink, pt);
+    set_point(&bezier.point1, 0.0f, 100.0f);
+    set_point(&bezier.point2, 0.0f, 80.0f);
+    set_point(&bezier.point3, 20.0f, 80.0f);
+    ID2D1GeometrySink_AddBezier(sink, &bezier);
+    ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+
+    hr = ID2D1GeometrySink_Close(sink);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ID2D1GeometrySink_Release(sink);
+
+    set_color(&color, 0.0f, 0.5f, 1.0f, 1.0f);
+    hr = ID2D1RenderTarget_CreateSolidColorBrush(ctx.rt, &color, NULL, &brush);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    /*
+     * Draw the same immutable path geometry 5 times in successive
+     * BeginDraw/EndDraw frames.  The D3D11 vertex/index buffers that back the
+     * tessellated geometry should be created once and reused on frames 2-5.
+     * Verify that the render target still shows the expected pixels after all
+     * repetitions (regression: a broken cache could leave buffers unreferenced
+     * mid-draw and produce a blank/corrupt frame).
+     */
+    for (i = 0; i < 5; ++i)
+    {
+        ID2D1RenderTarget_BeginDraw(ctx.rt);
+        set_color(&color, 1.0f, 1.0f, 1.0f, 1.0f);
+        ID2D1RenderTarget_Clear(ctx.rt, &color);
+        ID2D1RenderTarget_FillGeometry(ctx.rt, (ID2D1Geometry *)geometry,
+                (ID2D1Brush *)brush, NULL);
+        ID2D1RenderTarget_DrawGeometry(ctx.rt, (ID2D1Geometry *)geometry,
+                (ID2D1Brush *)brush, 2.0f, NULL);
+        hr = ID2D1RenderTarget_EndDraw(ctx.rt, NULL, NULL);
+        ok(hr == S_OK, "Got unexpected hr %#lx in iteration %u.\n", hr, i);
+    }
+
+    /* After 5 frames the surface must contain non-white pixels. */
+    get_surface_readback(&ctx, &rb);
+    found_pixel = FALSE;
+    for (y = 0; y < rb.height && !found_pixel; ++y)
+    {
+        for (x = 0; x < rb.width; ++x)
+        {
+            if (!compare_colour(get_readback_colour(&rb, x, y), 0xffffffff, 8))
+            {
+                found_pixel = TRUE;
+                break;
+            }
+        }
+    }
+    ok(found_pixel, "Expected repeated geometry draw to modify the surface.\n");
+    release_resource_readback(&rb);
+
+    ID2D1SolidColorBrush_Release(brush);
+    ID2D1PathGeometry_Release(geometry);
+    release_test_context(&ctx);
+}
+
+static BOOL run_geometry_benchmark;
+
+static void benchmark_geometry_buf_cache(BOOL d3d11)
+{
+    LARGE_INTEGER start, stop, freq;
+    struct d2d1_test_context ctx;
+    ID2D1SolidColorBrush *brush;
+    ID2D1PathGeometry *geometry;
+    ID2D1GeometrySink *sink;
+    D2D1_BEZIER_SEGMENT bezier;
+    D2D1_POINT_2F pt;
+    D2D1_COLOR_F color;
+    double elapsed_ms;
+    HRESULT hr;
+    UINT32 i;
+    const UINT32 iterations = 400;
+
+    if (!run_geometry_benchmark || !d3d11)
+        return;
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+
+    hr = ID2D1Factory_CreatePathGeometry(ctx.factory, &geometry);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = ID2D1PathGeometry_Open(geometry, &sink);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    set_point(&pt, 20.0f, 80.0f);
+    ID2D1GeometrySink_BeginFigure(sink, pt, D2D1_FIGURE_BEGIN_FILLED);
+    set_point(&pt, 140.0f, 80.0f);
+    ID2D1GeometrySink_AddLine(sink, pt);
+    set_point(&bezier.point1, 160.0f, 80.0f);
+    set_point(&bezier.point2, 160.0f, 100.0f);
+    set_point(&bezier.point3, 140.0f, 100.0f);
+    ID2D1GeometrySink_AddBezier(sink, &bezier);
+    set_point(&pt, 20.0f, 100.0f);
+    ID2D1GeometrySink_AddLine(sink, pt);
+    set_point(&bezier.point1, 0.0f, 100.0f);
+    set_point(&bezier.point2, 0.0f, 80.0f);
+    set_point(&bezier.point3, 20.0f, 80.0f);
+    ID2D1GeometrySink_AddBezier(sink, &bezier);
+    ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+    hr = ID2D1GeometrySink_Close(sink);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ID2D1GeometrySink_Release(sink);
+
+    set_color(&color, 0.0f, 0.5f, 1.0f, 1.0f);
+    hr = ID2D1RenderTarget_CreateSolidColorBrush(ctx.rt, &color, NULL, &brush);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&start);
+    for (i = 0; i < iterations; ++i)
+    {
+        ID2D1RenderTarget_BeginDraw(ctx.rt);
+        set_color(&color, 1.0f, 1.0f, 1.0f, 1.0f);
+        ID2D1RenderTarget_Clear(ctx.rt, &color);
+        ID2D1RenderTarget_FillGeometry(ctx.rt, (ID2D1Geometry *)geometry,
+                (ID2D1Brush *)brush, NULL);
+        ID2D1RenderTarget_DrawGeometry(ctx.rt, (ID2D1Geometry *)geometry,
+                (ID2D1Brush *)brush, 2.0f, NULL);
+        hr = ID2D1RenderTarget_EndDraw(ctx.rt, NULL, NULL);
+        ok(hr == S_OK, "Got unexpected hr %#lx in iteration %u.\n", hr, i);
+    }
+    QueryPerformanceCounter(&stop);
+
+    elapsed_ms = (double)(stop.QuadPart - start.QuadPart) * 1000.0 / freq.QuadPart;
+    winetest_printf("geometry_buf_cache benchmark (%s): %u iterations in %.2f ms (%.3f ms/iter)\n",
+            d3d11 ? "d3d11" : "d3d10", iterations, elapsed_ms, elapsed_ms / iterations);
+
+    ID2D1SolidColorBrush_Release(brush);
+    ID2D1PathGeometry_Release(geometry);
+    release_test_context(&ctx);
+}
+
 static void test_glyph_run_repeat_draw(BOOL d3d11)
 {
     static const WCHAR text[] = L"R123 GND VCC";
@@ -18352,6 +18518,8 @@ START_TEST(d2d1)
             use_mt = FALSE;
         else if (!strcmp(argv[i], "--benchmark-glyph-run"))
             run_glyph_run_benchmark = TRUE;
+        else if (!strcmp(argv[i], "--benchmark-geometry-draw"))
+            run_geometry_benchmark = TRUE;
     }
 
     print_adapter_info();
@@ -18360,6 +18528,14 @@ START_TEST(d2d1)
     {
         queue_test(test_glyph_run_repeat_draw);
         queue_test(benchmark_glyph_run_repeat_draw);
+        run_queued_tests();
+        return;
+    }
+
+    if (run_geometry_benchmark)
+    {
+        queue_test(test_geometry_buf_cache);
+        queue_test(benchmark_geometry_buf_cache);
         run_queued_tests();
         return;
     }
@@ -18459,6 +18635,7 @@ START_TEST(d2d1)
     queue_d3d10_test(test_transformed_geometry);
     queue_test(test_glyph_run_repeat_draw);
     queue_d3d10_test(test_glyph_run_world_bounds);
+    queue_test(test_geometry_buf_cache);
 
     run_queued_tests();
 }
