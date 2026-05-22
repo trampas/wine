@@ -10792,6 +10792,135 @@ static void test_glyph_rendering_sizes(void)
     DELETE_FONTFILE(path);
 }
 
+static void test_system_fontset_covers_fonts_dir(void)
+{
+    /* Every font installed in the Windows Fonts directory must be present in
+     * the DirectWrite system font collection. On Windows the Fonts directory
+     * and the HKLM\...\Fonts registry are kept in sync by the font installer,
+     * so this holds trivially there. Wine, however, builds the DirectWrite
+     * system collection only from the registry, while its GDI/win32u font code
+     * additionally exposes font files that sit in the Fonts directory without a
+     * registry entry (the common state after winetricks or a manual font copy).
+     * Such "file present, registry absent" fonts are usable through GDI but
+     * invisible to DirectWrite, so the two font subsystems disagree about which
+     * fonts exist. Apps that resolve fonts through DirectWrite (WPF, Chromium/
+     * CEF) then misbehave: tofu/.notdef glyphs for substituted faces at best,
+     * an unterminated font-fallback recursion -> stack overflow at worst
+     * (the system default UI font, Tahoma, going missing made Altium's
+     * CefSharp report tab blank — Bug 130).
+     *
+     * Verify the invariant generically: for every supported font file in the
+     * Fonts directory, each of its faces' family names resolves in the system
+     * font collection. */
+    IDWriteFontCollection *collection;
+    IDWriteFactory *factory;
+    WCHAR fonts_dir[MAX_PATH + 16], path[MAX_PATH + 16];
+    WIN32_FIND_DATAW data;
+    unsigned int checked = 0, missing = 0;
+    HANDLE find;
+    UINT32 len;
+    HRESULT hr;
+
+    factory = create_factory();
+
+    hr = IDWriteFactory_GetSystemFontCollection(factory, &collection, FALSE);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    len = GetWindowsDirectoryW(fonts_dir, MAX_PATH);
+    lstrcpyW(fonts_dir + len, L"\\Fonts\\");
+    lstrcpyW(path, fonts_dir);
+    lstrcatW(path, L"*");
+
+    find = FindFirstFileW(path, &data);
+    ok(find != INVALID_HANDLE_VALUE, "Failed to enumerate the Fonts directory.\n");
+    if (find == INVALID_HANDLE_VALUE)
+    {
+        IDWriteFontCollection_Release(collection);
+        IDWriteFactory_Release(factory);
+        return;
+    }
+
+    do
+    {
+        IDWriteFontFile *file;
+        const WCHAR *dot;
+        BOOL supported = FALSE;
+        DWRITE_FONT_FILE_TYPE filetype;
+        DWRITE_FONT_FACE_TYPE facetype;
+        UINT32 num_faces = 0, i;
+
+        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (!(dot = wcsrchr(data.cFileName, '.'))) continue;
+        /* DirectWrite supports TrueType/OpenType outline + collection files;
+         * skip legacy bitmap formats (.fon/.fnt) it does not enumerate. */
+        if (wcsicmp(dot, L".ttf") && wcsicmp(dot, L".ttc") && wcsicmp(dot, L".otf"))
+            continue;
+
+        lstrcpyW(path, fonts_dir);
+        lstrcatW(path, data.cFileName);
+
+        if (FAILED(IDWriteFactory_CreateFontFileReference(factory, path, NULL, &file)))
+            continue;
+
+        if (FAILED(IDWriteFontFile_Analyze(file, &supported, &filetype, &facetype, &num_faces)) || !supported)
+        {
+            IDWriteFontFile_Release(file);
+            continue;
+        }
+
+        for (i = 0; i < num_faces; ++i)
+        {
+            IDWriteLocalizedStrings *names = NULL;
+            IDWriteFontFace3 *fontface3;
+            IDWriteFontFace *fontface;
+            WCHAR familyname[256];
+            UINT32 index;
+            BOOL exists;
+
+            if (FAILED(IDWriteFactory_CreateFontFace(factory, facetype, 1, &file, i,
+                    DWRITE_FONT_SIMULATIONS_NONE, &fontface)))
+                continue;
+
+            if (FAILED(IDWriteFontFace_QueryInterface(fontface, &IID_IDWriteFontFace3, (void **)&fontface3)))
+            {
+                IDWriteFontFace_Release(fontface);
+                continue;
+            }
+
+            if (SUCCEEDED(IDWriteFontFace3_GetFamilyNames(fontface3, &names)) && names
+                    && SUCCEEDED(IDWriteLocalizedStrings_GetString(names, 0, familyname, ARRAY_SIZE(familyname))))
+            {
+                index = ~0u;
+                exists = FALSE;
+                hr = IDWriteFontCollection_FindFamilyName(collection, familyname, &index, &exists);
+                ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+                ++checked;
+                if (!exists)
+                {
+                    ++missing;
+                    ok(exists, "Font %s (family %s) is in the Fonts directory but missing from the "
+                            "DirectWrite system font collection.\n",
+                            wine_dbgstr_w(data.cFileName), wine_dbgstr_w(familyname));
+                }
+            }
+
+            if (names) IDWriteLocalizedStrings_Release(names);
+            IDWriteFontFace3_Release(fontface3);
+            IDWriteFontFace_Release(fontface);
+        }
+
+        IDWriteFontFile_Release(file);
+    } while (FindNextFileW(find, &data));
+
+    FindClose(find);
+
+    trace("Checked %u font face(s) in the Fonts directory; %u missing from the system collection.\n",
+            checked, missing);
+
+    IDWriteFontCollection_Release(collection);
+    IDWriteFactory_Release(factory);
+}
+
 START_TEST(font)
 {
     IDWriteFactory *factory;
@@ -10869,6 +10998,7 @@ START_TEST(font)
     test_GetMatchingFontsByLOGFONT();
     test_glyph_rendering_sizes();
     test_font_download_queue();
+    test_system_fontset_covers_fonts_dir();
 
     IDWriteFactory_Release(factory);
 }
