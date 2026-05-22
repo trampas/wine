@@ -1632,6 +1632,76 @@ static HRESULT create_system_path_list(WCHAR ***ret, unsigned int *ret_count)
     free(value);
     free(name);
 
+    /* Wine's win32u/GDI font code exposes font files that live in the Windows
+     * Fonts directory even when they have no HKLM\...\Fonts registry entry (the
+     * common state after winetricks or a manual font copy). The registry walk
+     * above only sees registered fonts, so without this fallback DirectWrite
+     * and GDI disagree about which fonts exist: a directory-only font is usable
+     * through GDI but missing from the DirectWrite system font collection.
+     * Apps that resolve fonts through DirectWrite then misbehave - tofu/.notdef
+     * glyphs for substituted faces, or, when the missing font is the system
+     * default, an unterminated font-fallback loop that overflows the stack.
+     * Scan the Fonts directory and add any supported font file not already
+     * covered by a registry entry (matched by file name, so registered fonts
+     * take precedence). */
+    {
+        WCHAR fonts_path[MAX_PATH + 16];
+        WIN32_FIND_DATAW data;
+        HANDLE find;
+        unsigned int dir_len;
+
+        dir_len = GetWindowsDirectoryW(fonts_path, MAX_PATH);
+        lstrcpyW(fonts_path + dir_len, L"\\fonts\\");
+        dir_len = lstrlenW(fonts_path);
+        lstrcpyW(fonts_path + dir_len, L"*");
+
+        if ((find = FindFirstFileW(fonts_path, &data)) != INVALID_HANDLE_VALUE)
+        {
+            do
+            {
+                const WCHAR *ext;
+                unsigned int i;
+                BOOL listed;
+                size_t name_len;
+                WCHAR *full;
+
+                if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                    continue;
+                if (!(ext = wcsrchr(data.cFileName, '.')))
+                    continue;
+                /* DirectWrite enumerates TrueType/OpenType outline and
+                 * collection files; skip legacy bitmap formats (.fon/.fnt). */
+                if (wcsicmp(ext, L".ttf") && wcsicmp(ext, L".ttc") && wcsicmp(ext, L".otf"))
+                    continue;
+
+                listed = FALSE;
+                for (i = 0; i < count; ++i)
+                {
+                    const WCHAR *base = wcsrchr(paths[i], '\\');
+                    base = base ? base + 1 : paths[i];
+                    if (!wcsicmp(base, data.cFileName))
+                    {
+                        listed = TRUE;
+                        break;
+                    }
+                }
+                if (listed)
+                    continue;
+
+                if (!dwrite_array_reserve((void **)&paths, &capacity, count + 1, sizeof(*paths)))
+                    continue;
+
+                name_len = lstrlenW(data.cFileName);
+                if (!(full = malloc((dir_len + name_len + 1) * sizeof(WCHAR))))
+                    continue;
+                memcpy(full, fonts_path, dir_len * sizeof(WCHAR));
+                memcpy(full + dir_len, data.cFileName, (name_len + 1) * sizeof(WCHAR));
+                paths[count++] = full;
+            } while (FindNextFileW(find, &data));
+            FindClose(find);
+        }
+    }
+
     *ret = paths;
     *ret_count = count;
 
