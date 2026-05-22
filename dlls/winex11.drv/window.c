@@ -1162,7 +1162,15 @@ static void set_style_hints( struct x11drv_win_data *data, DWORD style, DWORD ex
     if ((wm_hints = XAllocWMHints()))
     {
         wm_hints->flags = InputHint | StateHint | WindowGroupHint;
-        wm_hints->input = !use_take_focus && !(style & WS_DISABLED);
+        /* Advertise the ICCCM "locally active" focus model (InputHint=True
+         * while still listing WM_TAKE_FOCUS) under Xwayland.  GNOME/Mutter's
+         * rootless X11 WM mishandles the "globally active" model
+         * (InputHint=False + WM_TAKE_FOCUS): when a managed window's focus is
+         * re-evaluated it drops the X11 input focus onto Mutter's internal
+         * no_focus_window and never returns it, so the client stops receiving
+         * key events until the user clicks away and back.  With InputHint=True
+         * Mutter sets the input focus directly. */
+        wm_hints->input = (!use_take_focus || is_xwayland) && !(style & WS_DISABLED);
         wm_hints->initial_state = (style & WS_MINIMIZE) ? IconicState : NormalState;
         wm_hints->window_group = group_leader;
         if (data->icon_pixmap)

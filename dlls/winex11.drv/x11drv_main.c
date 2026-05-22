@@ -69,6 +69,7 @@ BOOL usexrandr = TRUE;
 BOOL usexcomposite = TRUE;
 BOOL use_egl = TRUE;
 BOOL use_take_focus = TRUE;
+BOOL is_xwayland = FALSE;
 BOOL use_primary_selection = FALSE;
 BOOL use_system_cursors = TRUE;
 BOOL grab_fullscreen = FALSE;
@@ -651,6 +652,12 @@ NTSTATUS __wine_unix_lib_init(void)
     root_window = DefaultRootWindow( display );
     gdi_display = display;
     old_error_handler = XSetErrorHandler( error_handler );
+
+    {
+        int xwl_op, xwl_ev, xwl_err;
+        is_xwayland = XQueryExtension( display, "XWAYLAND", &xwl_op, &xwl_ev, &xwl_err );
+        if (is_xwayland) TRACE( "running under Xwayland\n" );
+    }
 
     pthread_key_create( &x11drv_thread_data_key, NULL );
     init_pixmap_formats( display );
