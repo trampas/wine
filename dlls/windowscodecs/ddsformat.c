@@ -1167,14 +1167,28 @@ static HRESULT WINAPI DdsDecoder_Initialize(IWICBitmapDecoder *iface, IStream *s
 
     get_dds_info(&This->info, &header, &header_dxt10);
 
-    if (This->info.dimension == WICDdsTextureCube ||
-        (This->info.format != DXGI_FORMAT_BC1_UNORM &&
-         This->info.format != DXGI_FORMAT_BC2_UNORM &&
-         This->info.format != DXGI_FORMAT_BC3_UNORM))
+    if (This->info.dimension == WICDdsTextureCube)
     {
+        /* Cube maps are not handled by the frame decode path. */
         hr = WINCODEC_ERR_BADHEADER;
     }
-    else
+    else if (is_compressed(This->info.format))
+    {
+        /* Block-compressed data is decoded by decode_block(), which only
+         * implements BC1/BC2/BC3 (DXT1/DXT2-3/DXT4-5). */
+        if (This->info.format != DXGI_FORMAT_BC1_UNORM &&
+            This->info.format != DXGI_FORMAT_BC2_UNORM &&
+            This->info.format != DXGI_FORMAT_BC3_UNORM)
+            hr = WINCODEC_ERR_BADHEADER;
+    }
+    else if (!This->info.pixel_format_bpp ||
+             IsEqualGUID(This->info.pixel_format, &GUID_WICPixelFormatUndefined))
+    {
+        /* Uncompressed, but we have no WIC pixel format to expose it as. */
+        hr = WINCODEC_ERR_BADHEADER;
+    }
+
+    if (hr == S_OK)
     {
         This->initialized = TRUE;
         This->stream = stream;
