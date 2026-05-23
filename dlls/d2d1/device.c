@@ -766,6 +766,8 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawLine(ID2D1DeviceContext6 *i
     TRACE("iface %p, p0 %s, p1 %s, brush %p, stroke_width %.8e, stroke_style %p.\n",
             iface, debug_d2d_point_2f(&p0), debug_d2d_point_2f(&p1), brush, stroke_width, stroke_style);
 
+    D2D_PROBE_HIT(D2D_PM_DRAW_LINE);
+
     if (FAILED(context->error.code))
         return;
 
@@ -809,6 +811,8 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawRectangle(ID2D1DeviceContex
     TRACE("iface %p, rect %s, brush %p, stroke_width %.8e, stroke_style %p.\n",
             iface, debug_d2d_rect_f(rect), brush, stroke_width, stroke_style);
 
+    D2D_PROBE_HIT(D2D_PM_DRAW_RECTANGLE);
+
     if (FAILED(context->error.code))
         return;
 
@@ -836,6 +840,8 @@ static void STDMETHODCALLTYPE d2d_device_context_FillRectangle(ID2D1DeviceContex
     HRESULT hr;
 
     TRACE("iface %p, rect %s, brush %p.\n", iface, debug_d2d_rect_f(rect), brush);
+
+    D2D_PROBE_HIT(D2D_PM_FILL_RECTANGLE);
 
     if (FAILED(context->error.code))
         return;
@@ -1182,6 +1188,8 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawGeometry(ID2D1DeviceContext
     TRACE("iface %p, geometry %p, brush %p, stroke_width %.8e, stroke_style %p.\n",
             iface, geometry, brush, stroke_width, stroke_style);
 
+    D2D_PROBE_HIT(D2D_PM_DRAW_GEOMETRY);
+
     if (FAILED(context->error.code))
         return;
 
@@ -1331,6 +1339,8 @@ static void STDMETHODCALLTYPE d2d_device_context_FillGeometry(ID2D1DeviceContext
 
     TRACE("iface %p, geometry %p, brush %p, opacity_brush %p.\n", iface, geometry, brush, opacity_brush);
 
+    D2D_PROBE_HIT(D2D_PM_FILL_GEOMETRY);
+
     if (FAILED(context->error.code))
         return;
 
@@ -1358,6 +1368,8 @@ static void STDMETHODCALLTYPE d2d_device_context_FillMesh(ID2D1DeviceContext6 *i
     struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
 
     FIXME("iface %p, mesh %p, brush %p stub!\n", iface, mesh, brush);
+
+    D2D_PROBE_HIT(D2D_PM_FILL_MESH);
 
     if (context->target.type == D2D_TARGET_COMMAND_LIST)
         d2d_command_list_fill_mesh(context->target.command_list, context, mesh, brush);
@@ -1467,6 +1479,8 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawBitmap(ID2D1DeviceContext6 
 
     TRACE("iface %p, bitmap %p, dst_rect %s, opacity %.8e, interpolation_mode %#x, src_rect %s.\n",
             iface, bitmap, debug_d2d_rect_f(dst_rect), opacity, interpolation_mode, debug_d2d_rect_f(src_rect));
+
+    D2D_PROBE_HIT(D2D_PM_DRAW_BITMAP);
 
     if (FAILED(context->error.code))
         return;
@@ -1938,6 +1952,8 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawGlyphRun(ID2D1DeviceContext
 
     TRACE("iface %p, baseline_origin %s, glyph_run %p, brush %p, measuring_mode %#x.\n",
             iface, debug_d2d_point_2f(&baseline_origin), glyph_run, brush, measuring_mode);
+
+    D2D_PROBE_HIT(D2D_PM_DRAW_GLYPH_RUN);
 
     d2d_device_context_draw_glyph_run(context, baseline_origin, glyph_run, NULL, brush, measuring_mode);
 }
@@ -2953,6 +2969,8 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawImage(ID2D1DeviceContext6 *
     TRACE("iface %p, image %p, target_offset %s, image_rect %s, interpolation_mode %#x, composite_mode %#x.\n",
             iface, image, debug_d2d_point_2f(target_offset), debug_d2d_rect_f(image_rect),
             interpolation_mode, composite_mode);
+
+    D2D_PROBE_HIT(D2D_PM_DRAW_IMAGE);
 
     if (FAILED(context->error.code))
         return;

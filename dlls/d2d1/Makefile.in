@@ -11,6 +11,7 @@ SOURCES = \
 	bitmap_render_target.c \
 	brush.c \
 	command_list.c \
+	d2d1_probe.c \
 	dc_render_target.c \
 	device.c \
 	effect.c \

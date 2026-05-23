@@ -36,6 +36,8 @@
 #endif
 #include "dwrite_2.h"
 
+#include "d2d1_probe.h"
+
 enum d2d_brush_type
 {
     D2D_BRUSH_TYPE_SOLID,

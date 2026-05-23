@@ -1696,6 +1696,11 @@ static void d2d_settings_init(void)
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved)
 {
     if (reason == DLL_PROCESS_ATTACH)
+    {
         d2d_settings_init();
+        d2d_probe_init();
+    }
+    else if (reason == DLL_PROCESS_DETACH && !reserved)
+        d2d_probe_fini();
     return TRUE;
 }
