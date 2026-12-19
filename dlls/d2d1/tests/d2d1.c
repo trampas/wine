@@ -24,6 +24,7 @@
 #include "d3dcompiler.h"
 #include "d2d1_3.h"
 #include "d2d1effectauthor.h"
+#include "../glyph_run_cache.h"
 #include "d3d11.h"
 #include "wincrypt.h"
 #include "wine/test.h"
@@ -18342,6 +18343,29 @@ static void test_glyph_run_repeat_draw(BOOL d3d11)
     release_test_context(&ctx);
 }
 
+static void test_glyph_run_cache_size_limit(BOOL d3d11)
+{
+    (void)d3d11;
+
+    ok(d2d_glyph_run_cache_parse_size(NULL, NULL) == D2D_GLYPH_RUN_CACHE_DEFAULT_SIZE,
+            "Got unexpected default cache size.\n");
+    ok(d2d_glyph_run_cache_parse_size(NULL, "") == D2D_GLYPH_RUN_CACHE_DEFAULT_SIZE,
+            "Got unexpected empty cache size.\n");
+    ok(d2d_glyph_run_cache_parse_size("0", "128") == 0, "Cache disable setting was ignored.\n");
+    ok(d2d_glyph_run_cache_parse_size(NULL, "0") == 0, "Got unexpected zero cache size.\n");
+    ok(d2d_glyph_run_cache_parse_size(NULL, "1024") == 1024, "Got unexpected cache size.\n");
+    ok(d2d_glyph_run_cache_parse_size(NULL, "4096") == D2D_GLYPH_RUN_CACHE_MAX_SIZE,
+            "Got unexpected maximum cache size.\n");
+    ok(d2d_glyph_run_cache_parse_size(NULL, "4097") == D2D_GLYPH_RUN_CACHE_DEFAULT_SIZE,
+            "Oversized cache setting was not rejected.\n");
+    ok(d2d_glyph_run_cache_parse_size(NULL, "-1") == D2D_GLYPH_RUN_CACHE_DEFAULT_SIZE,
+            "Negative cache setting was not rejected.\n");
+    ok(d2d_glyph_run_cache_parse_size(NULL, "128x") == D2D_GLYPH_RUN_CACHE_DEFAULT_SIZE,
+            "Cache setting with trailing characters was not rejected.\n");
+    ok(d2d_glyph_run_cache_parse_size(NULL, "18446744073709551615") == D2D_GLYPH_RUN_CACHE_DEFAULT_SIZE,
+            "Overflowing cache setting was not rejected.\n");
+}
+
 static void benchmark_glyph_run_repeat_draw(BOOL d3d11)
 {
     static const WCHAR text[] = L"R123 GND VCC NET_LABEL";
@@ -18527,6 +18551,7 @@ START_TEST(d2d1)
     if (run_glyph_run_benchmark)
     {
         queue_test(test_glyph_run_repeat_draw);
+        queue_test(test_glyph_run_cache_size_limit);
         queue_test(benchmark_glyph_run_repeat_draw);
         run_queued_tests();
         return;
@@ -18634,6 +18659,7 @@ START_TEST(d2d1)
     queue_d3d10_test(test_path_geometry_stream);
     queue_d3d10_test(test_transformed_geometry);
     queue_test(test_glyph_run_repeat_draw);
+    queue_test(test_glyph_run_cache_size_limit);
     queue_d3d10_test(test_glyph_run_world_bounds);
     queue_test(test_geometry_buf_cache);
 

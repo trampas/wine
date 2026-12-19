@@ -17,6 +17,7 @@
  */
 
 #include "d2d1_private.h"
+#include "glyph_run_cache.h"
 #include <d3dcompiler.h>
 #include <stdlib.h>
 
@@ -55,34 +56,22 @@ static void d2d_glyph_run_cache_cleanup(struct d2d_glyph_run_cache *cache)
 
 static size_t d2d_glyph_run_cache_size_from_env(void)
 {
-    const char *enabled = getenv("WINE_D2D_GLYPH_RUN_CACHE");
-    const char *size_env = getenv("WINE_D2D_GLYPH_RUN_CACHE_SIZE");
-    char *end;
-    unsigned long value;
-
-    if (enabled && !strcmp(enabled, "0"))
-        return 0;
-
-    if (!size_env || !*size_env)
-        return 256;
-
-    value = strtoul(size_env, &end, 10);
-    if (end == size_env)
-        return 256;
-
-    return value;
+    return d2d_glyph_run_cache_parse_size(getenv("WINE_D2D_GLYPH_RUN_CACHE"),
+            getenv("WINE_D2D_GLYPH_RUN_CACHE_SIZE"));
 }
 
-static BOOL d2d_glyph_run_cache_init(struct d2d_glyph_run_cache *cache)
+static void d2d_glyph_run_cache_init(struct d2d_glyph_run_cache *cache)
 {
     cache->size = d2d_glyph_run_cache_size_from_env();
     if (!cache->size)
-        return TRUE;
+        return;
 
     if (!(cache->entries = calloc(cache->size, sizeof(*cache->entries))))
-        return FALSE;
-
-    return TRUE;
+    {
+        WARN("Failed to allocate glyph run cache; continuing without it.\n");
+        cache->size = 0;
+        return;
+    }
 }
 
 static BOOL d2d_glyph_run_cache_matches(const struct d2d_glyph_run_cache_entry *entry,
@@ -4612,12 +4601,7 @@ static HRESULT d2d_device_context_init(struct d2d_device_context *render_target,
         goto err;
     }
 
-    if (!d2d_glyph_run_cache_init(&render_target->glyph_run_cache))
-    {
-        WARN("Failed to initialize glyph run cache.\n");
-        hr = E_OUTOFMEMORY;
-        goto err;
-    }
+    d2d_glyph_run_cache_init(&render_target->glyph_run_cache);
 
     render_target->desc.dpiX = 96.0f;
     render_target->desc.dpiY = 96.0f;
