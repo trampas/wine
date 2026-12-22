@@ -3593,7 +3593,9 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
                                   unsigned int nt_pos, char **buffer, int unix_len, int pos,
                                   UINT disposition, BOOL open_reparse, BOOL is_unix, unsigned int reparse_count )
 {
-    const WCHAR *name = attr->ObjectName->Buffer + nt_pos;
+    static unsigned int missing_offset;
+    const WCHAR *start = attr->ObjectName->Buffer + nt_pos;
+    const WCHAR *name = start;
     unsigned int name_len = (attr->ObjectName->Length / sizeof(WCHAR)) - nt_pos;
     NTSTATUS status;
     int ret;
@@ -3637,6 +3639,38 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
         {
             if (disposition == FILE_CREATE) return STATUS_OBJECT_NAME_COLLISION;
             return STATUS_SUCCESS;
+        }
+
+        /* Applications often probe many files in the same missing subtree.
+         * Remember only the component offset, never a path or lookup result.
+         * Verify the prefix on this call, falling back to the normal walk if
+         * it has changed, needs case folding or contains a reparse point. */
+        if (!is_unix && errno == ENOENT)
+        {
+            unsigned int offset = __atomic_load_n( &missing_offset, __ATOMIC_RELAXED );
+
+            if (!offset || offset >= name_len || name[offset - 1] != '\\')
+            {
+                offset = name_len;
+                if (offset && name[offset - 1] == '\\') offset--;
+                while (offset && name[offset - 1] != '\\') offset--;
+            }
+            if (offset)
+            {
+                ret = ntdll_wcstoumbs( name, offset - 1, unix_name + pos + 1, unix_len - pos - 1, TRUE );
+                if (ret > 0 && ret < unix_len - pos - 1)
+                {
+                    unix_name[pos + 1 + ret] = 0;
+                    for (p = unix_name + pos + 1; *p; p++) if (*p == '\\') *p = '/';
+                    if (!fstatat( root_fd, unix_name, &st, 0 ) && S_ISDIR( st.st_mode ))
+                    {
+                        nt_pos += offset;
+                        name_len -= offset;
+                        name += offset;
+                        pos += 1 + ret;
+                    }
+                }
+            }
         }
     }
 
@@ -3698,6 +3732,9 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
             }
             free( reparse_name );
         }
+
+        if (!is_unix && status == STATUS_OBJECT_NAME_NOT_FOUND)
+            __atomic_store_n( &missing_offset, name - start, __ATOMIC_RELAXED );
 
         /* if this is the last element, not finding it is not necessarily fatal */
         if (!name_len)

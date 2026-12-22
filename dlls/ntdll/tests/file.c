@@ -4838,6 +4838,45 @@ static void test_query_volume_information_file(void)
     CloseHandle( dir );
 }
 
+static void test_nested_lookup(void)
+{
+    WCHAR temp[MAX_PATH], root[MAX_PATH], parent[MAX_PATH], path[MAX_PATH];
+    DWORD attrs;
+    BOOL ret;
+
+    GetTempPathW( MAX_PATH, temp );
+    if (!GetTempFileNameW( temp, L"wlt", 0, root )) return;
+    DeleteFileW( root );
+    ret = CreateDirectoryW( root, NULL );
+    ok( ret, "CreateDirectory failed %lu\n", GetLastError() );
+    if (!ret) return;
+
+    swprintf( parent, ARRAY_SIZE(parent), L"%ls\\Parent Folder", root );
+    swprintf( path, ARRAY_SIZE(path), L"%ls\\Child", parent );
+    attrs = GetFileAttributesW( path );
+    ok( attrs == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_PATH_NOT_FOUND,
+        "unexpected attributes %#lx, error %lu\n", attrs, GetLastError() );
+    ret = CreateDirectoryW( parent, NULL );
+    ok( ret, "CreateDirectory failed %lu\n", GetLastError() );
+    attrs = GetFileAttributesW( path );
+    ok( attrs == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND,
+        "unexpected attributes %#lx, error %lu\n", attrs, GetLastError() );
+    ret = CreateDirectoryW( path, NULL );
+    ok( ret, "CreateDirectory failed %lu\n", GetLastError() );
+    swprintf( path, ARRAY_SIZE(path), L"%ls\\cHILD\\", parent );
+    attrs = GetFileAttributesW( path );
+    ok( attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY),
+        "unexpected attributes %#lx, error %lu\n", attrs, GetLastError() );
+    swprintf( path, ARRAY_SIZE(path), L"%ls\\pARENT fOLDER\\child", root );
+    ret = RemoveDirectoryW( path );
+    ok( ret, "RemoveDirectory failed %lu\n", GetLastError() );
+    attrs = GetFileAttributesW( path );
+    ok( attrs == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND,
+        "unexpected attributes %#lx, error %lu\n", attrs, GetLastError() );
+    RemoveDirectoryW( parent );
+    RemoveDirectoryW( root );
+}
+
 static void test_query_attribute_information_file(void)
 {
     NTSTATUS status;
@@ -7439,6 +7478,7 @@ START_TEST(file)
     test_file_mode();
     test_file_readonly_access();
     test_query_volume_information_file();
+    test_nested_lookup();
     test_query_attribute_information_file();
     test_ioctl();
     test_query_ea();
