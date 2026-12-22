@@ -3862,6 +3862,39 @@ static void test_HeapSummary(void)
     HeapDestroy( heap );
 }
 
+static void test_heap_reuse(void)
+{
+    void *blocks[64], *ptr;
+    unsigned int i, count;
+    HANDLE heap;
+
+    /* Exhaust a fixed heap so a missed free block cannot be hidden by growth. */
+    heap = HeapCreate( 0, 0x40000, 0x40000 );
+    ok( !!heap, "HeapCreate failed, error %lu.\n", GetLastError() );
+    if (!heap) return;
+
+    for (count = 0; count < ARRAY_SIZE(blocks); ++count)
+        if (!(blocks[count] = HeapAlloc( heap, 0, 0x1000 ))) break;
+    ok( count && count < ARRAY_SIZE(blocks), "Unexpected block count %u.\n", count );
+
+    /* Empty each size class, then split and coalesce the returned blocks. */
+    for (i = 0; i < count; i += 2)
+        ok( HeapFree( heap, 0, blocks[i] ), "Failed to free block %u.\n", i );
+    for (i = 0; i < count; i += 2)
+    {
+        blocks[i] = HeapAlloc( heap, 0, 0x1000 );
+        ok( !!blocks[i], "Failed to reuse block %u.\n", i );
+    }
+    for (i = 0; i < count; ++i)
+        if (blocks[i]) ok( HeapFree( heap, 0, blocks[i] ), "Failed to free block %u.\n", i );
+
+    ptr = HeapAlloc( heap, 0, 0x10000 );
+    ok( !!ptr, "Failed to allocate from coalesced blocks.\n" );
+    if (ptr) HeapFree( heap, 0, ptr );
+    ok( HeapValidate( heap, 0, NULL ), "Invalid heap after reuse.\n" );
+    ok( HeapDestroy( heap ), "HeapDestroy failed.\n" );
+}
+
 START_TEST(heap)
 {
     int argc;
@@ -3877,6 +3910,7 @@ START_TEST(heap)
     }
 
     test_HeapCreate();
+    test_heap_reuse();
     test_GlobalAlloc();
     test_LocalAlloc();
 

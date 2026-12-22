@@ -298,10 +298,13 @@ struct heap
     DWORD            pending_pos;   /* Position in pending free requests ring */
     struct block   **pending_free;  /* Ring buffer for pending free requests */
     RTL_CRITICAL_SECTION cs;
+    ULONGLONG        free_list_mask; /* possibly nonempty free lists */
     struct entry     free_lists[FREE_LIST_COUNT];
     struct bin      *bins;
     SUBHEAP          subheap;
 };
+
+C_ASSERT( FREE_LIST_COUNT <= FIELD_BITS( struct heap, free_list_mask ) );
 
 /* subheap must be last and aligned */
 C_ASSERT( sizeof(struct heap) == offsetof(struct heap, subheap) + sizeof(SUBHEAP) );
@@ -648,14 +651,6 @@ static unsigned int get_free_list_index( SIZE_T block_size )
     return (log << FREE_LIST_LINEAR_BITS) + linear;
 }
 
-/* locate a free list entry of the appropriate size */
-static inline struct entry *find_free_list( struct heap *heap, SIZE_T block_size, BOOL last )
-{
-    unsigned int index = get_free_list_index( block_size );
-    if (last && ++index == FREE_LIST_COUNT) index = 0;
-    return &heap->free_lists[index];
-}
-
 static void heap_dump( const struct heap *heap )
 {
     const struct block *block;
@@ -868,7 +863,8 @@ static void block_init_free( struct block *block, ULONG flags, SUBHEAP *subheap,
 
 static void insert_free_block( struct heap *heap, ULONG flags, SUBHEAP *subheap, struct block *block )
 {
-    struct entry *entry = (struct entry *)block, *list;
+    struct entry *entry = (struct entry *)block;
+    unsigned int index = get_free_list_index( block_get_size( block ) );
     struct block *next;
 
     if ((next = next_block( subheap, block )))
@@ -879,9 +875,13 @@ static void insert_free_block( struct heap *heap, ULONG flags, SUBHEAP *subheap,
         *((struct block **)next - 1) = block;
     }
 
-    list = find_free_list( heap, block_get_size( block ), !next );
-    if (!next) list_add_before( &list->entry, &entry->entry );
-    else list_add_after( &list->entry, &entry->entry );
+    heap->free_list_mask |= (ULONGLONG)1 << index;
+    if (next) list_add_after( &heap->free_lists[index].entry, &entry->entry );
+    else
+    {
+        if (++index == FREE_LIST_COUNT) index = 0;
+        list_add_before( &heap->free_lists[index].entry, &entry->entry );
+    }
 }
 
 
@@ -1108,25 +1108,47 @@ static SUBHEAP *create_subheap( struct heap *heap, DWORD flags, SIZE_T total_siz
 
 static struct block *find_free_block( struct heap *heap, ULONG flags, SIZE_T block_size )
 {
-    struct list *ptr = &find_free_list( heap, block_size, FALSE )->entry;
+    ULONGLONG mask = heap->free_list_mask & (~(ULONGLONG)0 << get_free_list_index( block_size ));
     struct entry *entry;
     struct block *block;
     SIZE_T total_size;
     SUBHEAP *subheap;
+    DWORD index;
 
-    /* Find a suitable free list, and in it find a block large enough */
-
-    while ((ptr = list_next( &heap->free_lists[0].entry, ptr )))
+    /* Only insertion needs to maintain the mask. Clear stale bits on lookup
+     * so splitting and coalescing blocks do not need extra bookkeeping. */
+    while (mask)
     {
-        entry = LIST_ENTRY( ptr, struct entry, entry );
-        block = &entry->block;
-        if (block_get_flags( block ) == BLOCK_FLAG_FREE_LINK) continue;
-        if (block_get_size( block ) >= block_size)
+#ifdef _WIN64
+        BitScanForward64( &index, mask );
+#else
+        if ((DWORD)mask) BitScanForward( &index, mask );
+        else
         {
-            if (!subheap_commit( heap, block_get_subheap( heap, block ), block, block_size )) return NULL;
-            list_remove( &entry->entry );
-            return block;
+            BitScanForward( &index, mask >> 32 );
+            index += 32;
         }
+#endif
+        mask &= mask - 1;
+        entry = LIST_ENTRY( heap->free_lists[index].entry.next, struct entry, entry );
+        if (block_get_flags( &entry->block ) == BLOCK_FLAG_FREE_LINK)
+        {
+            heap->free_list_mask &= ~((ULONGLONG)1 << index);
+            continue;
+        }
+
+        /* A size class can contain blocks smaller than the request. */
+        do
+        {
+            block = &entry->block;
+            if (block_get_size( block ) >= block_size)
+            {
+                if (!subheap_commit( heap, block_get_subheap( heap, block ), block, block_size )) return NULL;
+                list_remove( &entry->entry );
+                return block;
+            }
+            entry = LIST_ENTRY( entry->entry.next, struct entry, entry );
+        } while (block_get_flags( &entry->block ) != BLOCK_FLAG_FREE_LINK);
     }
 
     /* make sure we can fit the block and a free entry at the end */
@@ -1532,6 +1554,7 @@ HANDLE WINAPI RtlCreateHeap( ULONG flags, void *addr, SIZE_T total_size, SIZE_T 
     list_init( &heap->subheap_list );
     list_init( &heap->large_list );
 
+    heap->free_list_mask = 0;
     list_init( &heap->free_lists[0].entry );
     for (i = 0, entry = heap->free_lists; i < FREE_LIST_COUNT; i++, entry++)
     {
