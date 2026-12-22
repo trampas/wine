@@ -80,15 +80,19 @@ ULONG process_cookie = 0xdeadbeef;
 
 static char **build_argv( const UNICODE_STRING *cmdline, int reserved )
 {
-    char **argv, *arg, *src, *dst;
+    char **argv, *arg, *src, *dst, *buffer;
     int argc, in_quotes = 0, bcount = 0, len = cmdline->Length / sizeof(WCHAR);
 
-    if (!(src = malloc( len * 3 + 1 ))) return NULL;
+    if (!(buffer = src = malloc( len * 3 + 1 ))) return NULL;
     len = ntdll_wcstoumbs( cmdline->Buffer, len, src, len * 3, FALSE );
     src[len++] = 0;
 
     argc = reserved + 2 + len / 2;
-    argv = malloc( argc * sizeof(*argv) + len );
+    if (!(argv = malloc( argc * sizeof(*argv) + len )))
+    {
+        free( buffer );
+        return NULL;
+    }
     arg = dst = (char *)(argv + argc);
     argc = reserved;
     while (*src)
@@ -141,6 +145,7 @@ static char **build_argv( const UNICODE_STRING *cmdline, int reserved )
     *dst = 0;
     argv[argc++] = arg;
     argv[argc] = NULL;
+    free( buffer );
     return argv;
 }
 
@@ -406,6 +411,7 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
     NTSTATUS status = STATUS_SUCCESS;
     int stdin_fd = -1, stdout_fd = -1;
     pid_t pid;
+    BOOL detached;
     char **argv;
 
     if (wine_server_handle_to_fd( params->hStdInput, FILE_READ_DATA, &stdin_fd, NULL ) &&
@@ -416,17 +422,25 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
         isatty(1) && is_unix_console_handle( params->hStdOutput ))
         stdout_fd = 1;
 
-    if (!(pid = fork()))  /* child */
+    detached = (peb->ProcessParameters && params->ProcessGroupId != peb->ProcessParameters->ProcessGroupId) ||
+               params->ConsoleHandle == CONSOLE_HANDLE_ALLOC ||
+               params->ConsoleHandle == CONSOLE_HANDLE_ALLOC_NO_WINDOW || !params->ConsoleHandle;
+
+    if (!(argv = build_argv( &params->CommandLine, 2 )))
+    {
+        status = STATUS_NO_MEMORY;
+        goto done;
+    }
+
+    pid = spawn_wineloader( argv, socketfd, pe_info, unixdir, winedebug, detached, stdin_fd, stdout_fd );
+    if (pid == -1 && !(pid = fork()))  /* child */
     {
         if (!(pid = fork()))  /* grandchild */
         {
-            if ((peb->ProcessParameters && params->ProcessGroupId != peb->ProcessParameters->ProcessGroupId) ||
-                params->ConsoleHandle == CONSOLE_HANDLE_ALLOC ||
-                params->ConsoleHandle == CONSOLE_HANDLE_ALLOC_NO_WINDOW ||
-                params->ConsoleHandle == NULL)
+            if (detached)
             {
                 setsid();
-                set_stdio_fd( -1, -1 );  /* close stdin and stdout */
+                set_stdio_fd( -1, -1 );
             }
             else set_stdio_fd( stdin_fd, stdout_fd );
 
@@ -439,7 +453,6 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
                 fchdir( unixdir );
                 close( unixdir );
             }
-            argv = build_argv( &params->CommandLine, 2 );
 
             exec_wineloader( argv, socketfd, pe_info );
             _exit(1);
@@ -458,6 +471,8 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
     }
     else status = STATUS_NO_MEMORY;
 
+    free( argv );
+done:
     if (stdin_fd != -1 && stdin_fd != 0) close( stdin_fd );
     if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
     return status;

@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Run a test command in a disposable Linux systemd user service.
+# Example: tools/test-xvfb build64/wine build64/dlls/d2d1/tests/x86_64-windows/d2d1_test.exe d2d1 --outline-only
+set -euo pipefail
+
+if (( ! $# )); then
+    echo "Usage: $0 command [args ...]" >&2
+    exit 2
+fi
+
+timeout=${WINE_TEST_TIMEOUT:-180}
+if [[ ! $timeout =~ ^[1-9][0-9]*$ ]]; then
+    echo "WINE_TEST_TIMEOUT must be a positive number of seconds." >&2
+    exit 2
+fi
+
+# Keep the prefix off the desktop session's runtime tmpfs.
+work=$(mktemp -d /tmp/wine-test.XXXXXXXXXX)
+unit="${work##*/}.service"
+cleanup()
+{
+    systemctl --user stop "$unit" 2>/dev/null || :
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+# Do not inherit the desktop display, session bus, GPU settings or Wine prefix.
+root=$(dirname "$(dirname "$(realpath "$0")")")
+env_args=(test_server="$root/build64/server/wineserver"
+          PATH=/usr/bin:/bin HOME="$work" TMPDIR="$work" XDG_RUNTIME_DIR="$work"
+          WINEPREFIX="$work/prefix" WINEDLLOVERRIDES="mscoree,mshtml=;winemac.drv,winewayland.drv="
+          WINEDEBUG="${WINEDEBUG:--all}" WINETEST_NO_MT_D3D=1
+          LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe LP_NUM_THREADS=2
+          __GLX_VENDOR_LIBRARY_NAME=mesa)
+for name in WINEARCH "${!WINE_D2D_@}"; do
+    if [[ -v $name ]]; then env_args+=("$name=${!name}"); fi
+done
+
+# An absent software ICD must disable Vulkan, never select a hardware driver.
+icds=
+for file in /usr/share/vulkan/icd.d/lvp*.json; do
+    if [[ -f $file ]]; then icds+=${icds:+:}$file; fi
+done
+env_args+=(VK_DRIVER_FILES="${icds:-/dev/null}" VK_ICD_FILENAMES="${icds:-/dev/null}")
+
+# Expand the inner shell variables only after xvfb-run sets DISPLAY.
+# shellcheck disable=SC2016
+systemd-run --user --unit="$unit" --quiet --wait --pipe --collect --same-dir \
+    --expand-environment=no -p KillMode=control-group -p TimeoutStopSec=5s \
+    -p RuntimeMaxSec="${timeout}s" -p Nice=10 -p CPUQuota=200% \
+    -p MemoryMax=3G -p MemorySwapMax=0 -p TasksMax=256 -p LimitCORE=0 \
+    /usr/bin/env -i "${env_args[@]}" /usr/bin/xvfb-run -a -e /dev/stderr \
+    -s '-screen 0 1280x1024x24 -nolisten tcp -noreset' /bin/sh -ec '
+        xdpyinfo >/dev/null
+        echo "Wine test on Xvfb $DISPLAY with prefix $WINEPREFIX" >&2
+        status=0
+        "$@" || status=$?
+        if [ -d "$WINEPREFIX" ] && [ -x "$test_server" ]; then
+            "$test_server" -k || :
+        fi
+        exit "$status"
+    ' test-xvfb "$@"

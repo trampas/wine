@@ -177,6 +177,7 @@ extern int is_file_executable( const char *name );
 struct memory_view;
 
 extern void init_memory(void);
+extern void init_process_views( struct process *process );
 extern int grow_file( int unix_fd, file_pos_t new_size );
 extern void free_map_addr( client_ptr_t base, mem_size_t size );
 extern struct memory_view *find_mapped_view( struct process *process, client_ptr_t base );

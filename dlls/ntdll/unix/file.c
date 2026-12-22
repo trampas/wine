@@ -2993,13 +2993,14 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
  *
  * Find a file in a directory the hard way, by doing a case-insensitive search.
  * The file found is appended to unix_name at pos.
+ * Clear *check_reparse only if a full scan also ruled out the reparse name.
  * There must be at least MAX_DIR_ENTRY_LEN+2 chars available at pos.
  */
 static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
-                                  BOOLEAN check_case )
+                                  BOOLEAN check_case, BOOLEAN *check_reparse )
 {
     WCHAR buffer[MAX_DIR_ENTRY_LEN];
-    BOOLEAN is_name_8_dot_3;
+    BOOLEAN is_name_8_dot_3, check_alias, reparse_found = FALSE;
     DIR *dir;
     struct dirent *de;
     struct stat st;
@@ -3022,8 +3023,11 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     /* check if it fits in 8.3 so that we don't look for short names if we won't need them */
 
     is_name_8_dot_3 = is_legal_8dot3_name( name, length );
+    /* Wine's generated aliases always have a tilde in the fifth position.
+     * Native VFAT aliases must still be checked for any legal 8.3 name. */
+    check_alias = is_name_8_dot_3 && length >= 8 && name[4] == '~';
 #ifndef VFAT_IOCTL_READDIR_BOTH
-    is_name_8_dot_3 = is_name_8_dot_3 && length >= 8 && name[4] == '~';
+    is_name_8_dot_3 = check_alias;
 #endif
 
     if (!is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name )) goto not_found;
@@ -3086,9 +3090,17 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     }
 
     unix_name[pos - 1] = '/';
+    errno = 0;
     while ((de = readdir( dir )))
     {
-        ret = ntdll_umbstowcs( de->d_name, strlen(de->d_name), buffer, MAX_DIR_ENTRY_LEN );
+        size_t len = strlen( de->d_name );
+
+        if (!check_alias && len < length) continue;
+        ret = ntdll_umbstowcs( de->d_name, len, buffer, MAX_DIR_ENTRY_LEN );
+        /* Wine stores a reparse point as the same name followed by '?'.
+         * Keep looking for a regular file, which takes precedence. */
+        if (check_reparse && ret == length + 1 && buffer[length] == '?' && !wcsnicmp( buffer, name, length ))
+            reparse_found = TRUE;
         if (ret == length && !wcsnicmp( buffer, name, ret ))
         {
             strcpy( unix_name + pos, de->d_name );
@@ -3096,7 +3108,7 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
             return STATUS_SUCCESS;
         }
 
-        if (!is_name_8_dot_3) continue;
+        if (!check_alias) continue;
 
         if (!is_legal_8dot3_name( buffer, ret ))
         {
@@ -3110,6 +3122,7 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
             }
         }
     }
+    if (check_reparse && !errno && !reparse_found) *check_reparse = FALSE;
     closedir( dir );
 
 not_found:
@@ -3564,6 +3577,13 @@ static NTSTATUS resolve_reparse_point( int fd, int root_fd, OBJECT_ATTRIBUTES *a
         int unix_len, int pos, UINT disposition, BOOL open_reparse, BOOL is_unix, unsigned int reparse_count );
 
 
+/* Avoid searching a string of invalid characters for every path character.
+ * Slash handling differs between the device prefix and the components. */
+static inline BOOL is_invalid_nt_char( WCHAR ch )
+{
+    return ch < 32 || ch == '"' || ch == '*' || ch == '<' || ch == '>' || ch == '?' || ch == '|';
+}
+
 /******************************************************************************
  *           lookup_unix_name
  *
@@ -3573,7 +3593,6 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
                                   unsigned int nt_pos, char **buffer, int unix_len, int pos,
                                   UINT disposition, BOOL open_reparse, BOOL is_unix, unsigned int reparse_count )
 {
-    static const WCHAR invalid_charsW[] = { INVALID_NT_CHARS, '/', 0 };
     const WCHAR *name = attr->ObjectName->Buffer + nt_pos;
     unsigned int name_len = (attr->ObjectName->Length / sizeof(WCHAR)) - nt_pos;
     NTSTATUS status;
@@ -3600,9 +3619,8 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
         /* check for invalid characters (all chars except 0 are valid for unix) */
         for ( ; ptr < end && *ptr != '\\'; ptr++)
         {
-            if (!*ptr) return STATUS_OBJECT_NAME_INVALID;
-            if (is_unix) continue;
-            if (*ptr < 32 || wcschr( invalid_charsW, *ptr )) return STATUS_OBJECT_NAME_INVALID;
+            if (is_unix ? !*ptr : (*ptr == '/' || is_invalid_nt_char( *ptr )))
+                return STATUS_OBJECT_NAME_INVALID;
         }
     }
 
@@ -3633,6 +3651,7 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
     {
         const WCHAR *end, *next;
         WCHAR *reparse_name;
+        BOOLEAN check_reparse = TRUE;
 
         end = name;
         while (end < name + name_len && *end != '\\') end++;
@@ -3650,10 +3669,11 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
             unix_name = *buffer = new_name;
         }
 
-        status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix );
+        status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix, &check_reparse );
 
         /* try to resolve it as a reparse point */
-        if (status == STATUS_OBJECT_NAME_NOT_FOUND && (reparse_name = malloc( (end - name + 1) * sizeof(WCHAR) )))
+        if (status == STATUS_OBJECT_NAME_NOT_FOUND && check_reparse
+                && (reparse_name = malloc( (end - name + 1) * sizeof(WCHAR) )))
         {
             int reparse_fd;
 
@@ -3662,11 +3682,11 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
 
             if (!name_len && open_reparse)
             {
-                status = find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix );
+                status = find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix, NULL );
             }
             else
             {
-                if (!find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix )
+                if (!find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix, NULL )
                     && (reparse_fd = openat( root_fd, unix_name, O_RDONLY )) >= 0)
                 {
                     status = resolve_reparse_point( reparse_fd, root_fd, attr, nt_name, nt_pos, next - name, buffer,
@@ -3725,7 +3745,6 @@ static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_S
                                               BOOL open_reparse, unsigned int reparse_count )
 {
     static const WCHAR unixW[] = {'u','n','i','x'};
-    static const WCHAR invalid_charsW[] = { INVALID_NT_CHARS, 0 };
 
     NTSTATUS status = STATUS_SUCCESS;
     unsigned int nt_pos;
@@ -3753,8 +3772,7 @@ static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_S
     for (pos = 0; pos < name_len && pos <= MAX_DIR_ENTRY_LEN; pos++)
     {
         if (name[pos] == '\\') break;
-        if (name[pos] < 32 || wcschr( invalid_charsW, name[pos] ))
-            return STATUS_OBJECT_NAME_INVALID;
+        if (is_invalid_nt_char( name[pos] )) return STATUS_OBJECT_NAME_INVALID;
         prefix[pos] = (name[pos] >= 'A' && name[pos] <= 'Z') ? name[pos] + 'a' - 'A' : name[pos];
     }
     if (pos > MAX_DIR_ENTRY_LEN) return STATUS_OBJECT_NAME_INVALID;

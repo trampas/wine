@@ -472,6 +472,106 @@ static NTSTATUS loader_exec( char **argv, WORD machine )
 }
 
 
+static void get_loader_env( int socketfd, const struct pe_image_info *pe_info, char *socket_env, char *reserve )
+{
+    ULONGLONG start = pe_info->base, end = start + pe_info->map_size;
+
+    if (pe_info->wine_fakedll) start = end = 0;
+    snprintf( socket_env, 64, "WINESERVERSOCKET=%u", socketfd );
+    snprintf( reserve, 64, "WINEPRELOADRESERVE=%x%08x-%x%08x",
+              (UINT)(start >> 32), (UINT)start, (UINT)(end >> 32), (UINT)end );
+}
+
+
+/* Avoid forking a potentially very large address space twice. On Linux
+ * glibc uses CLONE_VM with posix_spawn. Detach in the fresh loader instead,
+ * before it initialises Wine or connects to the server. */
+int spawn_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info,
+                      int unixdir, char *winedebug, BOOL detached, int stdin_fd, int stdout_fd )
+{
+#if defined(__linux__) && defined(__GLIBC__)
+#if __GLIBC_PREREQ(2,29)
+    static char new_session[] = "WINELOADERNOEXEC=setsid", inherit[] = "WINELOADERNOEXEC=fork";
+    WORD machine = (pe_info->image_flags & IMAGE_FLAGS_ComPlusNativeReady) ? native_machine : pe_info->machine;
+    char socket_env[64], reserve[64], **env, **ptr, *alternate;
+    int in = detached ? -1 : stdin_fd, out = detached ? -1 : stdout_fd;
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    sigset_t signals;
+    pid_t pid = -1;
+    size_t capacity = 0, count = 0;
+    int ret;
+
+    /* Alternate loaders may not implement the detach protocol. */
+    if ((alternate = get_alternate_wineloader( machine )))
+    {
+        free( alternate );
+        return -1;
+    }
+    if (posix_spawn_file_actions_init( &actions )) return -1;
+    if (posix_spawnattr_init( &attr )) goto done;
+    sigemptyset( &signals );
+    sigaddset( &signals, SIGPIPE );
+    if (posix_spawnattr_setsigdefault( &attr, &signals ) ||
+        posix_spawnattr_setflags( &attr, POSIX_SPAWN_SETSIGDEF )) goto cleanup;
+
+    if (unixdir != -1 && (posix_spawn_file_actions_addfchdir_np( &actions, unixdir ) ||
+                          posix_spawn_file_actions_addclose( &actions, unixdir ))) goto cleanup;
+    if (in == -1 || out == -1)
+    {
+        int fd = in == -1 ? 0 : 1;
+        if (posix_spawn_file_actions_addopen( &actions, fd, "/dev/null", O_RDWR, 0 )) goto cleanup;
+        if (in == -1) in = fd;
+        if (out == -1) out = fd;
+    }
+    if (in != 0 && posix_spawn_file_actions_adddup2( &actions, in, 0 )) goto cleanup;
+    if (out != 1 && posix_spawn_file_actions_adddup2( &actions, out, 1 )) goto cleanup;
+    if (stdin_fd > 1 && posix_spawn_file_actions_addclose( &actions, stdin_fd )) goto cleanup;
+    if (stdout_fd > 1 && posix_spawn_file_actions_addclose( &actions, stdout_fd )) goto cleanup;
+
+    for (ptr = environ; *ptr; ptr++) capacity++;
+    if (!(env = malloc( (capacity + 5) * sizeof(*env) ))) goto cleanup;
+    get_loader_env( socketfd, pe_info, socket_env, reserve );
+    for (ptr = environ; *ptr; ptr++)
+    {
+        if (!strncmp( *ptr, "WINESERVERSOCKET=", 17 ) || !strncmp( *ptr, "WINEPRELOADRESERVE=", 19 ) ||
+            !strncmp( *ptr, "WINELOADERNOEXEC=", 17 ) || (winedebug && !strncmp( *ptr, "WINEDEBUG=", 10 ))) continue;
+        if (count == capacity)
+        {
+            free( env );
+            goto cleanup;
+        }
+        env[count++] = *ptr;
+    }
+    env[count++] = socket_env;
+    env[count++] = reserve;
+    env[count++] = detached ? new_session : inherit;
+    if (winedebug) env[count++] = winedebug;
+    env[count] = NULL;
+    argv[1] = (char *)wineloader;
+#ifdef HAVE_WINE_PRELOADER
+    if (asprintf( &argv[0], "%s-preloader", wineloader ) >= 0)
+    {
+        ret = posix_spawn( &pid, argv[0], &actions, &attr, argv, env );
+        free( argv[0] );
+    }
+    else ret = ENOMEM;
+    if (ret)
+#endif
+        ret = posix_spawn( &pid, argv[1], &actions, &attr, argv + 1, env );
+    if (ret) pid = -1;
+    free( env );
+cleanup:
+    posix_spawnattr_destroy( &attr );
+done:
+    posix_spawn_file_actions_destroy( &actions );
+    return pid;
+#endif
+#endif
+    return -1;
+}
+
+
 /***********************************************************************
  *           exec_wineloader
  *
@@ -480,19 +580,11 @@ static NTSTATUS loader_exec( char **argv, WORD machine )
 NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info )
 {
     WORD machine = pe_info->machine;
-    ULONGLONG res_start = pe_info->base;
-    ULONGLONG res_end = pe_info->base + pe_info->map_size;
     char preloader_reserve[64], socket_env[64];
 
-    if (pe_info->wine_fakedll) res_start = res_end = 0;
     if (pe_info->image_flags & IMAGE_FLAGS_ComPlusNativeReady) machine = native_machine;
-
     signal( SIGPIPE, SIG_DFL );
-
-    snprintf( socket_env, sizeof(socket_env), "WINESERVERSOCKET=%u", socketfd );
-    snprintf( preloader_reserve, sizeof(preloader_reserve), "WINEPRELOADRESERVE=%x%08x-%x%08x",
-             (UINT)(res_start >> 32), (UINT)res_start, (UINT)(res_end >> 32), (UINT)res_end );
-
+    get_loader_env( socketfd, pe_info, socket_env, preloader_reserve );
     putenv( preloader_reserve );
     putenv( socket_env );
 
@@ -2207,11 +2299,22 @@ static void check_command_line( int argc, char *argv[] )
  */
 DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
 {
+    const char *mode = getenv( "WINELOADERNOEXEC" );
+
+    /* The creating process reaps this short-lived loader. Only the
+     * detached child may initialise the inherited wineserver socket. */
+    if (mode && getenv( "WINESERVERSOCKET" ) && (!strcmp( mode, "fork" ) || !strcmp( mode, "setsid" )))
+    {
+        pid_t pid = fork();
+        if (pid) _exit( pid == -1 );
+        if (!strcmp( mode, "setsid" )) setsid();
+    }
+
     main_argc = argc;
     main_argv = argv;
 
     init_paths();
-    if (!getenv( "WINELOADERNOEXEC" ) || argc <= 1) check_command_line( argc, argv );
+    if (!mode || argc <= 1) check_command_line( argc, argv );
     unsetenv( "WINELOADERNOEXEC" );
 
 #ifdef RLIMIT_NOFILE
