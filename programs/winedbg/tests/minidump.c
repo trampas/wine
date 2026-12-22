@@ -142,25 +142,13 @@ cleanup:
  * test_memory64_read - verify winedbg can read memory from a minidump that
  * uses Memory64ListStream.
  *
- * Synthetic minidump layout (152 bytes):
- *
- *   Offset  Size  Contents
- *   ------  ----  --------
- *        0    32  MINIDUMP_HEADER
- *       32    12  MINIDUMP_DIRECTORY[0] - SystemInfoStream (AMD64 / Win10)
- *       44    12  MINIDUMP_DIRECTORY[1] - Memory64ListStream
- *       56    56  MINIDUMP_SYSTEM_INFO
- *      112     8  MINIDUMP_MEMORY64_LIST.NumberOfMemoryRanges = 1
- *      120     8  MINIDUMP_MEMORY64_LIST.BaseRva = 144
- *      128    16  MINIDUMP_MEMORY_DESCRIPTOR64[0] (addr=0x12340000, size=8)
- *      144     8  Raw memory: DE AD BE EF 12 34 56 78
- *
+ * Provide a thread with an AMD64 context for the debugger expression evaluator.
  * The dump has NO MemoryListStream, so any successful read must use the
  * Memory64ListStream path added by the fix.
  */
 
 #define TEST_MEM_ADDR    0x12340000ULL
-#define MEM64_DUMP_SIZE  152
+#define MEM64_DUMP_SIZE  (224 + sizeof(AMD64_CONTEXT))
 
 static void build_memory64_dump(BYTE *out)
 {
@@ -170,24 +158,25 @@ static void build_memory64_dump(BYTE *out)
 
     put_u32(out+ 0, MDMP_SIGNATURE);
     put_u32(out+ 4, MDMP_VERSION|(1u<<16));
-    put_u32(out+ 8, 2);   put_u32(out+12, 32);   put_u64(out+24, 1);
+    put_u32(out+8, 3); put_u32(out+12, 32); put_u64(out+24, 1);
 
-    put_u32(out+32, SystemInfoStream);   put_u32(out+36, 56);  put_u32(out+40, 56);
-    put_u32(out+44, Memory64ListStream); put_u32(out+48, 32);  put_u32(out+52, 112);
+    put_u32(out+32, SystemInfoStream); put_u32(out+36, 56); put_u32(out+40, 68);
+    put_u32(out+44, Memory64ListStream); put_u32(out+48, 32); put_u32(out+52, 128);
+    put_u32(out+56, ThreadListStream); put_u32(out+60, 52); put_u32(out+64, 168);
 
     /* MINIDUMP_SYSTEM_INFO: AMD64 / Win10 */
-    put_u16(out+56, 9);  put_u16(out+58, 6);
-    out[62]=1; out[63]=1;
-    put_u32(out+64, 10); put_u32(out+68, 0); put_u32(out+72, 19041);
-    put_u32(out+76, 2);
+    put_u16(out+68, 9); put_u16(out+70, 6);
+    out[74]=1; out[75]=1;
+    put_u32(out+76, 10); put_u32(out+80, 0); put_u32(out+84, 19041);
+    put_u32(out+88, 2);
 
-    /* MINIDUMP_MEMORY64_LIST */
-    put_u64(out+112, 1); put_u64(out+120, 144);
-
-    /* MINIDUMP_MEMORY_DESCRIPTOR64[0] */
-    put_u64(out+128, TEST_MEM_ADDR); put_u64(out+136, 8);
-
-    memcpy(out+144, pattern, sizeof(pattern));
+    /* One memory range, followed by its bytes. */
+    put_u64(out+128, 1); put_u64(out+136, 160);
+    put_u64(out+144, TEST_MEM_ADDR); put_u64(out+152, sizeof(pattern));
+    put_u32(out+168, 1); put_u32(out+172, 1);
+    put_u32(out+212, sizeof(AMD64_CONTEXT)); put_u32(out+216, 224);
+    put_u32(out+224+offsetof(AMD64_CONTEXT, ContextFlags), CONTEXT_AMD64_FULL);
+    memcpy(out+160, pattern, sizeof(pattern));
 }
 
 static void test_memory64_read(void)
@@ -200,17 +189,14 @@ static void test_memory64_read(void)
     if (!write_temp_file(dump_buf, MEM64_DUMP_SIZE, dump_path))
     { skip("Could not write temp minidump (%lu)\n", GetLastError()); return; }
 
-    snprintf(cmd, sizeof(cmd), "x /8bx 0x%I64x\nquit\n", TEST_MEM_ADDR);
+    snprintf(cmd, sizeof(cmd), "thread 1\nx /8b 0x%I64x\nquit\n", TEST_MEM_ADDR);
     output = run_winedbg(dump_path, cmd, NULL);
     DeleteFileA(dump_path);
 
     if (!output) { skip("Could not launch winedbg (%lu)\n", GetLastError()); return; }
 
-    ok(strstr(output, "de") != NULL, "Expected 0xde in output\n");
-    ok(strstr(output, "ad") != NULL, "Expected 0xad in output\n");
-    ok(strstr(output, "be") != NULL, "Expected 0xbe in output\n");
-    ok(strstr(output, "ef") != NULL, "Expected 0xef in output\n");
-    ok(strstr(output, "12340000") != NULL, "Expected address 0x12340000 in output\n");
+    ok(strstr(output, "de ad be ef 12 34 56 78") != NULL, "Expected memory bytes, got %s\n", output);
+    ok(strstr(output, "12340000") != NULL, "Expected address 0x12340000, got %s\n", output);
 
     HeapFree(GetProcessHeap(), 0, output);
 }
