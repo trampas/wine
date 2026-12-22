@@ -24210,6 +24210,7 @@ wine_fn_config_makefile programs/shutdown enable_shutdown
 wine_fn_config_makefile programs/sort enable_sort
 wine_fn_config_makefile programs/spoolsv enable_spoolsv
 wine_fn_config_makefile programs/start enable_start
+wine_fn_config_makefile programs/start/tests enable_tests
 wine_fn_config_makefile programs/subst enable_subst
 wine_fn_config_makefile programs/svchost enable_svchost
 wine_fn_config_makefile programs/systeminfo enable_systeminfo

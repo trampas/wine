@@ -21,6 +21,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include "wine/test.h"
 
 /* Spawn start.exe with a constructed command line and return its exit code.
@@ -106,8 +107,33 @@ static void test_short_url_works(void)
     ok(exit_code != 0xFFFFFFFF, "failed to launch start.exe\n");
 }
 
+static void test_search_path(void)
+{
+    char system[MAX_PATH], path[2 * MAX_PATH + 64], ext[MAX_PATH + 32];
+    char *old_path, *old_ext;
+    DWORD len, code;
+
+    len = GetSystemDirectoryA(system, ARRAY_SIZE(system));
+    if (!len || len >= ARRAY_SIZE(system)) return;
+    old_path = getenv("PATH");
+    old_ext = getenv("PATHEXT");
+
+    /* Empty and oversized entries must not prevent a later valid match. */
+    memset(path, 'a', MAX_PATH + 1);
+    snprintf(path + MAX_PATH + 1, sizeof(path) - MAX_PATH - 1, ";;\"\";\"%s\";", system);
+    memset(ext, 'b', MAX_PATH + 1);
+    strcpy(ext + MAX_PATH + 1, ";.EXE");
+    SetEnvironmentVariableA("PATH", path);
+    SetEnvironmentVariableA("PATHEXT", ext);
+    code = run_start_exe("/wait cmd /c exit 37");
+    SetEnvironmentVariableA("PATH", old_path);
+    SetEnvironmentVariableA("PATHEXT", old_ext);
+    ok(code == 37, "Expected child exit code 37, got %#lx.\n", code);
+}
+
 START_TEST(start)
 {
+    test_search_path();
     test_short_url_works();
     test_long_url_does_not_crash();
 }

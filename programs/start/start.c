@@ -297,70 +297,34 @@ static BOOL search_path(const WCHAR *firstParam, WCHAR **full_path)
                                          MAX_PATH, including null character */
     WCHAR *lastSlash;
     WCHAR  pathext[MAXSTRING];
-    BOOL  extensionsupplied = FALSE;
+    BOOL  extensionsupplied, explicit_path;
+    size_t stem_len;
     DWORD len;
 
-    /* Bail immediately for URLs: there is no executable to find on PATH for
-     * "https://..." inputs, and continuing into the path-search code below
-     * would overflow stemofsearch[MAX_PATH] for any URL longer than 260 chars
-     * (OAuth/SAML URLs routinely are). The caller falls back to
-     * ShellExecuteExW with the original untruncated string. Without this
-     * early-out, Altium Designer 26's Sign In segfaulted start.exe
-     * (STATUS_ACCESS_VIOLATION at search_path's lstrcpyW), the browser
-     * never launched, and Altium's "Use your browser to complete the sign in
-     * process" dialog hung forever — a textbook silent failure mode. */
-    if (is_url_like(firstParam)) {
-        WINE_TRACE("input %s looks like a URL; skipping PATH search\n",
-                   wine_dbgstr_w(firstParam));
+    /* Leave URLs and unsupported paths intact for ShellExecuteExW. */
+    if (is_url_like(firstParam) || wcslen(firstParam) >= ARRAY_SIZE(stemofsearch))
         return FALSE;
-    }
 
-    /* Calculate the search path and stem to search for */
-    if (wcspbrk (firstParam, L"/\\:") == NULL) {  /* No explicit path given, search path */
+    explicit_path = !!wcspbrk(firstParam, L"/\\:");
+    if (!explicit_path)
+    {
         lstrcpyW(pathtosearch, L".;");
-        len = GetEnvironmentVariableW(L"PATH", &pathtosearch[2], ARRAY_SIZE(pathtosearch)-2);
-        if ((len == 0) || (len >= ARRAY_SIZE(pathtosearch) - 2)) {
-            lstrcpyW (pathtosearch, L".");
-        }
-        if (wcschr(firstParam, '.') != NULL) extensionsupplied = TRUE;
-        if (lstrlenW(firstParam) >= MAX_PATH) {
-            WINE_WARN("input too long for path search (%u >= MAX_PATH); "
-                      "ShellExecuteExW will be tried with the full string\n",
-                      lstrlenW(firstParam));
-            return FALSE;
-        }
-
-        lstrcpyW(stemofsearch, firstParam);
-
-    } else {
-
-        /* Belt-and-suspenders even after the URL early-out: GetFullPathNameW
-         * can return a path longer than the source (e.g. relative paths get
-         * expanded), and lstrcpyW into stemofsearch[MAX_PATH] would overflow
-         * the stack buffer. Refuse rather than corrupt. */
-        if (lstrlenW(firstParam) >= MAX_PATH) {
-            WINE_WARN("input too long for path search (%u >= MAX_PATH); "
-                      "refusing to avoid buffer overflow in stemofsearch\n",
-                      lstrlenW(firstParam));
-            return FALSE;
-        }
-
-        /* Convert eg. ..\fred to include a directory by removing file part */
-        GetFullPathNameW(firstParam, ARRAY_SIZE(pathtosearch), pathtosearch, NULL);
-        lastSlash = wcsrchr(pathtosearch, '\\');
-        if (lastSlash && wcschr(lastSlash, '.') != NULL) extensionsupplied = TRUE;
-        if (lastSlash && lstrlenW(lastSlash + 1) >= MAX_PATH) {
-            WINE_WARN("expanded path's final component too long (%u >= MAX_PATH); "
-                      "refusing to avoid buffer overflow in stemofsearch\n",
-                      lstrlenW(lastSlash + 1));
-            return FALSE;
-        }
-        lstrcpyW(stemofsearch, lastSlash ? lastSlash + 1 : pathtosearch);
-
-        /* Reduce pathtosearch to a path with trailing '\' to support c:\a.bat and
-           c:\windows\a.bat syntax                                                 */
-        if (lastSlash) *(lastSlash + 1) = 0x00;
+        len = GetEnvironmentVariableW(L"PATH", pathtosearch + 2, ARRAY_SIZE(pathtosearch) - 2);
+        if (!len || len >= ARRAY_SIZE(pathtosearch) - 2) pathtosearch[1] = 0;
+        wcscpy(stemofsearch, firstParam);
     }
+    else
+    {
+        len = GetFullPathNameW(firstParam, ARRAY_SIZE(pathtosearch), pathtosearch, NULL);
+        if (!len || len >= ARRAY_SIZE(pathtosearch)) return FALSE;
+
+        lastSlash = wcsrchr(pathtosearch, L'\\');
+        if (!lastSlash || wcslen(lastSlash + 1) >= ARRAY_SIZE(stemofsearch)) return FALSE;
+        wcscpy(stemofsearch, lastSlash + 1);
+        lastSlash[1] = 0;
+    }
+    stem_len = wcslen(stemofsearch);
+    extensionsupplied = wcschr(stemofsearch, L'.') != NULL;
 
     /* Now extract PATHEXT */
     len = GetEnvironmentVariableW(L"PATHEXT", pathext, ARRAY_SIZE(pathext));
@@ -374,47 +338,34 @@ static BOOL search_path(const WCHAR *firstParam, WCHAR **full_path)
                wine_dbgstr_w(stemofsearch));
     while (pathposn) {
         WCHAR  thisDir[MAX_PATH] = {'\0'};
-        int    length            = 0;
-        WCHAR *pos               = NULL;
+        size_t length;
+        WCHAR *pos, *dir = pathposn;
         BOOL  found             = FALSE;
         BOOL inside_quotes      = FALSE;
 
         /* Work on the first directory on the search path */
         pos = pathposn;
-        while ((inside_quotes || *pos != ';') && *pos != 0)
+        while (*pos && (explicit_path || inside_quotes || *pos != ';'))
         {
             if (*pos == '"')
                 inside_quotes = !inside_quotes;
             pos++;
         }
 
-        if (*pos) { /* Reached semicolon */
-            memcpy(thisDir, pathposn, (pos-pathposn) * sizeof(WCHAR));
-            thisDir[(pos-pathposn)] = 0x00;
-            pathposn = pos+1;
-        } else {    /* Reached string end */
-            lstrcpyW(thisDir, pathposn);
-            pathposn = NULL;
-        }
+        pathposn = *pos ? pos + 1 : NULL;
+        if (*dir == '"') dir++;
+        if (pos > dir && pos[-1] == '"') pos--;
+        length = pos - dir;
+        if (!length || length >= ARRAY_SIZE(temp)) continue;
+        memcpy(temp, dir, length * sizeof(*temp));
+        temp[length] = 0;
 
-        /* Remove quotes */
-        length = lstrlenW(thisDir);
-        if (thisDir[length - 1] == '"')
-            thisDir[length - 1] = 0;
-
-        if (*thisDir != '"')
-            lstrcpyW(temp, thisDir);
-        else
-            lstrcpyW(temp, thisDir + 1);
-
-        /* Since you can have eg. ..\.. on the path, need to expand
-           to full information                                      */
-        GetFullPathNameW(temp, MAX_PATH, thisDir, NULL);
-
-        /* 1. If extension supplied, see if that file exists */
-        if (thisDir[lstrlenW(thisDir) - 1] != '\\') lstrcatW(thisDir, L"\\");
-        lstrcatW(thisDir, stemofsearch);
-        pos = &thisDir[lstrlenW(thisDir)]; /* Pos = end of name */
+        len = GetFullPathNameW(temp, ARRAY_SIZE(thisDir), thisDir, NULL);
+        if (!len || len >= ARRAY_SIZE(thisDir)) continue;
+        if (thisDir[len - 1] != L'\\') thisDir[len++] = L'\\';
+        if (len + stem_len >= ARRAY_SIZE(thisDir)) continue;
+        wcscpy(thisDir + len, stemofsearch);
+        pos = thisDir + len + stem_len;
 
         /* 1. If extension supplied, see if that file exists */
         if (extensionsupplied) {
@@ -427,26 +378,24 @@ static BOOL search_path(const WCHAR *firstParam, WCHAR **full_path)
         if (!found) {
             HANDLE          h;
             WIN32_FIND_DATAW finddata;
+            size_t remaining = ARRAY_SIZE(thisDir) - (pos - thisDir);
 
-            lstrcatW(thisDir, L".*");
+            if (remaining < ARRAY_SIZE(L".*")) continue;
+            wcscpy(pos, L".*");
             h = FindFirstFileW(thisDir, &finddata);
-            FindClose(h);
             if (h != INVALID_HANDLE_VALUE) {
-
                 WCHAR *thisExt = pathext;
 
-                /* 3. Yes - Try each path ext */
+                FindClose(h);
                 while (thisExt) {
                     WCHAR *nextExt = wcschr(thisExt, ';');
+                    size_t ext_len = nextExt ? nextExt - thisExt : wcslen(thisExt);
+                    WCHAR *ext = thisExt;
 
-                    if (nextExt) {
-                        memcpy(pos, thisExt, (nextExt-thisExt) * sizeof(WCHAR));
-                        pos[(nextExt-thisExt)] = 0x00;
-                        thisExt = nextExt+1;
-                    } else {
-                        lstrcpyW(pos, thisExt);
-                        thisExt = NULL;
-                    }
+                    thisExt = nextExt ? nextExt + 1 : NULL;
+                    if (ext_len >= remaining) continue;
+                    memcpy(pos, ext, ext_len * sizeof(*pos));
+                    pos[ext_len] = 0;
 
                     if (GetFileAttributesW(thisDir) != INVALID_FILE_ATTRIBUTES) {
                         found = TRUE;
