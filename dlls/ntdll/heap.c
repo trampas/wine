@@ -1797,16 +1797,6 @@ static inline struct block *group_get_block( struct group *group, SIZE_T block_s
     return (struct block *)(first_block + index * block_size);
 }
 
-/* lookup a free block using the group free_bits, the current thread must own the group */
-static inline struct block *group_find_free_block( struct group *group, SIZE_T block_size )
-{
-    ULONG i, free_bits = ReadNoFence( &group->free_bits );
-    /* free_bits will never be 0 as the group is unlinked when it's fully used */
-    BitScanForward( &i, free_bits );
-    InterlockedAnd( &group->free_bits, ~(1 << i) );
-    return group_get_block( group, block_size, i );
-}
-
 /* allocate a new group block using non-LFH allocation, returns a group owned by current thread */
 static struct group *group_allocate( struct heap *heap, ULONG flags, SIZE_T block_size )
 {
@@ -1919,6 +1909,7 @@ static NTSTATUS heap_release_bin_group( struct heap *heap, ULONG flags, struct b
 static struct block *find_free_bin_block( struct heap *heap, ULONG flags, SIZE_T block_size, struct bin *bin )
 {
     ULONG affinity = heap_current_thread_affinity();
+    ULONG bits, remaining, index;
     struct block *block;
     struct group *group;
 
@@ -1928,10 +1919,19 @@ static struct block *find_free_bin_block( struct heap *heap, ULONG flags, SIZE_T
     if (!(group = heap_acquire_bin_group( heap, flags, block_size, bin ))) return NULL;
     group->affinity = affinity;
 
-    block = group_find_free_block( group, block_size );
+    /* Only the owner can clear bits. Claim the lowest free block and mark a
+     * full group in one operation. A concurrent free can only add bits, so
+     * retry with the new mask instead of losing a newly available block. */
+    do
+    {
+        bits = ReadNoFence( &group->free_bits );
+        remaining = bits & (bits - 1);
+    } while (InterlockedCompareExchange( &group->free_bits, remaining ? remaining : GROUP_FLAG_FREE, bits ) != bits);
 
-    /* serialize with heap_free_block_lfh: atomically set GROUP_FLAG_FREE when the free bits are all 0. */
-    if (ReadNoFence( &group->free_bits ) || InterlockedCompareExchange( &group->free_bits, GROUP_FLAG_FREE, 0 ))
+    BitScanForward( &index, bits );
+    block = group_get_block( group, block_size, index );
+
+    if (remaining)
     {
         /* if GROUP_FLAG_FREE isn't set, thread is responsible for putting it back into group list. */
         if ((group = InterlockedExchangePointer( (void *)bin_get_affinity_group( bin, affinity ), group )))

@@ -3895,6 +3895,72 @@ static void test_heap_reuse(void)
     ok( HeapDestroy( heap ), "HeapDestroy failed.\n" );
 }
 
+struct shared_blocks
+{
+    HANDLE heap;
+    DWORD *blocks[1024];
+};
+
+static DWORD WINAPI free_even_blocks( void *arg )
+{
+    struct shared_blocks *data = arg;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(data->blocks); i += 2)
+    {
+        if (*data->blocks[i] != i || !HeapFree( data->heap, 0, data->blocks[i] )) return 1;
+    }
+    return 0;
+}
+
+static void test_heap_concurrent_free(void)
+{
+    struct shared_blocks data;
+    HANDLE thread;
+    DWORD exit_code;
+    unsigned int i, round;
+
+    data.heap = HeapCreate( 0, 0, 0 );
+    ok( !!data.heap, "HeapCreate failed, error %lu.\n", GetLastError() );
+    if (!data.heap) return;
+
+    for (round = 0; round < 8; round++)
+    {
+        for (i = 0; i < ARRAY_SIZE(data.blocks); i++)
+        {
+            data.blocks[i] = HeapAlloc( data.heap, 0, 64 );
+            ok( !!data.blocks[i], "Allocation %u failed.\n", i );
+            if (!data.blocks[i]) goto done;
+            *data.blocks[i] = i;
+        }
+
+        /* Free adjacent blocks from different threads while refilling the same size class. */
+        thread = CreateThread( NULL, 0, free_even_blocks, &data, 0, NULL );
+        ok( !!thread, "CreateThread failed, error %lu.\n", GetLastError() );
+        if (!thread) goto done;
+        for (i = 1; i < ARRAY_SIZE(data.blocks); i += 2)
+        {
+            ok( *data.blocks[i] == i, "Block %u overwritten.\n", i );
+            ok( HeapFree( data.heap, 0, data.blocks[i] ), "Free %u failed.\n", i );
+            data.blocks[i] = HeapAlloc( data.heap, 0, 64 );
+            ok( !!data.blocks[i], "Replacement %u failed.\n", i );
+            if (data.blocks[i]) *data.blocks[i] = ~i;
+        }
+        WaitForSingleObject( thread, INFINITE );
+        ok( GetExitCodeThread( thread, &exit_code ) && !exit_code, "Worker failed.\n" );
+        CloseHandle( thread );
+        for (i = 1; i < ARRAY_SIZE(data.blocks); i += 2)
+        {
+            if (!data.blocks[i]) continue;
+            ok( *data.blocks[i] == ~i, "Replacement %u overwritten.\n", i );
+            ok( HeapFree( data.heap, 0, data.blocks[i] ), "Free %u failed.\n", i );
+        }
+        ok( HeapValidate( data.heap, 0, NULL ), "Invalid heap after round %u.\n", round );
+    }
+done:
+    ok( HeapDestroy( data.heap ), "HeapDestroy failed.\n" );
+}
+
 START_TEST(heap)
 {
     int argc;
@@ -3911,6 +3977,7 @@ START_TEST(heap)
 
     test_HeapCreate();
     test_heap_reuse();
+    test_heap_concurrent_free();
     test_GlobalAlloc();
     test_LocalAlloc();
 
