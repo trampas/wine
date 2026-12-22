@@ -33,7 +33,7 @@ int main(void)
 {
     WNDCLASSA wc = {0};
     HWND coordinator, prefs, redirector, filedlg;
-    ULONG_PTR xid_coord = 0, xid_prefs = 0, xid_redirector = 0, xid_filedlg = 0;
+    unsigned long xid_coord = 0, xid_prefs = 0, xid_redirector = 0, xid_filedlg = 0;
     MSG msg;
     DWORD start;
 
@@ -70,10 +70,10 @@ int main(void)
                             140, 140, 420, 260, redirector, "filedlg");
     ShowWindow(filedlg, SW_SHOW);
 
-    xid_coord = (ULONG_PTR)GetPropA(coordinator, "__wine_x11_whole_window");
-    xid_prefs = (ULONG_PTR)GetPropA(prefs, "__wine_x11_whole_window");
-    xid_redirector = (ULONG_PTR)GetPropA(redirector, "__wine_x11_whole_window");
-    xid_filedlg = (ULONG_PTR)GetPropA(filedlg, "__wine_x11_whole_window");
+    xid_coord = (unsigned long)(ULONG_PTR)GetPropA(coordinator, "__wine_x11_whole_window");
+    xid_prefs = (unsigned long)(ULONG_PTR)GetPropA(prefs, "__wine_x11_whole_window");
+    xid_redirector = (unsigned long)(ULONG_PTR)GetPropA(redirector, "__wine_x11_whole_window");
+    xid_filedlg = (unsigned long)(ULONG_PTR)GetPropA(filedlg, "__wine_x11_whole_window");
 
     printf("coord_hwnd=%p coord_xid=0x%lx\n", coordinator, xid_coord);
     printf("prefs_hwnd=%p prefs_xid=0x%lx\n", prefs, xid_prefs);
