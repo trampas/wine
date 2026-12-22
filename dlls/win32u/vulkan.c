@@ -157,7 +157,7 @@ struct swapchain
     VkExtent2D extents;
     uint64_t last_present_id;
     DWORD last_present_tick;
-    BOOL has_presented;
+    BOOL has_presented, follow_idle_present;
 };
 
 static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
@@ -2044,12 +2044,17 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
         BOOL has_id = ids && ids->swapchainCount == 1 && ids->pPresentIds && ids->pPresentIds[0];
         DWORD now = NtGetTickCount();
 
-        /* Menu commands and invalidations may have no input on this HWND.
-         * After a pause, the next frame may be the only one. Keep rapid
-         * motion asynchronous unless a discrete input needs completion. */
+        /* A newly shown dialog may present a background followed immediately
+         * by its contents, then stop presenting until the next input. Wait
+         * for both copies, without serializing a continuous render loop. */
         if (ReadNoFence( &surface->client->offscreen ))
-            wait_for_frame = consume_input_present( surface->hwnd, TRUE ) || !chain->has_presented
-                    || now - chain->last_present_tick >= PRESENT_IDLE_MS;
+        {
+            BOOL idle = !chain->has_presented || now - chain->last_present_tick >= PRESENT_IDLE_MS;
+
+            wait_for_frame = consume_input_present( surface->hwnd, TRUE ) || idle || chain->follow_idle_present;
+            chain->follow_idle_present = idle;
+        }
+        else chain->follow_idle_present = FALSE;
         chain->last_present_tick = now;
         /* With present IDs, avoid attributing damage from an outstanding frame
          * to this one. Without IDs the drawable update is our only signal. */
