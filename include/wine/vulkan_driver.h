@@ -212,7 +212,8 @@ struct vulkan_device
     ALL_VK_DEVICE_FUNCS
 #undef USE_VK_FUNC
 
-    enum { WAIT_PRESENT_NONE, WAIT_PRESENT_ALL, WAIT_PRESENT_RELEASE, WAIT_PRESENT_DAMAGE } wait_offscreen_present;
+    enum { WAIT_PRESENT_NONE, WAIT_PRESENT_ALL, WAIT_PRESENT_RELEASE, WAIT_PRESENT_DAMAGE,
+           WAIT_PRESENT_DAMAGE_ONLY } wait_offscreen_present;
     uint64_t queue_count;
     struct vulkan_queue queues[];
 };

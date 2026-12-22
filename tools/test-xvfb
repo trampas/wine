@@ -45,6 +45,11 @@ for file in /usr/share/vulkan/icd.d/lvp*.json; do
 done
 env_args+=(VK_DRIVER_FILES="${icds:-/dev/null}" VK_ICD_FILENAMES="${icds:-/dev/null}")
 
+# Xvfb advertises a zero refresh rate through RandR. Some DXGI clients
+# need Wine's fixed-rate fallback for a virtual screen.
+screen_args='-screen 0 1280x1024x24 -nolisten tcp -noreset'
+if [[ ${WINE_TEST_DISABLE_RANDR:-0} == 1 ]]; then screen_args+=' -extension RANDR'; fi
+
 # Expand the inner shell variables only after xvfb-run sets DISPLAY.
 # shellcheck disable=SC2016
 systemd-run --user --unit="$unit" --quiet --wait --pipe --collect --same-dir \
@@ -52,7 +57,7 @@ systemd-run --user --unit="$unit" --quiet --wait --pipe --collect --same-dir \
     -p RuntimeMaxSec="${timeout}s" -p Nice=10 -p CPUQuota=200% \
     -p MemoryMax=3G -p MemorySwapMax=0 -p TasksMax=256 -p LimitCORE=0 \
     /usr/bin/env -i "${env_args[@]}" /usr/bin/xvfb-run -a -e /dev/stderr \
-    -s '-screen 0 1280x1024x24 -nolisten tcp -noreset' /bin/sh -ec '
+    -s "$screen_args" /bin/sh -ec '
         xdpyinfo >/dev/null
         echo "Wine test on Xvfb $DISPLAY with prefix $WINEPREFIX" >&2
         status=0

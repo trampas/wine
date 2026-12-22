@@ -157,6 +157,7 @@ struct swapchain
     VkExtent2D extents;
     uint64_t last_present_id;
     DWORD last_present_tick;
+    BOOL has_presented;
 };
 
 static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
@@ -769,6 +770,7 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
     struct vulkan_physical_device *physical_device = vulkan_physical_device_from_handle( client_physical_device );
     struct vulkan_instance *instance = physical_device->instance;
     VkDevice host_device, client_device = *client_device_ptr;
+    const char *wait;
     struct vulkan_device *device;
     unsigned int queue_count, i;
     struct mempool pool = {0};
@@ -801,18 +803,18 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
     ALL_VK_DEVICE_FUNCS
 #undef USE_VK_FUNC
 
-    if (device->extensions.has_VK_KHR_present_wait && device->p_vkWaitForPresentKHR)
+    if ((wait = getenv( "WINE_VULKAN_WAIT_OFFSCREEN" )))
     {
         const VkPhysicalDevicePresentWaitFeaturesKHR *features;
-        const char *wait = getenv( "WINE_VULKAN_WAIT_OFFSCREEN" );
+        BOOL can_wait;
 
         features = find_next_struct( create_info->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR );
-        if (features && features->presentWait && wait)
-        {
-            if (!strcmp( wait, "1" )) device->wait_offscreen_present = WAIT_PRESENT_ALL;
-            else if (!strcmp( wait, "damage" )) device->wait_offscreen_present = WAIT_PRESENT_DAMAGE;
-            else if (!strcmp( wait, "release" )) device->wait_offscreen_present = WAIT_PRESENT_RELEASE;
-        }
+        can_wait = device->extensions.has_VK_KHR_present_wait && device->p_vkWaitForPresentKHR
+                && features && features->presentWait;
+        if (!strcmp( wait, "damage" ))
+            device->wait_offscreen_present = can_wait ? WAIT_PRESENT_DAMAGE : WAIT_PRESENT_DAMAGE_ONLY;
+        else if (can_wait && !strcmp( wait, "1" )) device->wait_offscreen_present = WAIT_PRESENT_ALL;
+        else if (can_wait && !strcmp( wait, "release" )) device->wait_offscreen_present = WAIT_PRESENT_RELEASE;
     }
 
     for (i = 0; i < create_info->queueCreateInfoCount; i++) init_device_queues( device, create_info->pQueueCreateInfos + i, client_device );
@@ -1961,15 +1963,29 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
     return res;
 }
 
+#define PRESENT_IDLE_MS 50
+
 /* Consume pending input on the presenting window only. Never hold the user
  * lock while waiting for the host presentation engine. */
-static BOOL consume_input_present( HWND hwnd )
+static BOOL consume_input_present( HWND hwnd, BOOL follow_release )
 {
     WND *win = get_win_ptr( hwnd );
     BOOL pending;
 
     if (!win || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return FALSE;
     pending = !!(win->flags & WIN_INPUT_PRESENT);
+    /* The first present can just erase a rubber band. Also synchronize the
+     * selection redraws immediately following it, until the next drag or
+     * the idle threshold. Do not extend the deadline on every frame. */
+    if (win->flags & WIN_RELEASE_PRESENT)
+    {
+        DWORD now = NtGetTickCount();
+
+        if (pending) win->release_present_tick = now;
+        if (!follow_release || now - win->release_present_tick >= PRESENT_IDLE_MS)
+            win->flags &= ~WIN_RELEASE_PRESENT;
+        else pending = TRUE;
+    }
     win->flags &= ~WIN_INPUT_PRESENT;
     release_win_ptr( win );
     return pending;
@@ -1984,7 +2000,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
     const VkSwapchainKHR *client_swapchains;
     const VkPresentIdKHR *ids;
     void *damage = NULL;
-    BOOL wait_for_frame = FALSE, monitor_damage;
+    BOOL wait_for_frame = FALSE, damage_mode, monitor_damage;
     VkResult res;
 
     TRACE( "queue %p, present_info %p\n", queue, present_info );
@@ -2016,26 +2032,34 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
         client_surface_update( surface->client );
     }
 
-    ids = device->wait_offscreen_present ? find_next_struct( present_info->pNext, VK_STRUCTURE_TYPE_PRESENT_ID_KHR ) : NULL;
-    /* XDamage reports a drawable update without a present ID. Only use
-     * it if the previous frame is complete and there is one swapchain. */
-    monitor_damage = device->wait_offscreen_present == WAIT_PRESENT_DAMAGE && present_info->swapchainCount == 1;
-    if (monitor_damage && ids && ids->pPresentIds && ids->swapchainCount == 1 && ids->pPresentIds[0])
+    ids = device->wait_offscreen_present && device->wait_offscreen_present != WAIT_PRESENT_DAMAGE_ONLY
+            ? find_next_struct( present_info->pNext, VK_STRUCTURE_TYPE_PRESENT_ID_KHR ) : NULL;
+    damage_mode = device->wait_offscreen_present == WAIT_PRESENT_DAMAGE
+            || device->wait_offscreen_present == WAIT_PRESENT_DAMAGE_ONLY;
+    monitor_damage = damage_mode && present_info->swapchainCount == 1;
+    if (monitor_damage)
     {
         struct swapchain *chain = swapchain_from_handle( client_swapchains[0] );
         struct surface *surface = chain->surface;
+        BOOL has_id = ids && ids->swapchainCount == 1 && ids->pPresentIds && ids->pPresentIds[0];
         DWORD now = NtGetTickCount();
 
         /* Menu commands and invalidations may have no input on this HWND.
          * After a pause, the next frame may be the only one. Keep rapid
          * motion asynchronous unless a discrete input needs completion. */
         if (ReadNoFence( &surface->client->offscreen ))
-            wait_for_frame = consume_input_present( surface->hwnd ) || !chain->last_present_id
-                    || now - chain->last_present_tick >= 50;
+            wait_for_frame = consume_input_present( surface->hwnd, TRUE ) || !chain->has_presented
+                    || now - chain->last_present_tick >= PRESENT_IDLE_MS;
         chain->last_present_tick = now;
-        if (wait_for_frame && driver_funcs->p_prepare_present && driver_funcs->p_complete_present && chain->last_present_id
-                && !device->p_vkWaitForPresentKHR( device->host.device, swapchains[0], chain->last_present_id, 0 ))
-            damage = driver_funcs->p_prepare_present( surface->client );
+        /* With present IDs, avoid attributing damage from an outstanding frame
+         * to this one. Without IDs the drawable update is our only signal. */
+        if (wait_for_frame && driver_funcs->p_prepare_present && driver_funcs->p_complete_present
+                && (chain->last_present_id || !has_id))
+        {
+            if (!chain->last_present_id || !device->p_vkWaitForPresentKHR( device->host.device,
+                    swapchains[0], chain->last_present_id, 0 ))
+                damage = driver_funcs->p_prepare_present( surface->client );
+        }
     }
     res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
 
@@ -2047,9 +2071,12 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
         uint64_t timeout = 50000000;
         RECT client_rect;
 
-        if (device->wait_offscreen_present == WAIT_PRESENT_DAMAGE)
+        if (damage_mode)
+        {
+            swapchain->has_presented = swapchain_res >= 0;
             swapchain->last_present_id = ids && ids->pPresentIds && i < ids->swapchainCount && swapchain_res >= 0
                     ? ids->pPresentIds[i] : 0;
+        }
         if (damage)
         {
             LARGE_INTEGER start, end, freq;
@@ -2078,7 +2105,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
                 && (swapchain_res == VK_SUCCESS || swapchain_res == VK_SUBOPTIMAL_KHR)
                 && ReadNoFence( &surface->client->offscreen )
                 && (device->wait_offscreen_present == WAIT_PRESENT_ALL || wait_for_frame
-                    || (!monitor_damage && consume_input_present( surface->hwnd ))))
+                    || (!monitor_damage && consume_input_present( surface->hwnd, FALSE ))))
         {
             VkResult wait = device->p_vkWaitForPresentKHR( device->host.device, swapchains[i], ids->pPresentIds[i], timeout );
             if (wait != VK_SUCCESS) TRACE( "Offscreen present wait returned %d.\n", wait );
