@@ -25,6 +25,8 @@
 #include "config.h"
 
 #include <stdarg.h>
+#include <poll.h>
+#include <dlfcn.h>
 #include <string.h>
 
 #include "windef.h"
@@ -32,6 +34,12 @@
 #include "winreg.h"
 #include "x11drv.h"
 #include "xcomposite.h"
+#ifdef __has_include
+#if __has_include(<X11/extensions/Xdamage.h>)
+#include <X11/extensions/Xdamage.h>
+#define USE_PRESENT_DAMAGE
+#endif
+#endif
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(x11drv);
@@ -282,6 +290,64 @@ static struct x11drv_client_surface *impl_from_client_surface( struct client_sur
 {
     return CONTAINING_RECORD( client, struct x11drv_client_surface, client );
 }
+
+#ifdef USE_PRESENT_DAMAGE
+/* A private connection keeps the damage event out of the application's
+ * input queue. Only a single sparse present is monitored at a time. */
+static typeof(XDamageQueryExtension) *damage_query_extension;
+static typeof(XDamageQueryVersion) *damage_query_version;
+static typeof(XDamageCreate) *damage_create;
+
+static void init_present_damage(void)
+{
+    void *lib = dlopen("libXdamage.so.1", RTLD_NOW);
+
+    if (!lib) return;
+    damage_query_extension = dlsym(lib, "XDamageQueryExtension");
+    damage_query_version = dlsym(lib, "XDamageQueryVersion");
+    if (damage_query_extension && damage_query_version) damage_create = dlsym(lib, "XDamageCreate");
+}
+
+void *x11drv_prepare_present( struct client_surface *client )
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    struct x11drv_client_surface *surface = impl_from_client_surface(client);
+    int event, error, major, minor;
+    Display *display;
+
+    pthread_once(&once, init_present_damage);
+    if (!damage_create || !(display = XOpenDisplay(DisplayString(gdi_display)))) return NULL;
+    if (!damage_query_extension(display, &event, &error) || !damage_query_version(display, &major, &minor))
+    {
+        XCloseDisplay(display);
+        return NULL;
+    }
+    damage_create(display, surface->window, XDamageReportRawRectangles);
+    XSync(display, True); /* discard initial damage before submitting the frame */
+    return display;
+}
+
+BOOL x11drv_complete_present( void *cookie, unsigned int width, unsigned int height )
+{
+    Display *display = cookie;
+    struct pollfd fd = {ConnectionNumber(display), POLLIN};
+    XEvent event;
+    XDamageNotifyEvent *damage = (XDamageNotifyEvent *)&event;
+    int base, error;
+    BOOL ready = FALSE;
+
+    /* Partial updates (including exposures) do not establish that a
+     * complete swapchain image is available for the parent copy. */
+    if (poll( &fd, 1, 50 ) > 0 && damage_query_extension( display, &base, &error )
+            && XCheckTypedEvent( display, base + XDamageNotify, &event ))
+        ready = !damage->area.x && !damage->area.y && damage->area.width == width && damage->area.height == height;
+    XCloseDisplay(display);
+    return ready;
+}
+#else
+void *x11drv_prepare_present( struct client_surface *client ) { return NULL; }
+BOOL x11drv_complete_present( void *cookie, unsigned int width, unsigned int height ) { return FALSE; }
+#endif
 
 static void x11drv_client_surface_destroy( struct client_surface *client )
 {

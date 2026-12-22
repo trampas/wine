@@ -1602,14 +1602,14 @@ struct x11drv_window_surface
 static struct list registered_surfaces = LIST_INIT( registered_surfaces );
 static pthread_mutex_t registered_surfaces_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+/* The caller holds registered_surfaces_mutex while accessing the result. */
 static struct x11drv_window_surface *find_x11drv_surface_for_hwnd( HWND hwnd )
 {
-    struct x11drv_window_surface *surface, *found = NULL;
-    pthread_mutex_lock( &registered_surfaces_mutex );
+    struct x11drv_window_surface *surface;
+
     LIST_FOR_EACH_ENTRY( surface, &registered_surfaces, struct x11drv_window_surface, entry )
-        if (surface->header.hwnd == hwnd) { found = surface; break; }
-    pthread_mutex_unlock( &registered_surfaces_mutex );
-    return found;
+        if (surface->header.hwnd == hwnd) return surface;
+    return NULL;
 }
 
 static struct x11drv_window_surface *get_x11_surface( struct window_surface *surface )
@@ -1855,89 +1855,50 @@ static BOOL ewmh_compositor_active( void )
  * Returns NULL if blending isn't required or if allocation fails;
  * caller falls back to its normal XPutImage path. Caller must
  * XDestroyImage() the returned image (which frees the malloc'd data
- * because it was allocated via malloc + XCreateImage). The dst_x /
- * dst_y out-parameters are root-relative screen coords of the dirty
- * area's top-left (currently unused — caller uses rect-relative dest).
+ * because it was allocated via malloc + XCreateImage).
  */
 static XImage *compose_layered_against_screen( struct x11drv_window_surface *surface,
-                                               HWND hwnd, const RECT *dirty, XImage *ximage,
-                                               int *dst_x, int *dst_y )
+                                               HWND hwnd, const RECT *dirty, XImage *ximage )
 {
-    int root_x, root_y, bg_w, bg_h;
+    int bg_w = dirty->right - dirty->left, bg_h = dirty->bottom - dirty->top;
+    struct x11drv_window_surface *parent_surface;
+    int src_x, src_y, x, y;
+    Window parent = None, child;
+    XImage *bg_image, *out;
+    UINT32 *out_data;
     HWND ancestor;
-    struct x11drv_window_surface *parent_surface = NULL;
-    XImage *bg_image = NULL;
-    int bg_off_x = 0, bg_off_y = 0;            /* offset into bg_image for our dirty origin */
-    int bg_clipped_w = 0, bg_clipped_h = 0;    /* clipped extent of bg available for blend */
-    int blend_off_x = 0, blend_off_y = 0;      /* offset within out buffer where bg starts */
-    Window dummy_child;
-    XImage *out;
-    char *out_data;
-    int x, y, i;
 
-    bg_w = dirty->right - dirty->left;
-    bg_h = dirty->bottom - dirty->top;
-    if (bg_w <= 0 || bg_h <= 0) return NULL;
+    if (bg_w <= 0 || bg_h <= 0 || ximage->bits_per_pixel != 32) return NULL;
 
-    /* Find the screen coords of the dirty area's top-left so we know
-     * where to put the blended output. */
-    if (!XTranslateCoordinates( gdi_display, surface->window, root_window,
-                                dirty->left, dirty->top, &root_x, &root_y,
-                                &dummy_child ))
-        return NULL;
-
-    /* Find the nearest Win32 ancestor that has a Wine-side x11drv
-     * window_surface — that surface's bitmap holds the rendered pixels
-     * we want to blend against. Walking Wine's own surface registry is
-     * the only reliable way to get the parent's pixels on bare X11: the
-     * X server discards covered pixels (no BackingStore on Xvfb /
-     * most servers), and reading from root_window returns the layered
-     * child's own previous frame instead of the parent. */
+    /* Translate directly into the nearest ancestor surface, without a
+     * round trip through root coordinates for each of the two windows. */
     ancestor = NtUserGetAncestor( hwnd, GA_PARENT );
     while (ancestor && ancestor != NtUserGetDesktopWindow())
     {
-        parent_surface = find_x11drv_surface_for_hwnd( ancestor );
-        if (parent_surface) break;
+        pthread_mutex_lock( &registered_surfaces_mutex );
+        if ((parent_surface = find_x11drv_surface_for_hwnd( ancestor ))) parent = parent_surface->window;
+        pthread_mutex_unlock( &registered_surfaces_mutex );
+        if (parent) break;
         ancestor = NtUserGetAncestor( ancestor, GA_PARENT );
     }
+    if (!parent || !XTranslateCoordinates( gdi_display, surface->window, parent, dirty->left,
+                                           dirty->top, &src_x, &src_y, &child )) return NULL;
 
-    if (parent_surface && parent_surface->image && parent_surface->image->ximage)
+    /* Allocate only the dirty pixels, even for a narrow update on a wide surface. */
+    if (!(out_data = malloc( (size_t)bg_h * bg_w * sizeof(*out_data) ))) return NULL;
+
+    /* The ancestor can disappear during the X call. Keep its image alive
+     * while reading it, without holding the registry lock across Xlib. */
+    pthread_mutex_lock( &registered_surfaces_mutex );
+    parent_surface = find_x11drv_surface_for_hwnd( ancestor );
+    if (!parent_surface || parent_surface->window != parent || !parent_surface->image ||
+        !(bg_image = parent_surface->image->ximage) || bg_image->bits_per_pixel != 32 ||
+        src_x >= bg_image->width || src_y >= bg_image->height || src_x + bg_w <= 0 || src_y + bg_h <= 0)
     {
-        /* Compute the screen coords of the parent's surface origin so
-         * we can map our dirty rect (in root coords) into parent-surface-
-         * local coords. */
-        int parent_root_x, parent_root_y;
-        XImage *parent_img = parent_surface->image->ximage;
-
-        if (XTranslateCoordinates( gdi_display, parent_surface->window, root_window,
-                                   0, 0, &parent_root_x, &parent_root_y, &dummy_child ))
-        {
-            int src_x = root_x - parent_root_x;
-            int src_y = root_y - parent_root_y;
-            int src_w = bg_w, src_h = bg_h;
-
-            if (src_x < 0) { blend_off_x += -src_x; src_w += src_x; src_x = 0; }
-            if (src_y < 0) { blend_off_y += -src_y; src_h += src_y; src_y = 0; }
-            if (src_x + src_w > parent_img->width)  src_w = parent_img->width  - src_x;
-            if (src_y + src_h > parent_img->height) src_h = parent_img->height - src_y;
-
-            if (src_w > 0 && src_h > 0 && parent_img->bits_per_pixel == 32)
-            {
-                /* parent_img is owned by parent_surface; do NOT free.
-                 * We'll read directly from parent_img->data at the
-                 * computed offset. */
-                bg_image = parent_img;
-                bg_off_x = src_x;
-                bg_off_y = src_y;
-                bg_clipped_w = src_w;
-                bg_clipped_h = src_h;
-            }
-        }
+        pthread_mutex_unlock( &registered_surfaces_mutex );
+        free( out_data );
+        return NULL;
     }
-
-    /* Allocate a fresh output buffer matching the source visual. */
-    out_data = malloc( bg_h * ximage->bytes_per_line );
-    if (!out_data) return NULL;
 
     /* Per-pixel Porter-Duff Over with pre-multiplied source. Pixels
      * inside the bg-available subrect get blended; pixels outside
@@ -1946,25 +1907,21 @@ static XImage *compose_layered_against_screen( struct x11drv_window_surface *sur
     for (y = 0; y < bg_h; y++)
     {
         const UINT32 *src_row = (const UINT32 *)(ximage->data + (dirty->top + y) * ximage->bytes_per_line) + dirty->left;
-        UINT32 *out_row = (UINT32 *)(out_data + y * ximage->bytes_per_line);
-        int row_in_bg = bg_image && (y >= blend_off_y && y < blend_off_y + bg_clipped_h);
-        const UINT32 *bg_row = row_in_bg
-            ? (const UINT32 *)(bg_image->data + (bg_off_y + y - blend_off_y) * bg_image->bytes_per_line)
-            : NULL;
-        for (x = 0; x < bg_w; x++)
+        UINT32 *out_row = out_data + (size_t)y * bg_w;
+        const UINT32 *bg_row;
+
+        memcpy( out_row, src_row, bg_w * sizeof(*out_row) );
+        if (src_y + y < 0 || src_y + y >= bg_image->height) continue;
+        bg_row = (const UINT32 *)(bg_image->data + (size_t)(src_y + y) * bg_image->bytes_per_line);
+        for (x = max( 0, -src_x ); x < min( bg_w, bg_image->width - src_x ); x++)
         {
-            UINT32 s = src_row[x];
-            UINT a = (s >> 24) & 0xff;
-            int pix_in_bg = bg_row && (x >= blend_off_x && x < blend_off_x + bg_clipped_w);
-            if (a == 0xff || a == 0 || !pix_in_bg)
-            {
-                out_row[x] = s;
-                continue;
-            }
+            UINT32 s = out_row[x];
+            UINT a = s >> 24;
+            if (!a || a == 0xff) continue;
             {
                 UINT inv = 0xff - a;
                 UINT sr = (s >> 16) & 0xff, sg = (s >> 8) & 0xff, sb = s & 0xff;
-                UINT b  = bg_row[bg_off_x + x - blend_off_x];
+                UINT b  = bg_row[src_x + x];
                 UINT br = (b >> 16) & 0xff, bgv = (b >> 8) & 0xff, bb = b & 0xff;
                 UINT or_ = sr + (br  * inv + 127) / 255;
                 UINT og  = sg + (bgv * inv + 127) / 255;
@@ -1975,23 +1932,19 @@ static XImage *compose_layered_against_screen( struct x11drv_window_surface *sur
                 out_row[x] = (0xffu << 24) | (or_ << 16) | (og << 8) | ob;
             }
         }
-        /* Zero any padding bytes between rows so the XImage is well-formed. */
-        for (i = bg_w * 4; i < ximage->bytes_per_line; i++)
-            ((char *)out_row)[i] = 0;
     }
+    pthread_mutex_unlock( &registered_surfaces_mutex );
 
     /* Use the argb_visual for the temporary image; the surface's X11
      * window was already created with this visual (set_window_visual()
      * is called from X11DRV_CreateWindowSurface when layered=TRUE). */
     out = XCreateImage( gdi_display, argb_visual.visual, ximage->depth, ZPixmap, 0,
-                        out_data, bg_w, bg_h, 32, ximage->bytes_per_line );
+                        (char *)out_data, bg_w, bg_h, 32, 0 );
     if (!out)
     {
         free( out_data );
         return NULL;
     }
-    *dst_x = root_x;
-    *dst_y = root_y;
     return out;
 }
 
@@ -2075,10 +2028,7 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
      * for compositors and has no per-pixel data to blend in software. */
     if (alpha_mask && !ewmh_compositor_active())
     {
-        int blend_dst_x = 0, blend_dst_y = 0;
-        XImage *blended = compose_layered_against_screen( surface, window_surface->hwnd,
-                                                          dirty, ximage,
-                                                          &blend_dst_x, &blend_dst_y );
+        XImage *blended = compose_layered_against_screen( surface, window_surface->hwnd, dirty, ximage );
         if (blended)
         {
             XPutImage( gdi_display, surface->window, surface->gc, blended,

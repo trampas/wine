@@ -99,6 +99,8 @@ static const struct vulkan_driver_funcs x11drv_vulkan_driver_funcs =
     .p_get_physical_device_presentation_support = X11DRV_get_physical_device_presentation_support,
     .p_map_instance_extensions = X11DRV_map_instance_extensions,
     .p_map_device_extensions = X11DRV_map_device_extensions,
+    .p_prepare_present = x11drv_prepare_present,
+    .p_complete_present = x11drv_complete_present,
 };
 
 UINT X11DRV_VulkanInit( UINT version, void *vulkan_handle, const struct vulkan_driver_funcs **driver_funcs )

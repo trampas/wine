@@ -155,6 +155,8 @@ struct swapchain
     struct vulkan_swapchain obj;
     struct surface *surface;
     VkExtent2D extents;
+    uint64_t last_present_id;
+    DWORD last_present_tick;
 };
 
 static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
@@ -798,6 +800,20 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
     if (!device->p_##name) TRACE( "Device proc %s not found.\n", #name );
     ALL_VK_DEVICE_FUNCS
 #undef USE_VK_FUNC
+
+    if (device->extensions.has_VK_KHR_present_wait && device->p_vkWaitForPresentKHR)
+    {
+        const VkPhysicalDevicePresentWaitFeaturesKHR *features;
+        const char *wait = getenv( "WINE_VULKAN_WAIT_OFFSCREEN" );
+
+        features = find_next_struct( create_info->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR );
+        if (features && features->presentWait && wait)
+        {
+            if (!strcmp( wait, "1" )) device->wait_offscreen_present = WAIT_PRESENT_ALL;
+            else if (!strcmp( wait, "damage" )) device->wait_offscreen_present = WAIT_PRESENT_DAMAGE;
+            else if (!strcmp( wait, "release" )) device->wait_offscreen_present = WAIT_PRESENT_RELEASE;
+        }
+    }
 
     for (i = 0; i < create_info->queueCreateInfoCount; i++) init_device_queues( device, create_info->pQueueCreateInfos + i, client_device );
 
@@ -1945,6 +1961,20 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
     return res;
 }
 
+/* Consume pending input on the presenting window only. Never hold the user
+ * lock while waiting for the host presentation engine. */
+static BOOL consume_input_present( HWND hwnd )
+{
+    WND *win = get_win_ptr( hwnd );
+    BOOL pending;
+
+    if (!win || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return FALSE;
+    pending = !!(win->flags & WIN_INPUT_PRESENT);
+    win->flags &= ~WIN_INPUT_PRESENT;
+    release_win_ptr( win );
+    return pending;
+}
+
 static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentInfoKHR *client_present_info )
 {
     VkPresentInfoKHR *present_info = (VkPresentInfoKHR *)client_present_info; /* cast away const, it has been copied in the thunks */
@@ -1952,6 +1982,9 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
     VkSwapchainKHR swapchains_buffer[16], *swapchains = swapchains_buffer;
     struct vulkan_device *device = queue->device;
     const VkSwapchainKHR *client_swapchains;
+    const VkPresentIdKHR *ids;
+    void *damage = NULL;
+    BOOL wait_for_frame = FALSE, monitor_damage;
     VkResult res;
 
     TRACE( "queue %p, present_info %p\n", queue, present_info );
@@ -1983,6 +2016,27 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
         client_surface_update( surface->client );
     }
 
+    ids = device->wait_offscreen_present ? find_next_struct( present_info->pNext, VK_STRUCTURE_TYPE_PRESENT_ID_KHR ) : NULL;
+    /* XDamage reports a drawable update without a present ID. Only use
+     * it if the previous frame is complete and there is one swapchain. */
+    monitor_damage = device->wait_offscreen_present == WAIT_PRESENT_DAMAGE && present_info->swapchainCount == 1;
+    if (monitor_damage && ids && ids->pPresentIds && ids->swapchainCount == 1 && ids->pPresentIds[0])
+    {
+        struct swapchain *chain = swapchain_from_handle( client_swapchains[0] );
+        struct surface *surface = chain->surface;
+        DWORD now = NtGetTickCount();
+
+        /* Menu commands and invalidations may have no input on this HWND.
+         * After a pause, the next frame may be the only one. Keep rapid
+         * motion asynchronous unless a discrete input needs completion. */
+        if (ReadNoFence( &surface->client->offscreen ))
+            wait_for_frame = consume_input_present( surface->hwnd ) || !chain->last_present_id
+                    || now - chain->last_present_tick >= 50;
+        chain->last_present_tick = now;
+        if (wait_for_frame && driver_funcs->p_prepare_present && driver_funcs->p_complete_present && chain->last_present_id
+                && !device->p_vkWaitForPresentKHR( device->host.device, swapchains[0], chain->last_present_id, 0 ))
+            damage = driver_funcs->p_prepare_present( surface->client );
+    }
     res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
 
     for (uint32_t i = 0; i < present_info->swapchainCount; i++)
@@ -1990,8 +2044,45 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
         struct swapchain *swapchain = swapchain_from_handle( client_swapchains[i] );
         VkResult swapchain_res = present_info->pResults ? present_info->pResults[i] : res;
         struct surface *surface = swapchain->surface;
+        uint64_t timeout = 50000000;
         RECT client_rect;
 
+        if (device->wait_offscreen_present == WAIT_PRESENT_DAMAGE)
+            swapchain->last_present_id = ids && ids->pPresentIds && i < ids->swapchainCount && swapchain_res >= 0
+                    ? ids->pPresentIds[i] : 0;
+        if (damage)
+        {
+            LARGE_INTEGER start, end, freq;
+
+            /* Full drawable damage can precede the presentation timestamp by
+             * a refresh interval. Share the existing 55 ms budget between
+             * the damage notification and the present-ID fallback. */
+            NtQueryPerformanceCounter( &start, &freq );
+            if (driver_funcs->p_complete_present( damage, swapchain->extents.width, swapchain->extents.height ))
+                wait_for_frame = FALSE;
+            else
+            {
+                LONGLONG elapsed;
+
+                NtQueryPerformanceCounter( &end, NULL );
+                elapsed = (end.QuadPart - start.QuadPart) * 1000000000 / freq.QuadPart;
+                timeout = max( 0, min( 50000000, 55000000 - elapsed ));
+            }
+        }
+
+        /* Offscreen presentation copies the host window into its parent. Queueing
+         * a present does not guarantee that this copy will see the new image.
+         * Wait only for this frame, outside the surface lock. Bound the wait
+         * so a stalled or occluded surface cannot block the queue indefinitely. */
+        if (ids && ids->pPresentIds && i < ids->swapchainCount && ids->pPresentIds[i]
+                && (swapchain_res == VK_SUCCESS || swapchain_res == VK_SUBOPTIMAL_KHR)
+                && ReadNoFence( &surface->client->offscreen )
+                && (device->wait_offscreen_present == WAIT_PRESENT_ALL || wait_for_frame
+                    || (!monitor_damage && consume_input_present( surface->hwnd ))))
+        {
+            VkResult wait = device->p_vkWaitForPresentKHR( device->host.device, swapchains[i], ids->pPresentIds[i], timeout );
+            if (wait != VK_SUCCESS) TRACE( "Offscreen present wait returned %d.\n", wait );
+        }
         client_surface_present( surface->client );
 
         if (swapchain_res < VK_SUCCESS) continue;

@@ -442,6 +442,11 @@ static BOOL init_window_call_params( struct win_proc_params *params, HWND hwnd, 
     if (!is_current_thread_window( hwnd )) return FALSE;
     if (!(win = get_win_ptr( hwnd ))) return FALSE;
     if (win == WND_OTHER_PROCESS || win == WND_DESKTOP) return FALSE;
+    if (mapping == WMCHAR_MAP_DISPATCHMESSAGE)
+    {
+        if (msg == WM_LBUTTONUP || msg == WM_KEYDOWN) win->flags |= WIN_INPUT_PRESENT;
+        if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) win->flags &= ~WIN_INPUT_PRESENT;
+    }
     params->func = win->winproc;
     params->ansi_dst = !(win->flags & WIN_ISUNICODE);
     is_dialog = win->dlgInfo != NULL;
@@ -3534,6 +3539,19 @@ BOOL WINAPI NtUserWaitMessage(void)
     return NtUserMsgWaitForMultipleObjectsEx( 0, NULL, INFINITE, QS_ALLINPUT, 0 ) != WAIT_FAILED;
 }
 
+/* Accelerator handlers can consume a key before DispatchMessage. Arm the
+ * target when removing the key, never during a non-removing queue peek. */
+static void mark_key_present( const MSG *msg )
+{
+    WND *win;
+
+    if (msg->message != WM_KEYDOWN || !msg->hwnd) return;
+    win = get_win_ptr( msg->hwnd );
+    if (!win || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return;
+    win->flags |= WIN_INPUT_PRESENT;
+    release_win_ptr( win );
+}
+
 /***********************************************************************
  *           NtUserPeekMessage  (win32u.@)
  */
@@ -3579,6 +3597,7 @@ BOOL WINAPI NtUserPeekMessage( MSG *msg_out, HWND hwnd, UINT first, UINT last, U
         RtlSetLastWin32Error( ERROR_NOACCESS );
         return FALSE;
     }
+    if (flags & PM_REMOVE) mark_key_present( &msg );
     *msg_out = msg;
     return TRUE;
 }
@@ -3617,6 +3636,7 @@ BOOL WINAPI NtUserGetMessage( MSG *msg, HWND hwnd, UINT first, UINT last )
 
     check_for_driver_events();
 
+    mark_key_present( msg );
     return msg->message != WM_QUIT;
 }
 

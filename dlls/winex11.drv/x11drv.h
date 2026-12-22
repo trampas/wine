@@ -293,6 +293,8 @@ extern const struct gdi_dc_funcs *X11DRV_XRender_Init(void);
 extern BOOL visual_from_pixel_format( int format, XVisualInfo *visual );
 
 extern UINT X11DRV_OpenGLInit( UINT, const struct opengl_funcs *, const struct opengl_driver_funcs ** );
+extern void *x11drv_prepare_present( struct client_surface *client );
+extern BOOL x11drv_complete_present( void *cookie, unsigned int width, unsigned int height );
 extern UINT X11DRV_VulkanInit( UINT, void *, const struct vulkan_driver_funcs ** );
 
 extern struct format_entry *import_xdnd_selection( Display *display, Window win, Atom selection,
@@ -666,6 +668,8 @@ struct x11drv_win_data
     XVisualInfo vis;            /* X visual used by this window */
     Colormap    whole_colormap; /* colormap if non-default visual */
     HWND        hwnd;           /* hwnd that this private data belongs to */
+    HWND        wm_owner;       /* visible modal owner used for window manager hints */
+    BOOL        wm_owner_iconic; /* inferred window-manager owner is minimized */
     Window      whole_window;   /* X window for the complete window */
     Window      client_window;  /* X window for the client area */
     struct window_rects rects;  /* window rects in monitor DPI, relative to parent client area */

@@ -1109,40 +1109,95 @@ static void window_set_net_wm_icon( struct x11drv_win_data *data, const void *ic
     else XDeleteProperty( data->display, data->whole_window, x11drv_atom(_NET_WM_ICON) );
 }
 
+/* Delphi maps its zero-sized application window as a 1x1 X window.
+ * It is a real Win32 owner, but stacking above it does not keep a modal
+ * dialog above the disabled document. Preserve ordinary tool owners. */
+static BOOL is_empty_modal_helper( HWND hwnd )
+{
+    const DWORD mask = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    RECT rect;
+
+    if ((NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & mask) != mask) return FALSE;
+    if (!(NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_DISABLED)) return FALSE;
+    return NtUserGetWindowRect( hwnd, &rect, NtUserGetDpiForWindow( hwnd ) ) && IsRectEmpty( &rect );
+}
+
+/***********************************************************************
+ *              get_wm_owner
+ *
+ * A framework can own a modal dialog with an invisible helper while disabling
+ * its visible thread windows separately. X11 WMs cannot keep such a dialog
+ * above the disabled application unless the transient hint names a visible
+ * window. Keep Win32 ownership unchanged, and only infer an anchor when the
+ * disabled visible window on this UI thread is unambiguous.
+ */
+static HWND get_wm_owner( HWND hwnd, DWORD ex_style )
+{
+    HWND owner = NtUserGetWindowRelative( hwnd, GW_OWNER ), original, root, candidate = 0;
+    HWND *list;
+    DWORD thread;
+    const char *enabled;
+    unsigned int i, depth = 0;
+
+    if (!owner) return 0;
+    original = NtUserGetAncestor( owner, GA_ROOT );
+    if ((ex_style & WS_EX_NOACTIVATE) && !NtUserIsWindowVisible( owner )) return original;
+
+    do
+    {
+        if (NtUserIsWindowVisible( owner ) && X11DRV_get_whole_window( owner ))
+        {
+            if (owner == original && !(ex_style & WS_EX_NOACTIVATE) && is_empty_modal_helper( owner ))
+                break; /* Try the opt-in disabled sibling lookup below. */
+            return owner;
+        }
+        root = NtUserGetAncestor( owner, GA_ROOT );
+        if (root != owner && NtUserIsWindowVisible( root ) && X11DRV_get_whole_window( root )) return root;
+        owner = NtUserGetWindowRelative( root, GW_OWNER );
+    } while (owner && ++depth < 256);
+
+    if (ex_style & WS_EX_NOACTIVATE) return original;
+    if (NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_DISABLED) return original;
+    /* Altium's WPF/Delphi bridge does not connect these owner chains.
+     * Inferring application modality from disabled siblings is opt-in so
+     * unrelated modeless windows in other applications keep their hints. */
+    enabled = getenv( "WINE_ALTIUM_MODAL_OWNER" );
+    if (!enabled || strcmp( enabled, "1" )) return original;
+    if (!(list = build_hwnd_list())) return original;
+
+    thread = NtUserGetWindowThread( hwnd, NULL );
+    for (i = 0; list[i] != HWND_BOTTOM; ++i)
+    {
+        DWORD style;
+
+        if (list[i] == hwnd || NtUserGetWindowThread( list[i], NULL ) != thread) continue;
+        style = NtUserGetWindowLongW( list[i], GWL_STYLE );
+        if ((style & (WS_VISIBLE | WS_DISABLED | WS_CHILD)) != (WS_VISIBLE | WS_DISABLED)) continue;
+        if (NtUserGetWindowLongW( list[i], GWL_EXSTYLE ) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) continue;
+        if (!X11DRV_get_whole_window( list[i] )) continue;
+        if (candidate)
+        {
+            candidate = 0;
+            break;
+        }
+        candidate = list[i];
+    }
+    free( list );
+    return candidate ? candidate : original;
+}
+
 /***********************************************************************
  *              set_style_hints
  */
 static void set_style_hints( struct x11drv_win_data *data, DWORD style, DWORD ex_style )
 {
     Window group_leader = data->whole_window;
-    HWND owner = NtUserGetWindowRelative( data->hwnd, GW_OWNER );
+    HWND owner = get_wm_owner( data->hwnd, ex_style );
     Window owner_win = 0;
     XWMHints *wm_hints;
 
-    if (owner)
-    {
-        /* Pick the X11 window to anchor WM_TRANSIENT_FOR to. The traditional
-         * choice is the GA_ROOT ancestor of the Win32 owner, but some Delphi-
-         * based applications (notably Altium Designer) keep a tiny hidden
-         * 1×1 "session" window at the root of the owner chain — pinning the
-         * dialog there leaves modal children orphaned in the WM's eyes, so
-         * when the user activates the main visible window from the taskbar
-         * the modal dialog stays buried. Prefer the immediate owner when it
-         * has its own top-level X11 window distinct from the root owner's. */
-        HWND root_owner = NtUserGetAncestor( owner, GA_ROOT );
-        Window immediate_win = X11DRV_get_whole_window( owner );
-        Window root_win = X11DRV_get_whole_window( root_owner );
-
-        if (immediate_win && root_win && immediate_win != root_win)
-        {
-            owner_win = immediate_win;
-        }
-        else
-        {
-            owner = root_owner;
-            owner_win = root_win;
-        }
-    }
+    data->wm_owner = owner;
+    if (owner) owner_win = X11DRV_get_whole_window( owner );
 
     if (owner_win)
     {
@@ -1567,36 +1622,13 @@ static void update_net_wm_states( struct x11drv_win_data *data )
      * the dialog stacked above its parent and to deny input focus to the
      * parent while the dialog exists. */
     {
-        HWND owner = NtUserGetWindowRelative( data->hwnd, GW_OWNER );
+        HWND owner = data->wm_owner;
         if (owner && (NtUserGetWindowLongW( owner, GWL_STYLE ) & WS_DISABLED))
         {
             new_state |= (1 << NET_WM_STATE_MODAL);
-
-            /* Additionally promote the dialog to ABOVE when its anchor
-             * (WM_TRANSIENT_FOR target) is too small to be a useful window
-             * from the WM's perspective. Some Delphi-based applications
-             * (Altium Designer is the canonical example) keep a 1×1 hidden
-             * "session" window at the top of the owner chain and root all
-             * their dialogs to it; pointing WM_TRANSIENT_FOR at that window
-             * leaves the dialog orphaned in the WM's stacking model — when
-             * the user activates the main visible window from the taskbar,
-             * the modal child is left buried somewhere with no clean way
-             * to surface it. Pinning ABOVE is a pragmatic workaround: the
-             * dialog stays visible above other apps until dismissed. */
-            {
-                HWND top_owner = owner, next_owner;
-                RECT r = { 0 };
-                unsigned int depth = 0;
-
-                /* Walk the full owner chain so ABOVE promotion is transitive
-                 * through intermediary redirector windows. */
-                while ((next_owner = NtUserGetWindowRelative( top_owner, GW_OWNER )) && depth++ < 256)
-                    top_owner = next_owner;
-
-                NtUserGetWindowRect( top_owner, &r, NtUserGetWinMonitorDpi( top_owner, MDT_RAW_DPI ) );
-                if (r.right - r.left <= 16 || r.bottom - r.top <= 16)
-                    new_state |= (1 << NET_WM_STATE_ABOVE);
-            }
+            /* The transient owner constrains application-modal stacking.
+             * A hidden helper in its native owner chain does not make the
+             * dialog globally topmost; only WS_EX_TOPMOST requests ABOVE. */
         }
     }
 
@@ -1935,6 +1967,35 @@ static BOOL handle_state_change( unsigned long serial, unsigned long *expect_ser
     return TRUE;
 }
 
+static BOOL get_desired_wm_state( DWORD style, const struct window_rects *rects );
+
+/* Called with win_data_mutex held. A resolved transient owner may differ from
+ * the hidden native helper, so Win32's owned-popup handling will not hide it.
+ * Mirror the resolved owner's minimization on the X11 side without changing
+ * native ownership or the dialog's application-controlled visibility. */
+static void sync_wm_owned_windows( struct x11drv_win_data *owner, BOOL iconic )
+{
+    struct x11drv_win_data *data;
+    HWND *list;
+    char *ptr;
+    unsigned int i;
+    DWORD style;
+
+    if (!(list = build_hwnd_list())) return;
+    for (i = 0; list[i] != HWND_BOTTOM; ++i)
+    {
+        if (XFindContext( gdi_display, (XID)list[i], win_data_context, &ptr )) continue;
+        data = (struct x11drv_win_data *)ptr;
+        if (!data->whole_window || data->display != owner->display || data->wm_owner != owner->hwnd) continue;
+        if (NtUserGetWindowRelative( data->hwnd, GW_OWNER ) == owner->hwnd) continue;
+        if (data->wm_owner_iconic == iconic) continue;
+        data->wm_owner_iconic = iconic;
+        style = NtUserGetWindowLongW( data->hwnd, GWL_STYLE );
+        window_set_wm_state( data, iconic ? WithdrawnState : get_desired_wm_state( style, &data->rects ), FALSE );
+    }
+    free( list );
+}
+
 static void window_request_desired_state( struct x11drv_win_data *data )
 {
     window_set_wm_state( data, data->desired_state.wm_state, data->desired_state.activate );
@@ -1949,6 +2010,7 @@ void window_wm_state_notify( struct x11drv_win_data *data, unsigned long serial,
     UINT *desired = &data->desired_state.wm_state, *pending = &data->pending_state.wm_state, *current = &data->current_state.wm_state;
     unsigned long *expect_serial = &data->wm_state_serial;
     const char *reason = NULL, *expected, *received, *prefix;
+    BOOL was_iconic = *current == IconicState;
 
     prefix = wine_dbg_sprintf( "window %p/%lx ", data->hwnd, data->whole_window );
     received = wine_dbg_sprintf( "WM_STATE %#x/%lu", value, serial );
@@ -1964,6 +2026,8 @@ void window_wm_state_notify( struct x11drv_win_data *data, unsigned long serial,
 
     /* send any pending changes from the desired state */
     window_request_desired_state( data );
+    if (was_iconic != (data->current_state.wm_state == IconicState))
+        sync_wm_owned_windows( data, data->current_state.wm_state == IconicState );
 
     if (data->current_state.wm_state == NormalState) NtUserSetProp( data->hwnd, focus_time_prop, (HANDLE)time );
     else if (!data->wm_state_serial) NtUserRemoveProp( data->hwnd, focus_time_prop );
@@ -3358,10 +3422,12 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     UINT ex_style = NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ), new_style = NtUserGetWindowLongW( hwnd, GWL_STYLE );
     struct window_rects old_rects;
     BOOL is_managed, was_fullscreen, activate = !(swp_flags & SWP_NOACTIVATE), fullscreen = !!(swp_flags & WINE_SWP_FULLSCREEN);
+    BOOL was_iconic;
 
     if ((is_managed = is_window_managed( hwnd, swp_flags, fullscreen ))) make_owner_managed( hwnd );
 
     if (!(data = get_win_data( hwnd ))) return;
+    was_iconic = data->desired_state.wm_state == IconicState;
     if (is_managed) window_set_managed( data, TRUE );
 
     old_rects = data->rects;
@@ -3417,7 +3483,8 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
 #endif
     }
 
-    window_set_wm_state( data, get_desired_wm_state( new_style, new_rects ), activate );
+    window_set_wm_state( data, data->wm_owner_iconic ? WithdrawnState : get_desired_wm_state( new_style, new_rects ), activate );
+    if (was_iconic != !!(new_style & WS_MINIMIZE)) sync_wm_owned_windows( data, !!(new_style & WS_MINIMIZE) );
     if (!data->wm_state_serial && data->pending_state.wm_state != WithdrawnState)
     {
         if (swp_flags & (SWP_FRAMECHANGED | SWP_STATECHANGED)) set_wm_hints( data );
