@@ -167,9 +167,30 @@ static void d2d_glyph_run_cache_store(struct d2d_glyph_run_cache *cache,
         const RECT *bounds, ID2D1Bitmap *opacity_bitmap, ID2D1PathGeometry *geometry)
 {
     struct d2d_glyph_run_cache_entry *entry;
+    DWRITE_GLYPH_OFFSET *offsets = NULL;
+    FLOAT *advances = NULL;
+    UINT16 *indices;
 
     if (!cache->size || (!opacity_bitmap && !geometry) || !glyph_run->glyphCount || !glyph_run->glyphIndices)
         return;
+
+    /* Keep the cache intact if we cannot allocate the complete key. */
+    if (!(indices = calloc(glyph_run->glyphCount, sizeof(*indices))))
+        return;
+    if (glyph_run->glyphAdvances && !(advances = calloc(glyph_run->glyphCount, sizeof(*advances))))
+    {
+        free(indices);
+        return;
+    }
+    if (glyph_run->glyphOffsets && !(offsets = calloc(glyph_run->glyphCount, sizeof(*offsets))))
+    {
+        free(advances);
+        free(indices);
+        return;
+    }
+    memcpy(indices, glyph_run->glyphIndices, glyph_run->glyphCount * sizeof(*indices));
+    if (advances) memcpy(advances, glyph_run->glyphAdvances, glyph_run->glyphCount * sizeof(*advances));
+    if (offsets) memcpy(offsets, glyph_run->glyphOffsets, glyph_run->glyphCount * sizeof(*offsets));
 
     if (cache->count < cache->size)
         entry = &cache->entries[cache->count++];
@@ -186,33 +207,9 @@ static void d2d_glyph_run_cache_store(struct d2d_glyph_run_cache *cache,
         d2d_glyph_run_cache_entry_cleanup(entry);
     }
 
-    if (!(entry->glyph_indices = malloc(glyph_run->glyphCount * sizeof(*glyph_run->glyphIndices))))
-        return;
-    memcpy(entry->glyph_indices, glyph_run->glyphIndices,
-            glyph_run->glyphCount * sizeof(*glyph_run->glyphIndices));
-
-    if (glyph_run->glyphAdvances)
-    {
-        if (!(entry->glyph_advances = malloc(glyph_run->glyphCount * sizeof(*glyph_run->glyphAdvances))))
-        {
-            d2d_glyph_run_cache_entry_cleanup(entry);
-            return;
-        }
-        memcpy(entry->glyph_advances, glyph_run->glyphAdvances,
-                glyph_run->glyphCount * sizeof(*glyph_run->glyphAdvances));
-    }
-
-    if (glyph_run->glyphOffsets)
-    {
-        if (!(entry->glyph_offsets = malloc(glyph_run->glyphCount * sizeof(*glyph_run->glyphOffsets))))
-        {
-            d2d_glyph_run_cache_entry_cleanup(entry);
-            return;
-        }
-        memcpy(entry->glyph_offsets, glyph_run->glyphOffsets,
-                glyph_run->glyphCount * sizeof(*glyph_run->glyphOffsets));
-    }
-
+    entry->glyph_indices = indices;
+    entry->glyph_advances = advances;
+    entry->glyph_offsets = offsets;
     IDWriteFontFace_AddRef(entry->fontface = glyph_run->fontFace);
     if ((entry->opacity_bitmap = opacity_bitmap))
         ID2D1Bitmap_AddRef(opacity_bitmap);
