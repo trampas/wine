@@ -5052,7 +5052,7 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
             if (request->proxy) secure_proxy_connect = TRUE;
             else
             {
-                res = NETCON_secure_connect(request->netconn, request->server);
+                res = NETCON_secure_connect(request->netconn, request->server, &request->hdr);
                 if (res != ERROR_SUCCESS)
                 {
                     WARN("failed to upgrade to secure connection\n");
@@ -5247,7 +5247,7 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
             }
             if (secure_proxy_connect && request->status_code == HTTP_STATUS_OK)
             {
-                res = NETCON_secure_connect(request->netconn, request->server);
+                res = NETCON_secure_connect(request->netconn, request->server, &request->hdr);
                 if (res != ERROR_SUCCESS)
                 {
                     WARN("failed to upgrade to secure proxy connection\n");

@@ -398,7 +398,7 @@ int sock_recv(int fd, void *msg, size_t len, int flags)
     return ret;
 }
 
-static DWORD netcon_secure_connect_setup(netconn_t *connection, BOOL compat_mode)
+static DWORD netcon_secure_connect_setup(netconn_t *connection, BOOL compat_mode, const object_header_t *hdr)
 {
     SecBuffer out_buf = {0, SECBUFFER_TOKEN, NULL}, in_bufs[2] = {{0, SECBUFFER_TOKEN}, {0, SECBUFFER_EMPTY}};
     SecBufferDesc out_desc = {SECBUFFER_VERSION, 1, &out_buf}, in_desc = {SECBUFFER_VERSION, 2, in_bufs};
@@ -425,6 +425,11 @@ static DWORD netcon_secure_connect_setup(netconn_t *connection, BOOL compat_mode
         cred = &compat_cred_handle;
     }
 
+    /* The TLS handshake performs blocking I/O before the HTTP layer sets
+     * its timeouts. Apply the request settings to each new socket here. */
+    if ((res = NETCON_set_timeout(connection, TRUE, hdr->send_timeout))) return res;
+    if ((res = NETCON_set_timeout(connection, FALSE, hdr->receive_timeout))) return res;
+
     read_buf = malloc(read_buf_size);
     if(!read_buf)
         return ERROR_OUTOFMEMORY;
@@ -444,7 +449,10 @@ static DWORD netcon_secure_connect_setup(netconn_t *connection, BOOL compat_mode
 
             size = sock_send(connection->socket, out_buf.pvBuffer, out_buf.cbBuffer, 0);
             if(size != out_buf.cbBuffer) {
+                if (size == SOCKET_ERROR && WSAGetLastError() == WSAETIMEDOUT)
+                    res = ERROR_INTERNET_TIMEOUT;
                 ERR("send failed\n");
+                FreeContextBuffer(out_buf.pvBuffer);
                 status = ERROR_INTERNET_SECURITY_CHANNEL_ERROR;
                 break;
             }
@@ -481,8 +489,9 @@ static DWORD netcon_secure_connect_setup(netconn_t *connection, BOOL compat_mode
 
         size = sock_recv(connection->socket, read_buf+in_bufs[0].cbBuffer, read_buf_size-in_bufs[0].cbBuffer, 0);
         if(size < 1) {
-            WARN("recv error\n");
-            res = ERROR_INTERNET_SECURITY_CHANNEL_ERROR;
+            res = size == SOCKET_ERROR && WSAGetLastError() == WSAETIMEDOUT
+                    ? ERROR_INTERNET_TIMEOUT : ERROR_INTERNET_SECURITY_CHANNEL_ERROR;
+            WARN("recv error %lu\n", res);
             break;
         }
 
@@ -560,7 +569,7 @@ static DWORD netcon_secure_connect_setup(netconn_t *connection, BOOL compat_mode
  * NETCON_secure_connect
  * Initiates a secure connection over an existing plaintext connection.
  */
-DWORD NETCON_secure_connect(netconn_t *connection, server_t *server)
+DWORD NETCON_secure_connect(netconn_t *connection, server_t *server, const object_header_t *hdr)
 {
     DWORD res;
 
@@ -577,7 +586,7 @@ DWORD NETCON_secure_connect(netconn_t *connection, server_t *server)
     }
 
     /* connect with given TLS options */
-    res = netcon_secure_connect_setup(connection, FALSE);
+    res = netcon_secure_connect_setup(connection, FALSE, hdr);
     if (res == ERROR_SUCCESS)
         return res;
 
@@ -589,7 +598,7 @@ DWORD NETCON_secure_connect(netconn_t *connection, server_t *server)
         res = create_netconn_socket(connection->server, NULL, 0, connection, 500);
         if (res != ERROR_SUCCESS)
             return res;
-        res = netcon_secure_connect_setup(connection, TRUE);
+        res = netcon_secure_connect_setup(connection, TRUE, hdr);
     }
     return res;
 }

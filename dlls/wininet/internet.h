@@ -404,7 +404,7 @@ WCHAR *INTERNET_FindProxyForProtocol(LPCWSTR szProxy, LPCWSTR proto);
 DWORD create_netconn(server_t*,object_header_t*,DWORD,BOOL,DWORD,netconn_t**);
 void free_netconn(netconn_t*);
 void NETCON_unload(void);
-DWORD NETCON_secure_connect(netconn_t*,server_t*);
+DWORD NETCON_secure_connect(netconn_t*,server_t*,const object_header_t*);
 DWORD NETCON_send(netconn_t *connection, const void *msg, size_t len, int flags,
 		int *sent /* out */);
 DWORD NETCON_recv(netconn_t*,void*,size_t,BOOL,int*);

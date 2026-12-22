@@ -237,6 +237,7 @@ struct request
     int send_timeout;
     int receive_timeout;
     int receive_response_timeout;
+    BOOL pump_git_messages;
     DWORD max_redirects;
     DWORD redirect_count; /* total number of redirects during this request */
     WCHAR *status_text;

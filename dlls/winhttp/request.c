@@ -3206,8 +3206,34 @@ static DWORD queue_receive_response( struct request *request )
     return ret;
 }
 
+static DWORD WINAPI read_git_reply( void *arg )
+{
+    return read_reply( arg );
+}
+
+/* Altium clones on its UI thread. Allow sent messages through while the
+ * server prepares a pack, without dispatching queued application commands. */
+static DWORD wait_for_git_reply( struct request *request )
+{
+    HANDLE thread;
+    MSG msg;
+    DWORD ret;
+
+    if (!request->pump_git_messages || !(thread = CreateThread( NULL, 0, read_git_reply, request, 0, NULL )))
+        return read_reply( request );
+
+    while (MsgWaitForMultipleObjects( 1, &thread, FALSE, INFINITE, QS_SENDMESSAGE ) == WAIT_OBJECT_0 + 1)
+        PeekMessageW( &msg, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE );
+    WaitForSingleObject( thread, INFINITE );
+    if (!GetExitCodeThread( thread, &ret )) ret = GetLastError();
+    CloseHandle( thread );
+    return ret;
+}
+
 static DWORD receive_response( struct request *request )
 {
+    WCHAR git_wait[2];
+    const WCHAR *endpoint;
     BOOL async = request->connect->hdr.flags & WINHTTP_FLAG_ASYNC;
     DWORD ret, size, query, status;
 
@@ -3241,8 +3267,21 @@ static DWORD receive_response( struct request *request )
     request->state = REQUEST_STATE_RECEIVING_RESPONSE;
     send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_RECEIVING_RESPONSE, NULL, 0 );
 
-    netconn_set_timeout( request->netconn, FALSE, get_receive_response_timeout( request ));
-    ret = read_reply( request );
+    request->pump_git_messages = FALSE;
+    if (!async && request->receive_response_timeout == -1 && !wcscmp( request->verb, L"POST" ) &&
+        request->path && (endpoint = wcsrchr( request->path, '/' )) && !wcscmp( endpoint, L"/git-upload-pack" ) &&
+        GetEnvironmentVariableW( L"WINE_ALTIUM_GIT_WAIT", git_wait, ARRAY_SIZE(git_wait) ) == 1 &&
+        git_wait[0] == '1')
+    {
+        request->pump_git_messages = IsGUIThread( FALSE );
+        netconn_set_timeout( request->netconn, FALSE, 120000 );
+        ret = wait_for_git_reply( request );
+    }
+    else
+    {
+        netconn_set_timeout( request->netconn, FALSE, get_receive_response_timeout( request ));
+        ret = read_reply( request );
+    }
 
     request->state = REQUEST_STATE_RESPONSE_RECEIVED;
     send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED, &request->reply_len, sizeof(request->reply_len) );
@@ -3545,6 +3584,11 @@ BOOL WINAPI WinHttpReadData( HINTERNET hrequest, void *buffer, DWORD to_read, DW
 
     if (!(async = request->connect->hdr.flags & WINHTTP_FLAG_ASYNC) || skip_async_queue( request, &wont_block, to_read ))
     {
+        if (request->pump_git_messages)
+        {
+            MSG msg;
+            PeekMessageW( &msg, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE );
+        }
         ret = read_data( request, buffer, to_read, read, async );
     }
     else if (wont_block)
