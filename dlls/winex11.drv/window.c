@@ -1148,60 +1148,66 @@ static BOOL is_wm_owner( HWND owner, HWND hwnd )
  * window. Keep Win32 ownership unchanged, and only infer an anchor when the
  * disabled visible window on this UI thread is unambiguous.
  */
-static HWND get_wm_owner( struct x11drv_win_data *data, DWORD ex_style )
+static HWND get_wm_owner( struct x11drv_win_data *data, DWORD style, DWORD ex_style, HWND *list )
 {
     HWND hwnd = data->hwnd;
     HWND owner = NtUserGetWindowRelative( hwnd, GW_OWNER ), original, root, candidate = 0;
-    HWND *list;
+    HWND *allocated = NULL;
     DWORD thread;
     const char *enabled;
     unsigned int i, depth = 0;
+    BOOL helper = FALSE;
 
-    if (!owner) return 0;
-    original = NtUserGetAncestor( owner, GA_ROOT );
-    if ((ex_style & WS_EX_NOACTIVATE) && !NtUserIsWindowVisible( owner )) return original;
+    original = owner ? NtUserGetAncestor( owner, GA_ROOT ) : 0;
+    if ((ex_style & WS_EX_NOACTIVATE) && (!owner || !NtUserIsWindowVisible( owner ))) return original;
 
-    do
+    while (owner && depth++ < 256)
     {
-        if (NtUserIsWindowVisible( owner ) && X11DRV_get_whole_window( owner ))
-        {
-            if (owner == original && !(ex_style & WS_EX_NOACTIVATE) && is_empty_modal_helper( owner ))
-                break; /* Try the opt-in disabled sibling lookup below. */
-            return owner;
-        }
         root = NtUserGetAncestor( owner, GA_ROOT );
-        if (root != owner && NtUserIsWindowVisible( root ) && X11DRV_get_whole_window( root )) return root;
+        if (!root) break;
+        if (NtUserIsWindowVisible( root ) && X11DRV_get_whole_window( root ) &&
+            ((ex_style & WS_EX_NOACTIVATE) || !is_empty_modal_helper( root )))
+            return root;
         owner = NtUserGetWindowRelative( root, GW_OWNER );
-    } while (owner && ++depth < 256);
-
-    if (ex_style & WS_EX_NOACTIVATE) return original;
-    /* Altium's WPF/Delphi bridge does not connect these owner chains.
-     * Inferring application modality from disabled siblings is opt-in so
-     * unrelated modeless windows in other applications keep their hints. */
-    enabled = getenv( "WINE_ALTIUM_MODAL_OWNER" );
-    if (!enabled || strcmp( enabled, "1" )) return original;
-    thread = NtUserGetWindowThread( hwnd, NULL );
-    /* Disabling a dialog to open the next one refreshes its hints. Keep
-     * the existing anchor, without inferring a new owner for a disabled
-     * window or making the nested dialog its own ancestor. */
-    if (NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_DISABLED)
-    {
-        candidate = data->wm_owner;
-        if (candidate && candidate != original && NtUserGetWindowThread( candidate, NULL ) == thread &&
-            NtUserIsWindowVisible( candidate ) && (NtUserGetWindowLongW( candidate, GWL_STYLE ) & WS_DISABLED) &&
-            X11DRV_get_whole_window( candidate )) return candidate;
-        return original;
     }
-    if (!(list = build_hwnd_list())) return original;
+
+    if (ex_style & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)) return original;
+    /* Keep the old override as an opt-out for compatibility. */
+    enabled = getenv( "WINE_ALTIUM_MODAL_OWNER" );
+    if (enabled && !strcmp( enabled, "0" )) return original;
+
+    /* An unowned document is not normally a dialog. Only consider an
+     * activating application window with a disabled coordinator below. */
+    if (!original && (!(ex_style & WS_EX_APPWINDOW) ||
+        (!data->wm_owner && ((style & WS_DISABLED) ||
+         (data->pending_state.wm_state != WithdrawnState && NtUserGetForegroundWindow() != hwnd)))))
+        return 0;
+
+    thread = NtUserGetWindowThread( hwnd, NULL );
+    /* Preserve an established link when another dialog disables this one.
+     * Do not attach a disabled document to one of its own descendants. */
+    if (style & WS_DISABLED)
+    {
+        HWND anchor = data->wm_owner;
+        if (anchor && anchor != original && NtUserGetWindowThread( anchor, NULL ) == thread &&
+            NtUserIsWindowVisible( anchor ) && (NtUserGetWindowLongW( anchor, GWL_STYLE ) & WS_DISABLED) &&
+            X11DRV_get_whole_window( anchor )) return anchor;
+        if (!original) return 0;
+    }
+    if (!list && !(list = allocated = build_hwnd_list())) return original;
 
     for (i = 0; list[i] != HWND_BOTTOM; ++i)
     {
-        DWORD style;
-
         if (list[i] == hwnd || NtUserGetWindowThread( list[i], NULL ) != thread) continue;
         style = NtUserGetWindowLongW( list[i], GWL_STYLE );
         if ((style & (WS_VISIBLE | WS_DISABLED | WS_CHILD)) != (WS_VISIBLE | WS_DISABLED)) continue;
-        if (NtUserGetWindowLongW( list[i], GWL_EXSTYLE ) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) continue;
+        /* Preserve a minimized owner until its transients are restored. */
+        if ((style & WS_MINIMIZE) && list[i] != data->wm_owner) continue;
+        if (NtUserGetWindowLongW( list[i], GWL_EXSTYLE ) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))
+        {
+            if (!original && is_empty_modal_helper( list[i] )) helper = TRUE;
+            continue;
+        }
         if (!X11DRV_get_whole_window( list[i] )) continue;
         if (is_wm_owner( hwnd, list[i] )) continue;
         /* Several disabled ancestors of the same modal are unambiguous.
@@ -1214,21 +1220,20 @@ static HWND get_wm_owner( struct x11drv_win_data *data, DWORD ex_style )
         }
         candidate = list[i];
     }
-    free( list );
+    free( allocated );
+    if (!original && !helper) return 0;
     return candidate ? candidate : original;
 }
 
 /***********************************************************************
  *              set_style_hints
  */
-static void set_style_hints( struct x11drv_win_data *data, DWORD style, DWORD ex_style )
+static void set_style_hints( struct x11drv_win_data *data, DWORD style, DWORD ex_style, HWND owner )
 {
     Window group_leader = data->whole_window;
-    HWND owner = get_wm_owner( data, ex_style );
     Window owner_win = 0;
     XWMHints *wm_hints;
 
-    data->wm_owner = owner;
     if (owner) owner_win = X11DRV_get_whole_window( owner );
 
     if (owner_win)
@@ -1236,6 +1241,9 @@ static void set_style_hints( struct x11drv_win_data *data, DWORD style, DWORD ex
         XSetTransientForHint( data->display, data->whole_window, owner_win );
         group_leader = owner_win;
     }
+    else if (data->wm_owner)
+        XDeleteProperty( data->display, data->whole_window, XA_WM_TRANSIENT_FOR );
+    data->wm_owner = owner;
 
     /* Only use dialog type for owned popups. Metacity allows making fullscreen
      * only normal windows, and doesn't handle correctly TRANSIENT_FOR hint for
@@ -1356,7 +1364,7 @@ static void set_wm_hints( struct x11drv_win_data *data )
 
     set_size_hints( data, style );
     set_mwm_hints( data, style, ex_style );
-    set_style_hints( data, style, ex_style );
+    set_style_hints( data, style, ex_style, get_wm_owner( data, style, ex_style, NULL ) );
 }
 
 
@@ -2772,6 +2780,37 @@ void X11DRV_SetWindowText( HWND hwnd, LPCWSTR text )
 }
 
 
+/* Modal loops can disable an owner after mapping a dialog, and enable it
+ * again before hiding the dialog. Refresh the transient and modal hints
+ * together, on the same X connection as the changed window. */
+static void refresh_modal_windows( struct x11drv_win_data *changed )
+{
+    struct x11drv_win_data *data;
+    HWND *list;
+    char *ptr;
+    unsigned int i;
+    DWORD style, ex_style;
+
+    if (!(list = build_hwnd_list())) return;
+    for (i = 0; list[i] != HWND_BOTTOM; ++i)
+    {
+        HWND owner;
+
+        if (XFindContext( gdi_display, (XID)list[i], win_data_context, &ptr )) continue;
+        data = (struct x11drv_win_data *)ptr;
+        if (data == changed || !data->whole_window || data->display != changed->display ||
+            data->desired_state.wm_state != NormalState || data->embedded) continue;
+        style = NtUserGetWindowLongW( data->hwnd, GWL_STYLE );
+        ex_style = NtUserGetWindowLongW( data->hwnd, GWL_EXSTYLE );
+        if (!data->wm_owner && !(ex_style & WS_EX_APPWINDOW)) continue;
+        owner = get_wm_owner( data, style, ex_style, list );
+        if (owner != data->wm_owner) set_style_hints( data, style, ex_style, owner );
+        else if (owner != changed->hwnd) continue;
+        update_net_wm_states( data );
+    }
+    free( list );
+}
+
 /***********************************************************************
  *		SetWindowStyle   (X11DRV.@)
  *
@@ -2790,6 +2829,8 @@ void X11DRV_SetWindowStyle( HWND hwnd, INT offset, STYLESTRUCT *style )
     if (offset == GWL_STYLE && (changed & WS_DISABLED))
     {
         set_wm_hints( data );
+        update_net_wm_states( data );
+        refresh_modal_windows( data );
         flush = TRUE;
     }
 

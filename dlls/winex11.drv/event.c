@@ -1243,7 +1243,15 @@ static void handle_wm_state_notify( HWND hwnd, XPropertyEvent *event )
     BOOL activate;
 
     if (!(data = get_win_data( hwnd ))) return;
-    if (event->state == PropertyNewValue) value = get_window_wm_state( event->display, event->window );
+    /* The WM may have already deleted the property during a rapid
+     * minimize/restore. Let PropertyDelete acknowledge the withdrawal.
+     * Treating a failed read as a state cancels the queued remap. */
+    if (event->state == PropertyNewValue &&
+        (value = get_window_wm_state( event->display, event->window )) == ~0u)
+    {
+        release_win_data( data );
+        return;
+    }
     window_wm_state_notify( data, event->serial, value, event->time );
     activate = value == NormalState && !data->wm_state_serial && data->current_state.activate;
     release_win_data( data );

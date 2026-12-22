@@ -3608,6 +3608,28 @@ static BOOL calc_winpos( WINDOWPOS *winpos, struct window_rects *old_rects, stru
         }
     }
 
+    /* A saved dialog location can be on a disconnected display. Only
+     * recover newly shown, activating modal windows entirely outside
+     * every monitor. Keep the normal client and visible offsets below. */
+    if ((winpos->flags & (SWP_SHOWWINDOW | SWP_NOACTIVATE)) == SWP_SHOWWINDOW &&
+        !(win->dwStyle & (WS_VISIBLE | WS_CHILD | WS_DISABLED | WS_MINIMIZE | WS_MAXIMIZE)) &&
+        !(win->dwExStyle & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)) &&
+        win->owner && (get_window_long( win->owner, GWL_STYLE ) & WS_DISABLED) &&
+        !IsRectEmpty( &new_rects->window ))
+    {
+        RECT intersection, rect = new_rects->window;
+        MONITORINFO info;
+
+        if (!(winpos->flags & SWP_NOMOVE)) OffsetRect( &rect, winpos->x - rect.left, winpos->y - rect.top );
+        info = monitor_info_from_rect( rect, get_thread_dpi() );
+        if (!IsRectEmpty( &info.rcWork ) && !intersect_rect( &intersection, &rect, &info.rcMonitor ))
+        {
+            winpos->x = info.rcWork.left + max( 0, (info.rcWork.right - info.rcWork.left - (rect.right - rect.left)) / 2 );
+            winpos->y = info.rcWork.top + max( 0, (info.rcWork.bottom - info.rcWork.top - (rect.bottom - rect.top)) / 2 );
+            winpos->flags &= ~SWP_NOMOVE;
+        }
+    }
+
     if (!(winpos->flags & SWP_NOMOVE))
     {
         /* If the window is toplevel minimized off-screen, force keep it there */
