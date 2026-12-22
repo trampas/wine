@@ -1122,6 +1122,23 @@ static BOOL is_empty_modal_helper( HWND hwnd )
     return NtUserGetWindowRect( hwnd, &rect, NtUserGetDpiForWindow( hwnd ) ) && IsRectEmpty( &rect );
 }
 
+static BOOL is_wm_owner( HWND owner, HWND hwnd )
+{
+    struct x11drv_win_data *data;
+    unsigned int depth;
+
+    /* Follow the actual X11 transients, including previously inferred links. */
+    for (depth = 0; depth < 256; ++depth)
+    {
+        if (!(data = get_win_data( hwnd ))) break;
+        hwnd = data->wm_owner;
+        release_win_data( data );
+        if (hwnd == owner) return TRUE;
+        if (!hwnd) break;
+    }
+    return FALSE;
+}
+
 /***********************************************************************
  *              get_wm_owner
  *
@@ -1131,8 +1148,9 @@ static BOOL is_empty_modal_helper( HWND hwnd )
  * window. Keep Win32 ownership unchanged, and only infer an anchor when the
  * disabled visible window on this UI thread is unambiguous.
  */
-static HWND get_wm_owner( HWND hwnd, DWORD ex_style )
+static HWND get_wm_owner( struct x11drv_win_data *data, DWORD ex_style )
 {
+    HWND hwnd = data->hwnd;
     HWND owner = NtUserGetWindowRelative( hwnd, GW_OWNER ), original, root, candidate = 0;
     HWND *list;
     DWORD thread;
@@ -1157,15 +1175,25 @@ static HWND get_wm_owner( HWND hwnd, DWORD ex_style )
     } while (owner && ++depth < 256);
 
     if (ex_style & WS_EX_NOACTIVATE) return original;
-    if (NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_DISABLED) return original;
     /* Altium's WPF/Delphi bridge does not connect these owner chains.
      * Inferring application modality from disabled siblings is opt-in so
      * unrelated modeless windows in other applications keep their hints. */
     enabled = getenv( "WINE_ALTIUM_MODAL_OWNER" );
     if (!enabled || strcmp( enabled, "1" )) return original;
+    thread = NtUserGetWindowThread( hwnd, NULL );
+    /* Disabling a dialog to open the next one refreshes its hints. Keep
+     * the existing anchor, without inferring a new owner for a disabled
+     * window or making the nested dialog its own ancestor. */
+    if (NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_DISABLED)
+    {
+        candidate = data->wm_owner;
+        if (candidate && candidate != original && NtUserGetWindowThread( candidate, NULL ) == thread &&
+            NtUserIsWindowVisible( candidate ) && (NtUserGetWindowLongW( candidate, GWL_STYLE ) & WS_DISABLED) &&
+            X11DRV_get_whole_window( candidate )) return candidate;
+        return original;
+    }
     if (!(list = build_hwnd_list())) return original;
 
-    thread = NtUserGetWindowThread( hwnd, NULL );
     for (i = 0; list[i] != HWND_BOTTOM; ++i)
     {
         DWORD style;
@@ -1175,7 +1203,11 @@ static HWND get_wm_owner( HWND hwnd, DWORD ex_style )
         if ((style & (WS_VISIBLE | WS_DISABLED | WS_CHILD)) != (WS_VISIBLE | WS_DISABLED)) continue;
         if (NtUserGetWindowLongW( list[i], GWL_EXSTYLE ) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) continue;
         if (!X11DRV_get_whole_window( list[i] )) continue;
-        if (candidate)
+        if (is_wm_owner( hwnd, list[i] )) continue;
+        /* Several disabled ancestors of the same modal are unambiguous.
+         * Keep the innermost one regardless of enumeration order. */
+        if (candidate && is_wm_owner( list[i], candidate )) continue;
+        if (candidate && !is_wm_owner( candidate, list[i] ))
         {
             candidate = 0;
             break;
@@ -1192,7 +1224,7 @@ static HWND get_wm_owner( HWND hwnd, DWORD ex_style )
 static void set_style_hints( struct x11drv_win_data *data, DWORD style, DWORD ex_style )
 {
     Window group_leader = data->whole_window;
-    HWND owner = get_wm_owner( data->hwnd, ex_style );
+    HWND owner = get_wm_owner( data, ex_style );
     Window owner_win = 0;
     XWMHints *wm_hints;
 
