@@ -1321,6 +1321,8 @@ if (0)
 static void test_ExtractAssociatedIcon(void)
 {
     char pathA[MAX_PATH];
+    WCHAR pathW[MAX_PATH], fileW[MAX_PATH];
+    HANDLE file;
     HICON hicon;
     WORD index;
 
@@ -1328,12 +1330,27 @@ static void test_ExtractAssociatedIcon(void)
     index = 0;
     *pathA = 0;
     hicon = ExtractAssociatedIconA(NULL, pathA, &index);
-todo_wine {
     ok(hicon != NULL, "Got icon %p\n", hicon);
     ok(!*pathA, "Unexpected path %s\n", pathA);
     ok(index == 0, "Unexpected index %u\n", index);
-}
     DestroyIcon(hicon);
+
+    /* System.Drawing requests an owned icon for an extensionless file. */
+    GetTempPathW(ARRAY_SIZE(pathW), pathW);
+    swprintf(fileW, ARRAY_SIZE(fileW), L"%lsicon_test_%lu", pathW, GetCurrentProcessId());
+    file = CreateFileW(fileW, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    ok(file != INVALID_HANDLE_VALUE, "CreateFile failed %lu\n", GetLastError());
+    if (file != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(file);
+        lstrcpyW(pathW, fileW);
+        index = 0;
+        hicon = ExtractAssociatedIconW(NULL, pathW, &index);
+        ok(hicon != NULL, "Got icon %p\n", hicon);
+        ok(!lstrcmpiW(PathFindFileNameW(pathW), L"shell32.dll"), "Unexpected path %s\n", wine_dbgstr_w(pathW));
+        ok(DestroyIcon(hicon), "DestroyIcon failed %lu\n", GetLastError());
+        DeleteFileW(fileW);
+    }
 
     /* by index */
     index = 0;
@@ -1349,10 +1366,8 @@ todo_wine {
     strcpy(pathA, "user32.dll");
     hicon = ExtractAssociatedIconA(NULL, pathA, &index);
     CharLowerBuffA(pathA, strlen(pathA));
-todo_wine {
     ok(hicon != NULL, "Got icon %p\n", hicon);
     ok(!!strstr(pathA, "shell32.dll"), "Unexpected path %s\n", pathA);
-}
     ok(index != 5000, "Unexpected index %u\n", index);
     DestroyIcon(hicon);
 
@@ -1361,10 +1376,8 @@ todo_wine {
     strcpy(pathA, "dummy.exe");
     hicon = ExtractAssociatedIconA(NULL, pathA, &index);
     CharLowerBuffA(pathA, strlen(pathA));
-todo_wine {
     ok(hicon != NULL, "Got icon %p\n", hicon);
     ok(!!strstr(pathA, "shell32.dll"), "Unexpected path %s\n", pathA);
-}
     ok(index != 0xcaca, "Unexpected index %u\n", index);
     DestroyIcon(hicon);
 }

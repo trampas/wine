@@ -839,7 +839,7 @@ HICON WINAPI ExtractAssociatedIconA(HINSTANCE hInst, LPSTR lpIconPath, LPWORD lp
 HICON WINAPI ExtractAssociatedIconW(HINSTANCE hInst, LPWSTR lpIconPath, LPWORD lpiIcon)
 {
     HICON hIcon = NULL;
-    WORD wDummyIcon = 0;
+    WORD id, wDummyIcon = 0;
 
     TRACE("%p %s %p\n", hInst, debugstr_w(lpIconPath), lpiIcon);
 
@@ -861,13 +861,16 @@ HICON WINAPI ExtractAssociatedIconW(HINSTANCE hInst, LPWSTR lpIconPath, LPWORD l
         }
       }
 
-      if( hIcon == (HICON)1 )
-        *lpiIcon = 2;   /* MS-DOS icon - we found .exe but no icons in it */
-      else
-        *lpiIcon = 6;   /* generic icon - found nothing */
+      /* The fallback belongs to shell32 even when the caller passed NULL.
+       * Return a private icon since the caller owns the handle. */
+      id = hIcon == (HICON)1 ? IDI_SHELL_WINDOW : IDI_SHELL_FILE;
 
-      if (GetModuleFileNameW(hInst, lpIconPath, MAX_PATH))
-        hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(*lpiIcon));
+      if (*lpIconPath)
+      {
+          GetModuleFileNameW(shell32_hInstance, lpIconPath, MAX_PATH);
+          *lpiIcon = id - 1;
+      }
+      hIcon = LoadImageW(shell32_hInstance, MAKEINTRESOURCEW(id), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
     }
     return hIcon;
 }
