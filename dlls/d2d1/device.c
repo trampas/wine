@@ -34,10 +34,18 @@ static const D2D1_MATRIX_3X2_F identity =
 
 static void d2d_glyph_run_cache_entry_cleanup(struct d2d_glyph_run_cache_entry *entry)
 {
+    if (entry->prev)
+    {
+        *entry->prev = entry->next;
+        if (entry->next)
+            entry->next->prev = entry->prev;
+    }
     if (entry->fontface)
         IDWriteFontFace_Release(entry->fontface);
     if (entry->opacity_bitmap)
         ID2D1Bitmap_Release(entry->opacity_bitmap);
+    if (entry->geometry)
+        ID2D1PathGeometry_Release(entry->geometry);
     free(entry->glyph_indices);
     free(entry->glyph_advances);
     free(entry->glyph_offsets);
@@ -60,18 +68,32 @@ static size_t d2d_glyph_run_cache_size_from_env(void)
             getenv("WINE_D2D_GLYPH_RUN_CACHE_SIZE"));
 }
 
-static void d2d_glyph_run_cache_init(struct d2d_glyph_run_cache *cache)
+static void d2d_glyph_run_cache_init(struct d2d_glyph_run_cache *cache, size_t limit)
 {
     cache->size = d2d_glyph_run_cache_size_from_env();
+    cache->size = min(cache->size, limit);
     if (!cache->size)
         return;
 
-    if (!(cache->entries = calloc(cache->size, sizeof(*cache->entries))))
+    if (!(cache->entries = calloc(cache->size, sizeof(*cache->entries) + sizeof(*cache->buckets))))
     {
         WARN("Failed to allocate glyph run cache; continuing without it.\n");
         cache->size = 0;
         return;
     }
+    cache->buckets = (void *)(cache->entries + cache->size);
+}
+
+/* Only hash fields common to both outline and raster keys. Always check
+ * the complete key before reusing a cached run. */
+static struct d2d_glyph_run_cache_entry **d2d_glyph_run_cache_bucket(
+        struct d2d_glyph_run_cache *cache, const DWRITE_GLYPH_RUN *run)
+{
+    UINT32 i, hash = ((UINT_PTR)run->fontFace >> 4) ^ run->glyphCount;
+
+    for (i = 0; i < run->glyphCount; ++i)
+        hash = (hash ^ run->glyphIndices[i]) * 16777619u;
+    return &cache->buckets[hash % cache->size];
 }
 
 static BOOL d2d_glyph_run_cache_matches(const struct d2d_glyph_run_cache_entry *entry,
@@ -79,14 +101,22 @@ static BOOL d2d_glyph_run_cache_matches(const struct d2d_glyph_run_cache_entry *
         const DWRITE_GLYPH_RUN *glyph_run, DWRITE_RENDERING_MODE rendering_mode,
         DWRITE_MEASURING_MODE measuring_mode, DWRITE_TEXT_ANTIALIAS_MODE antialias_mode)
 {
-    if (entry->fontface != glyph_run->fontFace || entry->baseline_origin.x != baseline_origin.x
+    if (glyph_run->glyphCount && !glyph_run->glyphIndices)
+        return FALSE;
+
+    if (entry->fontface != glyph_run->fontFace || entry->em_size != glyph_run->fontEmSize
+            || entry->glyph_count != glyph_run->glyphCount || entry->is_sideways != glyph_run->isSideways
+            || entry->bidi_level != glyph_run->bidiLevel)
+        return FALSE;
+
+    /* Outlines are in glyph-run coordinates. Origin, DPI, transform and
+     * rasterization settings are applied when drawing or querying bounds. */
+    if (!entry->geometry && (entry->baseline_origin.x != baseline_origin.x
             || entry->baseline_origin.y != baseline_origin.y
             || memcmp(&entry->transform, &context->drawing_state.transform, sizeof(entry->transform))
-            || entry->em_size != glyph_run->fontEmSize || entry->dpi_x != context->desc.dpiX
-            || entry->dpi_y != context->desc.dpiY || entry->glyph_count != glyph_run->glyphCount
+            || entry->dpi_x != context->desc.dpiX || entry->dpi_y != context->desc.dpiY
             || entry->rendering_mode != rendering_mode || entry->measuring_mode != measuring_mode
-            || entry->antialias_mode != antialias_mode || entry->is_sideways != glyph_run->isSideways
-            || entry->bidi_level != glyph_run->bidiLevel)
+            || entry->antialias_mode != antialias_mode))
         return FALSE;
 
     if (!!entry->glyph_advances != !!glyph_run->glyphAdvances || !!entry->glyph_offsets != !!glyph_run->glyphOffsets)
@@ -112,15 +142,18 @@ static struct d2d_glyph_run_cache_entry *d2d_glyph_run_cache_find(struct d2d_gly
         const DWRITE_GLYPH_RUN *glyph_run, DWRITE_RENDERING_MODE rendering_mode,
         DWRITE_MEASURING_MODE measuring_mode, DWRITE_TEXT_ANTIALIAS_MODE antialias_mode)
 {
-    size_t i;
+    struct d2d_glyph_run_cache_entry *entry;
 
-    for (i = 0; i < cache->count; ++i)
+    if (!cache->count || !glyph_run->glyphCount || !glyph_run->glyphIndices)
+        return NULL;
+
+    for (entry = *d2d_glyph_run_cache_bucket(cache, glyph_run); entry; entry = entry->next)
     {
-        if (d2d_glyph_run_cache_matches(&cache->entries[i], context, baseline_origin, glyph_run,
+        if (d2d_glyph_run_cache_matches(entry, context, baseline_origin, glyph_run,
                 rendering_mode, measuring_mode, antialias_mode))
         {
-            cache->entries[i].age = ++cache->age;
-            return &cache->entries[i];
+            entry->age = ++cache->age;
+            return entry;
         }
     }
 
@@ -131,11 +164,11 @@ static void d2d_glyph_run_cache_store(struct d2d_glyph_run_cache *cache,
         const struct d2d_device_context *context, D2D1_POINT_2F baseline_origin,
         const DWRITE_GLYPH_RUN *glyph_run, DWRITE_RENDERING_MODE rendering_mode,
         DWRITE_MEASURING_MODE measuring_mode, DWRITE_TEXT_ANTIALIAS_MODE antialias_mode,
-        const RECT *bounds, ID2D1Bitmap *opacity_bitmap)
+        const RECT *bounds, ID2D1Bitmap *opacity_bitmap, ID2D1PathGeometry *geometry)
 {
     struct d2d_glyph_run_cache_entry *entry;
 
-    if (!cache->size || !opacity_bitmap || !glyph_run->glyphCount)
+    if (!cache->size || (!opacity_bitmap && !geometry) || !glyph_run->glyphCount || !glyph_run->glyphIndices)
         return;
 
     if (cache->count < cache->size)
@@ -181,10 +214,14 @@ static void d2d_glyph_run_cache_store(struct d2d_glyph_run_cache *cache,
     }
 
     IDWriteFontFace_AddRef(entry->fontface = glyph_run->fontFace);
-    ID2D1Bitmap_AddRef(entry->opacity_bitmap = opacity_bitmap);
+    if ((entry->opacity_bitmap = opacity_bitmap))
+        ID2D1Bitmap_AddRef(opacity_bitmap);
+    if ((entry->geometry = geometry))
+        ID2D1PathGeometry_AddRef(geometry);
     entry->baseline_origin = baseline_origin;
     entry->transform = context->drawing_state.transform;
-    entry->bounds = *bounds;
+    if (bounds)
+        entry->bounds = *bounds;
     entry->em_size = glyph_run->fontEmSize;
     entry->dpi_x = context->desc.dpiX;
     entry->dpi_y = context->desc.dpiY;
@@ -195,6 +232,10 @@ static void d2d_glyph_run_cache_store(struct d2d_glyph_run_cache *cache,
     entry->is_sideways = glyph_run->isSideways;
     entry->bidi_level = glyph_run->bidiLevel;
     entry->age = ++cache->age;
+    entry->prev = d2d_glyph_run_cache_bucket(cache, glyph_run);
+    if ((entry->next = *entry->prev))
+        entry->next->prev = &entry->next;
+    *entry->prev = entry;
 }
 
 struct d2d_draw_text_layout_ctx
@@ -283,42 +324,70 @@ static void d2d_clip_stack_pop(struct d2d_clip_stack *stack)
     --stack->count;
 }
 
-static void d2d_device_context_draw(struct d2d_device_context *render_target, enum d2d_shape_type shape_type,
-        ID3D11Buffer *ib, unsigned int index_count, ID3D11Buffer *vb, unsigned int vb_stride,
-        struct d2d_brush *brush, struct d2d_brush *opacity_brush)
+static inline void d2d_get_d3d_context(struct d2d_device_context *context, ID3D11DeviceContext **out)
 {
-    struct d2d_shape_resources *shape_resources = &render_target->shape_resources[shape_type];
-    ID3DDeviceContextState *prev_state;
+    if (context->recording)
+    {
+        *out = (ID3D11DeviceContext *)context->deferred;
+        ID3D11DeviceContext_AddRef(*out);
+    }
+    else
+        ID3D11Device1_GetImmediateContext(context->d3d_device, out);
+}
+
+struct d2d_draw_state
+{
+    ID3D11DeviceContext1 *context;
+    ID3DDeviceContextState *previous;
+};
+
+/* The triangle, Bezier and arc passes of a geometry use the same target,
+ * clip and brushes. Save the caller's D3D state once for the whole geometry. */
+static void d2d_device_context_begin_passes(struct d2d_device_context *render_target,
+        struct d2d_draw_state *state, struct d2d_brush *brush, struct d2d_brush *opacity_brush)
+{
     ID3D11Device1 *device = render_target->d3d_device;
     ID3D11DeviceContext1 *context;
     ID3D11Buffer *vs_cb = render_target->vs_cb, *ps_cb = render_target->ps_cb;
     D3D11_RECT scissor_rect;
-    unsigned int offset;
     D3D11_VIEWPORT vp;
-
-    vp.TopLeftX = 0;
-    vp.TopLeftY = 0;
-    vp.Width = render_target->pixel_size.width;
-    vp.Height = render_target->pixel_size.height;
-    vp.MinDepth = 0.0f;
-    vp.MaxDepth = 1.0f;
 
     if (render_target->cs)
         EnterCriticalSection(render_target->cs);
 
-    ID3D11Device1_GetImmediateContext1(device, &context);
-    ID3D11DeviceContext1_SwapDeviceContextState(context, render_target->d3d_state, &prev_state);
+    if (render_target->recording)
+    {
+        context = render_target->deferred;
+        ID3D11DeviceContext1_AddRef(context);
+    }
+    else
+    {
+        ID3D11Device1_GetImmediateContext1(device, &context);
+        ID3D11DeviceContext1_SwapDeviceContextState(context, render_target->d3d_state, &state->previous);
+    }
+    state->context = context;
 
-    ID3D11DeviceContext1_IASetInputLayout(context, shape_resources->il);
-    ID3D11DeviceContext1_IASetPrimitiveTopology(context, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ID3D11DeviceContext1_IASetIndexBuffer(context, ib, DXGI_FORMAT_R16_UINT, 0);
-    offset = 0;
-    ID3D11DeviceContext1_IASetVertexBuffers(context, 0, 1, &vb, &vb_stride, &offset);
-    ID3D11DeviceContext1_VSSetConstantBuffers(context, 0, 1, &vs_cb);
-    ID3D11DeviceContext1_VSSetShader(context, shape_resources->vs, NULL, 0);
-    ID3D11DeviceContext1_PSSetConstantBuffers(context, 0, 1, &ps_cb);
-    ID3D11DeviceContext1_PSSetShader(context, render_target->ps, NULL, 0);
-    ID3D11DeviceContext1_RSSetViewports(context, 1, &vp);
+    /* The private deferred context retains these bindings until
+     * FinishCommandList. Changing targets submits the current list. */
+    if (!render_target->recording || !render_target->bindings_valid)
+    {
+        vp.TopLeftX = 0;
+        vp.TopLeftY = 0;
+        vp.Width = render_target->pixel_size.width;
+        vp.Height = render_target->pixel_size.height;
+        vp.MinDepth = 0.0f;
+        vp.MaxDepth = 1.0f;
+
+        ID3D11DeviceContext1_IASetPrimitiveTopology(context, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ID3D11DeviceContext1_VSSetConstantBuffers(context, 0, 1, &vs_cb);
+        ID3D11DeviceContext1_PSSetConstantBuffers(context, 0, 1, &ps_cb);
+        ID3D11DeviceContext1_PSSetShader(context, render_target->ps, NULL, 0);
+        ID3D11DeviceContext1_RSSetViewports(context, 1, &vp);
+        ID3D11DeviceContext1_RSSetState(context, render_target->rs);
+        ID3D11DeviceContext1_OMSetRenderTargets(context, 1, &render_target->target.bitmap->rtv, NULL);
+        render_target->bindings_valid = render_target->recording;
+    }
+
     if (render_target->clip_stack.count)
     {
         const D2D1_RECT_F *clip_rect;
@@ -337,8 +406,6 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
         scissor_rect.bottom = render_target->pixel_size.height;
     }
     ID3D11DeviceContext1_RSSetScissorRects(context, 1, &scissor_rect);
-    ID3D11DeviceContext1_RSSetState(context, render_target->rs);
-    ID3D11DeviceContext1_OMSetRenderTargets(context, 1, &render_target->target.bitmap->rtv, NULL);
     if (brush)
     {
         ID3D11DeviceContext1_OMSetBlendState(context, render_target->bs, NULL, D3D11_DEFAULT_SAMPLE_MASK);
@@ -350,18 +417,76 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
     }
     if (opacity_brush)
         d2d_brush_bind_resources(opacity_brush, render_target, 1);
+}
 
+static void d2d_device_context_end_passes(struct d2d_device_context *render_target, struct d2d_draw_state *state)
+{
+    if (!state->context)
+        return;
+
+    if (state->previous)
+    {
+        ID3D11DeviceContext1_SwapDeviceContextState(state->context, state->previous, NULL);
+        ID3DDeviceContextState_Release(state->previous);
+    }
+    ID3D11DeviceContext1_Release(state->context);
+
+    if (render_target->cs)
+        LeaveCriticalSection(render_target->cs);
+}
+
+static void d2d_device_context_draw_pass(struct d2d_device_context *render_target, struct d2d_draw_state *state,
+        enum d2d_shape_type shape_type, ID3D11Buffer *ib, unsigned int index_count, ID3D11Buffer *vb,
+        unsigned int vb_stride, struct d2d_brush *brush, struct d2d_brush *opacity_brush)
+{
+    struct d2d_shape_resources *shape_resources = &render_target->shape_resources[shape_type];
+    ID3D11DeviceContext1 *context;
+    unsigned int offset = 0;
+
+    if (!state->context)
+        d2d_device_context_begin_passes(render_target, state, brush, opacity_brush);
+    context = state->context;
+
+    ID3D11DeviceContext1_IASetInputLayout(context, shape_resources->il);
+    ID3D11DeviceContext1_IASetIndexBuffer(context, ib, DXGI_FORMAT_R16_UINT, 0);
+    ID3D11DeviceContext1_IASetVertexBuffers(context, 0, 1, &vb, &vb_stride, &offset);
+    ID3D11DeviceContext1_VSSetShader(context, shape_resources->vs, NULL, 0);
     if (ib)
         ID3D11DeviceContext1_DrawIndexed(context, index_count, 0, 0);
     else
         ID3D11DeviceContext1_Draw(context, index_count, 0);
+}
 
-    ID3D11DeviceContext1_SwapDeviceContextState(context, prev_state, NULL);
-    ID3D11DeviceContext1_Release(context);
-    ID3DDeviceContextState_Release(prev_state);
+static void d2d_device_context_draw(struct d2d_device_context *render_target, enum d2d_shape_type shape_type,
+        ID3D11Buffer *ib, unsigned int index_count, ID3D11Buffer *vb, unsigned int vb_stride,
+        struct d2d_brush *brush, struct d2d_brush *opacity_brush)
+{
+    struct d2d_draw_state state = {0};
 
-    if (render_target->cs)
-        LeaveCriticalSection(render_target->cs);
+    d2d_device_context_draw_pass(render_target, &state, shape_type, ib, index_count, vb, vb_stride, brush, opacity_brush);
+    d2d_device_context_end_passes(render_target, &state);
+}
+
+#define D2D_QUAD_BATCH_SIZE 128
+
+/* The constant buffers hold a snapshot of the first quad's brush and
+ * transform. Submit before changing either buffer, the clip or the target.
+ * Solid brushes have no additional shader resources to bind. */
+static void d2d_device_context_flush_batch(struct d2d_device_context *context)
+{
+    struct d2d_brush brush = {.type = D2D_BRUSH_TYPE_SOLID};
+    ID3D11DeviceContext *immediate;
+
+    if (!context->batch.count)
+        return;
+
+    d2d_get_d3d_context(context, &immediate);
+    ID3D11DeviceContext_Unmap(immediate, (ID3D11Resource *)context->batch.vb, 0);
+    ID3D11DeviceContext_Release(immediate);
+    d2d_device_context_draw(context, context->batch.shape, NULL, 6 * context->batch.count,
+            context->batch.vb, context->batch.stride, &brush, NULL);
+    context->batch.count = 0;
+    context->batch.vertices = NULL;
 }
 
 static void d2d_device_context_set_error(struct d2d_device_context *context, HRESULT code)
@@ -370,6 +495,54 @@ static void d2d_device_context_set_error(struct d2d_device_context *context, HRE
     context->error.code = code;
     context->error.tag1 = context->drawing_state.tag1;
     context->error.tag2 = context->drawing_state.tag2;
+}
+
+/* Keep the application's immediate context untouched while recording.
+ * Restore it once per submission instead of twice per geometry. */
+static void d2d_submit_commands(struct d2d_device_context *context)
+{
+    ID3D11DeviceContext *immediate;
+    ID3D11CommandList *commands;
+    HRESULT hr;
+
+    d2d_device_context_flush_batch(context);
+    context->resume_recording = FALSE;
+    if (!context->recording)
+        return;
+
+    context->recording = FALSE;
+    context->vs_valid = context->ps_valid = FALSE;
+    if (FAILED(hr = ID3D11DeviceContext1_FinishCommandList(context->deferred, FALSE, &commands)))
+    {
+        d2d_device_context_set_error(context, hr);
+        return;
+    }
+    if (context->cs)
+        EnterCriticalSection(context->cs);
+    ID3D11Device1_GetImmediateContext(context->d3d_device, &immediate);
+    ID3D11DeviceContext_ExecuteCommandList(immediate, commands, TRUE);
+    ID3D11DeviceContext_Release(immediate);
+    if (context->cs)
+        LeaveCriticalSection(context->cs);
+    ID3D11CommandList_Release(commands);
+}
+
+/* A bitmap may be modified between draws, e.g. by CopyFromMemory.
+ * Execute these draws immediately, then resume at the next solid brush. */
+static inline void d2d_prepare_recording(struct d2d_device_context *context, BOOL solid)
+{
+    if (context->recording && !solid)
+    {
+        d2d_submit_commands(context);
+        context->resume_recording = SUCCEEDED(context->error.code);
+    }
+    else if (context->resume_recording && solid)
+    {
+        context->resume_recording = FALSE;
+        context->vs_valid = context->ps_valid = FALSE;
+        context->bindings_valid = FALSE;
+        context->recording = TRUE;
+    }
 }
 
 static inline struct d2d_device_context *impl_from_IUnknown(IUnknown *iface)
@@ -437,14 +610,20 @@ static ULONG STDMETHODCALLTYPE d2d_device_context_inner_Release(IUnknown *iface)
     {
         unsigned int i, j, k;
 
+        d2d_submit_commands(context);
+        if (context->deferred)
+            ID3D11DeviceContext1_Release(context->deferred);
         d2d_clip_stack_cleanup(&context->clip_stack);
         d2d_glyph_run_cache_cleanup(&context->glyph_run_cache);
+        d2d_glyph_run_cache_cleanup(&context->glyph_geometry_cache);
         IDWriteRenderingParams_Release(context->default_text_rendering_params);
         if (context->text_rendering_params)
             IDWriteRenderingParams_Release(context->text_rendering_params);
         if (context->bs)
             ID3D11BlendState_Release(context->bs);
         ID3D11RasterizerState_Release(context->rs);
+        if (context->batch.vb)
+            ID3D11Buffer_Release(context->batch.vb);
         ID3D11Buffer_Release(context->vb);
         ID3D11Buffer_Release(context->ib);
         ID3D11Buffer_Release(context->ps_cb);
@@ -744,6 +923,21 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_CreateMesh(ID2D1DeviceContex
     return hr;
 }
 
+/* Both straight lines and path outlines currently implement only the
+ * fixed-width transform from the stroke style. */
+static float d2d_device_context_stroke_width(const struct d2d_device_context *context,
+        ID2D1StrokeStyle *stroke_style, float width)
+{
+    const struct d2d_stroke_style *style = unsafe_impl_from_ID2D1StrokeStyle(stroke_style);
+
+    if (style && style->desc.transformType == D2D1_STROKE_TRANSFORM_TYPE_FIXED)
+        width /= context->drawing_state.transform.m11;
+    return width;
+}
+
+static BOOL d2d_device_context_draw_quad(struct d2d_device_context *context, enum d2d_shape_type shape,
+        struct d2d_brush *brush, float stroke_width, const void *vertices, unsigned int stride);
+
 static void STDMETHODCALLTYPE d2d_device_context_DrawLine(ID2D1DeviceContext6 *iface,
         D2D1_POINT_2F p0, D2D1_POINT_2F p1, ID2D1Brush *brush, float stroke_width, ID2D1StrokeStyle *stroke_style)
 {
@@ -762,6 +956,19 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawLine(ID2D1DeviceContext6 *i
     {
         d2d_command_list_draw_line(context->target.command_list, context, p0, p1, brush, stroke_width, stroke_style);
         return;
+    }
+
+    if (context->target.type == D2D_TARGET_BITMAP && (p0.x != p1.x || p0.y != p1.y))
+    {
+        struct d2d_outline_vertex v[6];
+
+        d2d_line_vertices(v, &p0, &p1);
+        v[5] = v[3];
+        v[3] = v[2];
+        v[4] = v[1];
+        if (d2d_device_context_draw_quad(context, D2D_SHAPE_TYPE_OUTLINE, unsafe_impl_from_ID2D1Brush(brush),
+                d2d_device_context_stroke_width(context, stroke_style, stroke_width), v, sizeof(*v)))
+            return;
     }
 
     if (FAILED(hr = ID2D1Factory_CreatePathGeometry(context->factory, &geometry)))
@@ -833,6 +1040,18 @@ static void STDMETHODCALLTYPE d2d_device_context_FillRectangle(ID2D1DeviceContex
     {
         d2d_command_list_fill_rectangle(context->target.command_list, context, rect, brush);
         return;
+    }
+
+    if (context->target.type == D2D_TARGET_BITMAP)
+    {
+        float l = min(rect->left, rect->right), r = max(rect->left, rect->right);
+        float t = min(rect->top, rect->bottom), b = max(rect->top, rect->bottom);
+        /* Match the triangle order in d2d_rectangle_geometry_init(). */
+        const D2D1_POINT_2F v[] = {{l, b}, {r, b}, {l, t}, {l, t}, {r, b}, {r, t}};
+
+        if (d2d_device_context_draw_quad(context, D2D_SHAPE_TYPE_TRIANGLE,
+                unsafe_impl_from_ID2D1Brush(brush), 0.0f, v, sizeof(*v)))
+            return;
     }
 
     if (FAILED(hr = ID2D1Factory_CreateRectangleGeometry(context->factory, rect, &geometry)))
@@ -935,97 +1154,160 @@ static void STDMETHODCALLTYPE d2d_device_context_FillEllipse(ID2D1DeviceContext6
     ID2D1EllipseGeometry_Release(geometry);
 }
 
+/* Build constants in ordinary memory. Reading a mapped write-combined
+ * buffer to premultiply brush colours can be particularly expensive. */
+static HRESULT d2d_upload_constants(struct d2d_device_context *context, ID3D11Buffer *buffer,
+        const void *data, void *previous, size_t size, BOOL *valid)
+{
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    ID3D11DeviceContext *immediate;
+    HRESULT hr;
+
+    if (*valid && !memcmp(data, previous, size))
+        return S_OK;
+
+    d2d_get_d3d_context(context, &immediate);
+    if (SUCCEEDED(hr = ID3D11DeviceContext_Map(immediate, (ID3D11Resource *)buffer,
+            0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+    {
+        memcpy(mapped.pData, data, size);
+        ID3D11DeviceContext_Unmap(immediate, (ID3D11Resource *)buffer, 0);
+        memcpy(previous, data, size);
+        *valid = TRUE;
+    }
+    else
+        WARN("Failed to map constant buffer, hr %#lx.\n", hr);
+    ID3D11DeviceContext_Release(immediate);
+    return hr;
+}
+
 static HRESULT d2d_device_context_update_ps_cb(struct d2d_device_context *context,
         struct d2d_brush *brush, struct d2d_brush *opacity_brush, BOOL outline, BOOL is_arc)
 {
-    D3D11_MAPPED_SUBRESOURCE map_desc;
-    ID3D11DeviceContext *d3d_context;
-    struct d2d_ps_cb *cb_data;
-    HRESULT hr;
+    struct d2d_ps_cb data = {0};
 
-    ID3D11Device1_GetImmediateContext(context->d3d_device, &d3d_context);
-
-    if (FAILED(hr = ID3D11DeviceContext_Map(d3d_context, (ID3D11Resource *)context->ps_cb,
-            0, D3D11_MAP_WRITE_DISCARD, 0, &map_desc)))
-    {
-        WARN("Failed to map constant buffer, hr %#lx.\n", hr);
-        ID3D11DeviceContext_Release(d3d_context);
-        return hr;
-    }
-
-    cb_data = map_desc.pData;
-    cb_data->outline = outline;
-    cb_data->is_arc = is_arc;
-    cb_data->pad[0] = 0;
-    cb_data->pad[1] = 0;
-    if (!d2d_brush_fill_cb(brush, &cb_data->colour_brush))
+    data.outline = outline;
+    data.is_arc = is_arc;
+    if (!d2d_brush_fill_cb(brush, &data.colour_brush))
         WARN("Failed to initialize colour brush buffer.\n");
-    if (!d2d_brush_fill_cb(opacity_brush, &cb_data->opacity_brush))
+    if (!d2d_brush_fill_cb(opacity_brush, &data.opacity_brush))
         WARN("Failed to initialize opacity brush buffer.\n");
 
-    ID3D11DeviceContext_Unmap(d3d_context, (ID3D11Resource *)context->ps_cb, 0);
-    ID3D11DeviceContext_Release(d3d_context);
-
-    return hr;
+    return d2d_upload_constants(context, context->ps_cb, &data, &context->last_ps, sizeof(data), &context->ps_valid);
 }
 
 static HRESULT d2d_device_context_update_vs_cb(struct d2d_device_context *context,
         const D2D_MATRIX_3X2_F *geometry_transform, float stroke_width)
 {
-    D3D11_MAPPED_SUBRESOURCE map_desc;
-    ID3D11DeviceContext *d3d_context;
     const D2D1_MATRIX_3X2_F *w;
-    struct d2d_vs_cb *cb_data;
+    struct d2d_vs_cb data;
     float tmp_x, tmp_y;
-    HRESULT hr;
 
-    ID3D11Device1_GetImmediateContext(context->d3d_device, &d3d_context);
-
-    if (FAILED(hr = ID3D11DeviceContext_Map(d3d_context, (ID3D11Resource *)context->vs_cb,
-            0, D3D11_MAP_WRITE_DISCARD, 0, &map_desc)))
-    {
-        WARN("Failed to map constant buffer, hr %#lx.\n", hr);
-        ID3D11DeviceContext_Release(d3d_context);
-        return hr;
-    }
-
-    cb_data = map_desc.pData;
-    cb_data->transform_geometry._11 = geometry_transform->_11;
-    cb_data->transform_geometry._21 = geometry_transform->_21;
-    cb_data->transform_geometry._31 = geometry_transform->_31;
-    cb_data->transform_geometry.pad0 = 0.0f;
-    cb_data->transform_geometry._12 = geometry_transform->_12;
-    cb_data->transform_geometry._22 = geometry_transform->_22;
-    cb_data->transform_geometry._32 = geometry_transform->_32;
-    cb_data->transform_geometry.stroke_width = stroke_width;
+    d2d_device_context_flush_batch(context);
+    data.transform_geometry._11 = geometry_transform->_11;
+    data.transform_geometry._21 = geometry_transform->_21;
+    data.transform_geometry._31 = geometry_transform->_31;
+    data.transform_geometry.pad0 = 0.0f;
+    data.transform_geometry._12 = geometry_transform->_12;
+    data.transform_geometry._22 = geometry_transform->_22;
+    data.transform_geometry._32 = geometry_transform->_32;
+    data.transform_geometry.stroke_width = stroke_width;
 
     w = &context->drawing_state.transform;
 
     tmp_x = context->desc.dpiX / 96.0f;
-    cb_data->transform_rtx.x = w->_11 * tmp_x;
-    cb_data->transform_rtx.y = w->_21 * tmp_x;
-    cb_data->transform_rtx.z = w->_31 * tmp_x;
-    cb_data->transform_rtx.w = 2.0f / context->pixel_size.width;
+    data.transform_rtx.x = w->_11 * tmp_x;
+    data.transform_rtx.y = w->_21 * tmp_x;
+    data.transform_rtx.z = w->_31 * tmp_x;
+    data.transform_rtx.w = 2.0f / context->pixel_size.width;
 
     tmp_y = context->desc.dpiY / 96.0f;
-    cb_data->transform_rty.x = w->_12 * tmp_y;
-    cb_data->transform_rty.y = w->_22 * tmp_y;
-    cb_data->transform_rty.z = w->_32 * tmp_y;
-    cb_data->transform_rty.w = -2.0f / context->pixel_size.height;
+    data.transform_rty.x = w->_12 * tmp_y;
+    data.transform_rty.y = w->_22 * tmp_y;
+    data.transform_rty.z = w->_32 * tmp_y;
+    data.transform_rty.w = -2.0f / context->pixel_size.height;
 
-    ID3D11DeviceContext_Unmap(d3d_context, (ID3D11Resource *)context->vs_cb, 0);
-    ID3D11DeviceContext_Release(d3d_context);
+    return d2d_upload_constants(context, context->vs_cb, &data, &context->last_vs, sizeof(data), &context->vs_valid);
+}
 
-    return S_OK;
+static BOOL d2d_device_context_draw_quad(struct d2d_device_context *context, enum d2d_shape_type shape,
+        struct d2d_brush *brush, float stroke_width, const void *vertices, unsigned int stride)
+{
+    D3D11_BUFFER_DESC desc = {6 * D2D_QUAD_BATCH_SIZE * sizeof(struct d2d_outline_vertex),
+            D3D11_USAGE_DYNAMIC, D3D11_BIND_VERTEX_BUFFER, D3D11_CPU_ACCESS_WRITE};
+    BOOL batch = brush->type == D2D_BRUSH_TYPE_SOLID;
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    ID3D11DeviceContext *immediate;
+    HRESULT hr;
+
+    d2d_prepare_recording(context, batch);
+
+    assert(stride <= sizeof(struct d2d_outline_vertex));
+    if (context->batch.count && (!batch || context->batch.shape != shape || context->batch.width != stroke_width
+            || context->batch.opacity != brush->opacity
+            || memcmp(&context->batch.color, &brush->u.solid.color, sizeof(context->batch.color))))
+        d2d_device_context_flush_batch(context);
+
+    if (!context->batch.count)
+    {
+        if (!context->batch.vb && FAILED(ID3D11Device1_CreateBuffer(context->d3d_device,
+                &desc, NULL, &context->batch.vb)))
+            return FALSE;
+
+        if (FAILED(d2d_device_context_update_vs_cb(context, &identity, stroke_width))
+                || FAILED(d2d_device_context_update_ps_cb(context, brush, NULL, shape == D2D_SHAPE_TYPE_OUTLINE, FALSE)))
+            return FALSE;
+
+        d2d_get_d3d_context(context, &immediate);
+        hr = ID3D11DeviceContext_Map(immediate, (ID3D11Resource *)context->batch.vb,
+                0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+        if (FAILED(hr))
+        {
+            ID3D11DeviceContext_Release(immediate);
+            return FALSE;
+        }
+
+        /* Other brushes may reference mutable resources. Bind them now. */
+        if (!batch)
+        {
+            memcpy(mapped.pData, vertices, 6 * stride);
+            ID3D11DeviceContext_Unmap(immediate, (ID3D11Resource *)context->batch.vb, 0);
+            ID3D11DeviceContext_Release(immediate);
+            d2d_device_context_draw(context, shape, NULL, 6, context->batch.vb, stride, brush, NULL);
+            return TRUE;
+        }
+
+        ID3D11DeviceContext_Release(immediate);
+        context->batch.vertices = mapped.pData;
+        context->batch.shape = shape;
+        context->batch.stride = stride;
+        context->batch.width = stroke_width;
+        context->batch.color = brush->u.solid.color;
+        context->batch.opacity = brush->opacity;
+    }
+
+    /* Use fixed-size writes to the mapped buffer for both vertex layouts. */
+    if (shape == D2D_SHAPE_TYPE_OUTLINE)
+        memcpy((struct d2d_outline_vertex *)context->batch.vertices + 6 * context->batch.count,
+                vertices, 6 * sizeof(struct d2d_outline_vertex));
+    else
+        memcpy((D2D1_POINT_2F *)context->batch.vertices + 6 * context->batch.count,
+                vertices, 6 * sizeof(D2D1_POINT_2F));
+    if (++context->batch.count == D2D_QUAD_BATCH_SIZE)
+        d2d_device_context_flush_batch(context);
+    return TRUE;
 }
 
 static void d2d_device_context_draw_geometry(struct d2d_device_context *render_target,
         const struct d2d_geometry *geometry, struct d2d_brush *brush, float stroke_width)
 {
     struct d2d_geometry_buf_cache *c = &((struct d2d_geometry *)geometry)->d3d_buf_cache;
+    struct d2d_draw_state state = {0};
     D3D11_SUBRESOURCE_DATA buffer_data;
     D3D11_BUFFER_DESC buffer_desc;
     HRESULT hr;
+
+    d2d_prepare_recording(render_target, brush->type == D2D_BRUSH_TYPE_SOLID);
 
     if (FAILED(hr = d2d_device_context_update_vs_cb(render_target, &geometry->transform, stroke_width)))
     {
@@ -1085,7 +1367,7 @@ static void d2d_device_context_draw_geometry(struct d2d_device_context *render_t
         }
 
         if (c->outline_ib)
-            d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_OUTLINE, c->outline_ib,
+            d2d_device_context_draw_pass(render_target, &state, D2D_SHAPE_TYPE_OUTLINE, c->outline_ib,
                     3 * geometry->outline.face_count, c->outline_vb,
                     sizeof(*geometry->outline.vertices), brush, NULL);
     }
@@ -1118,7 +1400,7 @@ static void d2d_device_context_draw_geometry(struct d2d_device_context *render_t
         }
 
         if (c->outline_bezier_ib)
-            d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_BEZIER_OUTLINE, c->outline_bezier_ib,
+            d2d_device_context_draw_pass(render_target, &state, D2D_SHAPE_TYPE_BEZIER_OUTLINE, c->outline_bezier_ib,
                     3 * geometry->outline.bezier_face_count, c->outline_bezier_vb,
                     sizeof(*geometry->outline.beziers), brush, NULL);
     }
@@ -1153,11 +1435,13 @@ static void d2d_device_context_draw_geometry(struct d2d_device_context *render_t
         if (c->outline_arc_ib)
         {
             if (SUCCEEDED(d2d_device_context_update_ps_cb(render_target, brush, NULL, TRUE, TRUE)))
-                d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_ARC_OUTLINE, c->outline_arc_ib,
+                d2d_device_context_draw_pass(render_target, &state, D2D_SHAPE_TYPE_ARC_OUTLINE, c->outline_arc_ib,
                         3 * geometry->outline.arc_face_count, c->outline_arc_vb,
                         sizeof(*geometry->outline.arcs), brush, NULL);
         }
     }
+
+    d2d_device_context_end_passes(render_target, &state);
 }
 
 static void STDMETHODCALLTYPE d2d_device_context_DrawGeometry(ID2D1DeviceContext6 *iface,
@@ -1166,7 +1450,6 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawGeometry(ID2D1DeviceContext
     const struct d2d_geometry *geometry_impl = unsafe_impl_from_ID2D1Geometry(geometry);
     struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
     struct d2d_brush *brush_impl = unsafe_impl_from_ID2D1Brush(brush);
-    struct d2d_stroke_style *stroke_style_impl = unsafe_impl_from_ID2D1StrokeStyle(stroke_style);
 
     TRACE("iface %p, geometry %p, brush %p, stroke_width %.8e, stroke_style %p.\n",
             iface, geometry, brush, stroke_width, stroke_style);
@@ -1190,19 +1473,15 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawGeometry(ID2D1DeviceContext
     if (stroke_style)
         FIXME("Ignoring stroke style %p.\n", stroke_style);
 
-    if (stroke_style_impl)
-    {
-        if (stroke_style_impl->desc.transformType == D2D1_STROKE_TRANSFORM_TYPE_FIXED)
-            stroke_width /= context->drawing_state.transform.m11;
-    }
-
-    d2d_device_context_draw_geometry(context, geometry_impl, brush_impl, stroke_width);
+    d2d_device_context_draw_geometry(context, geometry_impl, brush_impl,
+            d2d_device_context_stroke_width(context, stroke_style, stroke_width));
 }
 
 static void d2d_device_context_fill_geometry(struct d2d_device_context *render_target,
         const struct d2d_geometry *geometry, struct d2d_brush *brush, struct d2d_brush *opacity_brush)
 {
     struct d2d_geometry_buf_cache *c = &((struct d2d_geometry *)geometry)->d3d_buf_cache;
+    struct d2d_draw_state state = {0};
     D3D11_SUBRESOURCE_DATA buffer_data;
     D3D11_BUFFER_DESC buffer_desc;
     HRESULT hr;
@@ -1216,6 +1495,8 @@ static void d2d_device_context_fill_geometry(struct d2d_device_context *render_t
         ID3D11Device1_AddRef(render_target->d3d_device);
         c->device = render_target->d3d_device;
     }
+
+    d2d_prepare_recording(render_target, brush->type == D2D_BRUSH_TYPE_SOLID && !opacity_brush);
 
     if (FAILED(hr = d2d_device_context_update_vs_cb(render_target, &geometry->transform, 0.0f)))
     {
@@ -1265,7 +1546,7 @@ static void d2d_device_context_fill_geometry(struct d2d_device_context *render_t
         }
 
         if (c->fill_ib)
-            d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_TRIANGLE, c->fill_ib,
+            d2d_device_context_draw_pass(render_target, &state, D2D_SHAPE_TYPE_TRIANGLE, c->fill_ib,
                     3 * geometry->fill.face_count, c->fill_vb,
                     sizeof(*geometry->fill.vertices), brush, opacity_brush);
     }
@@ -1283,7 +1564,7 @@ static void d2d_device_context_fill_geometry(struct d2d_device_context *render_t
         }
 
         if (c->fill_bezier_vb)
-            d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_CURVE, NULL,
+            d2d_device_context_draw_pass(render_target, &state, D2D_SHAPE_TYPE_CURVE, NULL,
                     geometry->fill.bezier_vertex_count, c->fill_bezier_vb,
                     sizeof(*geometry->fill.bezier_vertices), brush, opacity_brush);
     }
@@ -1303,11 +1584,13 @@ static void d2d_device_context_fill_geometry(struct d2d_device_context *render_t
         if (c->fill_arc_vb)
         {
             if (SUCCEEDED(d2d_device_context_update_ps_cb(render_target, brush, opacity_brush, FALSE, TRUE)))
-                d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_CURVE, NULL,
+                d2d_device_context_draw_pass(render_target, &state, D2D_SHAPE_TYPE_CURVE, NULL,
                         geometry->fill.arc_vertex_count, c->fill_arc_vb,
                         sizeof(*geometry->fill.arc_vertices), brush, opacity_brush);
         }
     }
+
+    d2d_device_context_end_passes(render_target, &state);
 }
 
 static void STDMETHODCALLTYPE d2d_device_context_FillGeometry(ID2D1DeviceContext6 *iface,
@@ -1558,11 +1841,20 @@ static D2D1_ANTIALIAS_MODE d2d_device_context_set_aa_mode_from_text_aa_mode(stru
 static HRESULT d2d_device_context_get_glyph_run_geometry(struct d2d_device_context *context,
         const DWRITE_GLYPH_RUN *glyph_run, ID2D1PathGeometry **result)
 {
+    struct d2d_glyph_run_cache_entry *entry;
+    const D2D1_POINT_2F origin = {0.0f, 0.0f};
     ID2D1PathGeometry *geometry;
     ID2D1GeometrySink *sink;
     HRESULT hr;
 
     *result = NULL;
+
+    if ((entry = d2d_glyph_run_cache_find(&context->glyph_geometry_cache, context, origin,
+            glyph_run, 0, 0, 0)))
+    {
+        ID2D1PathGeometry_AddRef(*result = entry->geometry);
+        return S_OK;
+    }
 
     if (FAILED(hr = ID2D1Factory_CreatePathGeometry(context->factory, &geometry)))
         return hr;
@@ -1588,7 +1880,21 @@ static HRESULT d2d_device_context_get_glyph_run_geometry(struct d2d_device_conte
     ID2D1GeometrySink_Release(sink);
 
     if (hr == S_OK)
+    {
         *result = geometry;
+        /* Bound retained run data and avoid retaining unusually complex
+         * paths. Failed construction is never entered into the cache. */
+        if (glyph_run->glyphCount <= 1024)
+        {
+            struct d2d_geometry *impl = unsafe_impl_from_ID2D1Geometry((ID2D1Geometry *)geometry);
+
+            if (impl->fill.vertex_count <= 16384 && impl->fill.face_count <= 32768
+                    && impl->fill.bezier_vertex_count <= 16384 && impl->outline.vertex_count <= 16384
+                    && impl->outline.bezier_count <= 16384)
+                d2d_glyph_run_cache_store(&context->glyph_geometry_cache, context, origin,
+                        glyph_run, 0, 0, 0, NULL, NULL, geometry);
+        }
+    }
     else
         ID2D1PathGeometry_Release(geometry);
 
@@ -1758,7 +2064,7 @@ static void d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *
     }
 
     d2d_glyph_run_cache_store(&context->glyph_run_cache, context, baseline_origin, glyph_run,
-            rendering_mode, measuring_mode, antialias_mode, &bounds, opacity_bitmap);
+            rendering_mode, measuring_mode, antialias_mode, &bounds, opacity_bitmap, NULL);
 
 create_brush:
     scale_x = context->desc.dpiX / 96.0f;
@@ -1938,6 +2244,8 @@ static void STDMETHODCALLTYPE d2d_device_context_SetTransform(ID2D1DeviceContext
 
     TRACE("iface %p, transform %p.\n", iface, transform);
 
+    d2d_device_context_flush_batch(context);
+
     if (context->target.type == D2D_TARGET_COMMAND_LIST)
         d2d_command_list_set_transform(context->target.command_list, transform);
 
@@ -2082,6 +2390,8 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_Flush(ID2D1DeviceContext6 *i
 
     FIXME("iface %p, tag1 %p, tag2 %p stub!\n", iface, tag1, tag2);
 
+    d2d_submit_commands(context);
+
     if (context->ops && context->ops->device_context_present)
         context->ops->device_context_present(context->outer_unknown);
 
@@ -2112,6 +2422,8 @@ static void STDMETHODCALLTYPE d2d_device_context_RestoreDrawingState(ID2D1Device
     struct d2d_state_block *state_block_impl;
 
     TRACE("iface %p, state_block %p.\n", iface, state_block);
+
+    d2d_device_context_flush_batch(context);
 
     if (!(state_block_impl = unsafe_impl_from_ID2D1DrawingStateBlock(state_block))) return;
     if (context->target.type == D2D_TARGET_COMMAND_LIST)
@@ -2146,6 +2458,8 @@ static void STDMETHODCALLTYPE d2d_device_context_PushAxisAlignedClip(ID2D1Device
 
     TRACE("iface %p, clip_rect %s, antialias_mode %#x.\n", iface, debug_d2d_rect_f(clip_rect), antialias_mode);
 
+    d2d_device_context_flush_batch(context);
+
     if (context->target.type == D2D_TARGET_COMMAND_LIST)
         d2d_command_list_push_clip(context->target.command_list, clip_rect, antialias_mode);
 
@@ -2177,6 +2491,8 @@ static void STDMETHODCALLTYPE d2d_device_context_PopAxisAlignedClip(ID2D1DeviceC
 
     TRACE("iface %p.\n", iface);
 
+    d2d_device_context_flush_batch(context);
+
     if (context->target.type == D2D_TARGET_COMMAND_LIST)
         d2d_command_list_pop_clip(context->target.command_list);
 
@@ -2195,6 +2511,8 @@ static void STDMETHODCALLTYPE d2d_device_context_Clear(ID2D1DeviceContext6 *ifac
 
     TRACE("iface %p, colour %p.\n", iface, colour);
 
+    d2d_device_context_flush_batch(context);
+
     if (FAILED(context->error.code))
         return;
 
@@ -2210,7 +2528,9 @@ static void STDMETHODCALLTYPE d2d_device_context_Clear(ID2D1DeviceContext6 *ifac
         return;
     }
 
-    ID3D11Device1_GetImmediateContext(context->d3d_device, &d3d_context);
+    /* Clear writes both buffers directly. */
+    context->vs_valid = context->ps_valid = FALSE;
+    d2d_get_d3d_context(context, &d3d_context);
 
     if (FAILED(hr = ID3D11DeviceContext_Map(d3d_context, (ID3D11Resource *)context->vs_cb,
             0, D3D11_MAP_WRITE_DISCARD, 0, &map_desc)))
@@ -2275,8 +2595,12 @@ static void STDMETHODCALLTYPE d2d_device_context_BeginDraw(ID2D1DeviceContext6 *
 
     TRACE("iface %p.\n", iface);
 
+    d2d_submit_commands(context);
+
     if (context->target.type == D2D_TARGET_COMMAND_LIST)
         d2d_command_list_begin_draw(context->target.command_list, context);
+    else if (context->deferred && context->target.type == D2D_TARGET_BITMAP)
+        context->resume_recording = TRUE;
 
     memset(&context->error, 0, sizeof(context->error));
 }
@@ -2288,6 +2612,8 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_EndDraw(ID2D1DeviceContext6 
     HRESULT hr;
 
     TRACE("iface %p, tag1 %p, tag2 %p.\n", iface, tag1, tag2);
+
+    d2d_submit_commands(context);
 
     if (context->target.type == D2D_TARGET_COMMAND_LIST)
     {
@@ -2325,6 +2651,8 @@ static void STDMETHODCALLTYPE d2d_device_context_SetDpi(ID2D1DeviceContext6 *ifa
     struct d2d_device_context *render_target = impl_from_ID2D1DeviceContext(iface);
 
     TRACE("iface %p, dpi_x %.8e, dpi_y %.8e.\n", iface, dpi_x, dpi_y);
+
+    d2d_device_context_flush_batch(render_target);
 
     if (dpi_x == 0.0f && dpi_y == 0.0f)
     {
@@ -2787,6 +3115,8 @@ static void STDMETHODCALLTYPE d2d_device_context_SetTarget(ID2D1DeviceContext6 *
 
     TRACE("iface %p, target %p.\n", iface, target);
 
+    d2d_submit_commands(context);
+
     if (!target)
     {
         d2d_device_context_reset_target(context);
@@ -2847,6 +3177,13 @@ static void STDMETHODCALLTYPE d2d_device_context_GetTarget(ID2D1DeviceContext6 *
     struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
 
     TRACE("iface %p, target %p.\n", iface, target);
+
+    /* CopyFromRenderTarget reads the returned bitmap on the immediate context.
+     * Submit deferred draws too, then resume recording on the next solid draw. */
+    if (context->recording)
+        d2d_prepare_recording(context, FALSE);
+    else
+        d2d_device_context_flush_batch(context);
 
     *target = context->target.object ? context->target.object : NULL;
     if (*target)
@@ -3873,6 +4210,8 @@ static HRESULT STDMETHODCALLTYPE d2d_gdi_interop_render_target_GetDC(ID2D1GdiInt
 
     TRACE("iface %p, mode %d, dc %p.\n", iface, mode, dc);
 
+    d2d_submit_commands(render_target);
+
     *dc = NULL;
 
     if (render_target->target.hdc)
@@ -4601,7 +4940,17 @@ static HRESULT d2d_device_context_init(struct d2d_device_context *render_target,
         goto err;
     }
 
-    d2d_glyph_run_cache_init(&render_target->glyph_run_cache);
+    d2d_glyph_run_cache_init(&render_target->glyph_run_cache, D2D_GLYPH_RUN_CACHE_MAX_SIZE);
+    if (!ops && getenv("WINE_D2D_DEFERRED") && !strcmp(getenv("WINE_D2D_DEFERRED"), "1")
+            && FAILED(ID3D11Device1_CreateDeferredContext1(render_target->d3d_device, 0, &render_target->deferred)))
+        WARN("Deferred context unavailable, using immediate context.\n");
+
+    if (!getenv("WINE_D2D_GLYPH_GEOMETRY_CACHE") || strcmp(getenv("WINE_D2D_GLYPH_GEOMETRY_CACHE"), "0"))
+    {
+        /* A page can cycle through hundreds of distinct runs on each scroll.
+         * Respect larger configured caches, but bound retained meshes separately. */
+        d2d_glyph_run_cache_init(&render_target->glyph_geometry_cache, 1024);
+    }
 
     render_target->desc.dpiX = 96.0f;
     render_target->desc.dpiY = 96.0f;
@@ -4610,6 +4959,7 @@ static HRESULT d2d_device_context_init(struct d2d_device_context *render_target,
 
 err:
     d2d_glyph_run_cache_cleanup(&render_target->glyph_run_cache);
+    d2d_glyph_run_cache_cleanup(&render_target->glyph_geometry_cache);
     if (render_target->default_text_rendering_params)
         IDWriteRenderingParams_Release(render_target->default_text_rendering_params);
     if (render_target->rs)

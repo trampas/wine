@@ -23,6 +23,9 @@
 #endif
 
 #include <assert.h>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 
 #include "ntgdi_private.h"
 #include "dibdrv.h"
@@ -4652,6 +4655,39 @@ static inline DWORD blend_argb( DWORD dst, DWORD src )
             (alpha + ((BYTE)(dst >> 24) * (255 - alpha) + 127) / 255) << 24);
 }
 
+static inline void blend_argb_row( DWORD *dst, const DWORD *src, int width )
+{
+    int x = 0;
+
+#ifdef __SSE2__
+    /* Preserve forward scalar dependencies for overlapping pixels. */
+    if ((UINT_PTR)dst - (UINT_PTR)src >= sizeof(__m128i))
+    {
+        const __m128i mask = _mm_set1_epi16( 255 );
+        const __m128i bias = _mm_set1_epi16( 128 );
+        const __m128i scale = _mm_set1_epi16( 257 );
+
+        for (; x <= width - 4; x += 4)
+        {
+            __m128i s = _mm_loadu_si128( (const __m128i *)(src + x) );
+            __m128i d = _mm_loadu_si128( (const __m128i *)(dst + x) );
+            __m128i a = _mm_srli_epi32( s, 24 );
+            __m128i inv = _mm_sub_epi16( mask, _mm_or_si128( a, _mm_slli_epi32( a, 16 ) ) );
+            __m128i br = _mm_mullo_epi16( _mm_and_si128( d, mask ), inv );
+            __m128i ga = _mm_mullo_epi16( _mm_srli_epi16( d, 8 ), inv );
+
+            /* For byte products, ((v + 128) * 257) >> 16 equals (v + 127) / 255. */
+            br = _mm_mulhi_epu16( _mm_add_epi16( br, bias ), scale );
+            ga = _mm_mulhi_epu16( _mm_add_epi16( ga, bias ), scale );
+            br = _mm_add_epi16( br, _mm_and_si128( s, mask ) );
+            ga = _mm_add_epi16( ga, _mm_srli_epi16( s, 8 ) );
+            _mm_storeu_si128( (__m128i *)(dst + x), _mm_or_si128( br, _mm_slli_epi32( ga, 8 ) ) );
+        }
+    }
+#endif
+    for (; x < width; x++) dst[x] = blend_argb( dst[x], src[x] );
+}
+
 static inline DWORD blend_argb_alpha( DWORD dst, DWORD src, DWORD alpha )
 {
     BYTE b = ((BYTE)src         * alpha + 127) / 255;
@@ -4696,8 +4732,7 @@ static void blend_rects_8888(const dib_info *dst, int num, const RECT *rc,
         {
             if (blend.SourceConstantAlpha == 255)
                 for (y = rc->top; y < rc->bottom; y++, dst_ptr += dst->stride / 4, src_ptr += src->stride / 4)
-                    for (x = 0; x < rc->right - rc->left; x++)
-                        dst_ptr[x] = blend_argb( dst_ptr[x], src_ptr[x] );
+                    blend_argb_row( dst_ptr, src_ptr, rc->right - rc->left );
             else
                 for (y = rc->top; y < rc->bottom; y++, dst_ptr += dst->stride / 4, src_ptr += src->stride / 4)
                     for (x = 0; x < rc->right - rc->left; x++)
@@ -6365,17 +6400,52 @@ static inline DWORD blend_subpixel( BYTE r, BYTE g, BYTE b, DWORD text, DWORD al
            blend_color( b, text,       (BYTE) alpha );
 }
 
+#ifdef __SSE2__
+static inline __m128i blend_subpixel_channels( __m128i dst, __m128i text, __m128i alpha )
+{
+    __m128i inv = _mm_sub_epi16( _mm_set1_epi16( 255 ), alpha );
+    __m128i sum = _mm_add_epi16( _mm_mullo_epi16( text, alpha ), _mm_mullo_epi16( dst, inv ) );
+
+    /* Same rounding as blend_color() for sums in [0, 255 * 255]. */
+    return _mm_mulhi_epu16( _mm_add_epi16( sum, _mm_set1_epi16( 128 ) ), _mm_set1_epi16( 257 ) );
+}
+#endif
+
 static void draw_subpixel_glyph_8888( const dib_info *dib, const RECT *rect, const dib_info *glyph,
                                       const POINT *origin, DWORD text_pixel,
                                       const struct font_gamma_ramp *gamma_ramp )
 {
     DWORD *dst_ptr = get_pixel_ptr_32( dib, rect->left, rect->top );
     const DWORD *glyph_ptr = get_pixel_ptr_32( glyph, origin->x, origin->y );
-    int x, y;
+    int x, y, width = rect->right - rect->left;
 
     for (y = rect->top; y < rect->bottom; y++)
     {
-        for (x = 0; x < rect->right - rect->left; x++)
+        x = 0;
+#ifdef __SSE2__
+        if ((!gamma_ramp || gamma_ramp->gamma == 1000) && (UINT_PTR)dst_ptr - (UINT_PTR)glyph_ptr >= 16)
+        {
+            const __m128i zero = _mm_setzero_si128();
+            const __m128i text = _mm_unpacklo_epi8( _mm_set1_epi32( text_pixel ), zero );
+
+            for (; x <= width - 4; x += 4)
+            {
+                __m128i a = _mm_loadu_si128( (const __m128i *)(glyph_ptr + x) );
+                __m128i skip = _mm_cmpeq_epi32( a, zero );
+                __m128i dst, lo, hi, rgb;
+
+                if (_mm_movemask_epi8( skip ) == 0xffff) continue;
+                dst = _mm_loadu_si128( (const __m128i *)(dst_ptr + x) );
+                lo = blend_subpixel_channels( _mm_unpacklo_epi8( dst, zero ), text, _mm_unpacklo_epi8( a, zero ) );
+                hi = blend_subpixel_channels( _mm_unpackhi_epi8( dst, zero ), text, _mm_unpackhi_epi8( a, zero ) );
+                /* Only untouched pixels retain their original high byte. */
+                rgb = _mm_and_si128( _mm_packus_epi16( lo, hi ), _mm_set1_epi32( 0x00ffffff ) );
+                _mm_storeu_si128( (__m128i *)(dst_ptr + x), _mm_or_si128( _mm_and_si128( skip, dst ),
+                                                                        _mm_andnot_si128( skip, rgb ) ) );
+            }
+        }
+#endif
+        for (; x < width; x++)
         {
             if (glyph_ptr[x] == 0) continue;
             dst_ptr[x] = blend_subpixel( dst_ptr[x] >> 16, dst_ptr[x] >> 8, dst_ptr[x],

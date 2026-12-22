@@ -6040,6 +6040,7 @@ static void test_bitmap_updates(BOOL d3d11)
 
 static void test_bitmap_copy_from_render_target(BOOL d3d11)
 {
+    ID2D1SolidColorBrush *brush;
     D2D1_BITMAP_PROPERTIES bitmap_desc;
     D2D1_PIXEL_FORMAT pixel_format;
     struct d2d1_test_context ctx;
@@ -6111,6 +6112,26 @@ static void test_bitmap_copy_from_render_target(BOOL d3d11)
     get_surface_readback(&ctx, &rb);
     colour = get_readback_colour(&rb, 0, 0);
     ok(compare_colour(colour, 0xffff00ff, 1), "Got unexpected colour 0x%08lx.\n", colour);
+    release_resource_readback(&rb);
+
+    /* A copy during drawing must include pending fills and precede the next clear. */
+    set_color(&color, 0.0f, 1.0f, 0.0f, 1.0f);
+    hr = ID2D1RenderTarget_CreateSolidColorBrush(rt, &color, NULL, &brush);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_FillRectangle(rt, &rect, (ID2D1Brush *)brush);
+    hr = ID2D1Bitmap_CopyFromRenderTarget(bitmap, NULL, rt, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ID2D1RenderTarget_Clear(rt, NULL);
+    ID2D1RenderTarget_DrawBitmap(rt, bitmap, &rect, 1.0f,
+            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, NULL);
+    hr = ID2D1RenderTarget_EndDraw(rt, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ID2D1SolidColorBrush_Release(brush);
+
+    get_surface_readback(&ctx, &rb);
+    colour = get_readback_colour(&rb, 1, 1);
+    ok(compare_colour(colour, 0xff00ff00, 1), "Got unexpected colour 0x%08lx.\n", colour);
     release_resource_readback(&rb);
 
     /* Render target without target bitmap. */
@@ -6603,6 +6624,7 @@ static void test_dc_target(BOOL d3d11)
     ID2D1RenderTarget *rt3;
     D2D1_TAG tag1, tag2;
     FLOAT dpi_x, dpi_y;
+    D2D1_POINT_2F p0, p1;
     D2D1_COLOR_F color;
     HENHMETAFILE hemf;
     D2D1_SIZE_U sizeu;
@@ -6839,6 +6861,42 @@ static void test_dc_target(BOOL d3d11)
     ok(clr == RGB(0, 255, 0), "Got unexpected colour 0x%08lx.\n", clr);
     clr = GetPixel(hdc, 12, 0);
     ok(clr == RGB(128, 128, 128), "Got unexpected colour 0x%08lx.\n", clr);
+
+    /* A brush change must not affect previously drawn lines. Keep the
+     * blue line and rectangle clipped even after the brush is released. */
+    set_color(&color, 1.0f, 0.0f, 0.0f, 1.0f);
+    hr = ID2D1DCRenderTarget_CreateSolidColorBrush(rt, &color, NULL, &brush);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ID2D1DCRenderTarget_BeginDraw(rt);
+    set_point(&p0, 0.0f, 4.0f);
+    set_point(&p1, 16.0f, 4.0f);
+    ID2D1DCRenderTarget_DrawLine(rt, p0, p1, (ID2D1Brush *)brush, 2.0f, NULL);
+    p0.y = p1.y = 12.0f;
+    ID2D1DCRenderTarget_DrawLine(rt, p0, p1, (ID2D1Brush *)brush, 2.0f, NULL);
+    set_color(&color, 0.0f, 0.0f, 1.0f, 1.0f);
+    ID2D1SolidColorBrush_SetColor(brush, &color);
+    set_rect(&r, 0.0f, 0.0f, 16.0f, 8.0f);
+    ID2D1DCRenderTarget_PushAxisAlignedClip(rt, &r, D2D1_ANTIALIAS_MODE_ALIASED);
+    set_point(&p0, 8.0f, 0.0f);
+    set_point(&p1, 8.0f, 16.0f);
+    ID2D1DCRenderTarget_DrawLine(rt, p0, p1, (ID2D1Brush *)brush, 2.0f, NULL);
+    set_rect(&r, 11.0f, 2.0f, 15.0f, 15.0f);
+    ID2D1DCRenderTarget_FillRectangle(rt, &r, (ID2D1Brush *)brush);
+    ID2D1SolidColorBrush_Release(brush);
+    ID2D1DCRenderTarget_PopAxisAlignedClip(rt);
+    hr = ID2D1DCRenderTarget_EndDraw(rt, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    clr = GetPixel(hdc, 4, 4);
+    ok(clr == RGB(255, 0, 0), "Got unexpected colour 0x%08lx.\n", clr);
+    clr = GetPixel(hdc, 8, 4);
+    ok(clr == RGB(0, 0, 255), "Got unexpected colour 0x%08lx.\n", clr);
+    clr = GetPixel(hdc, 8, 12);
+    ok(clr == RGB(255, 0, 0), "Got unexpected colour 0x%08lx.\n", clr);
+
+    clr = GetPixel(hdc, 13, 4);
+    ok(clr == RGB(0, 0, 255), "Got unexpected colour 0x%08lx.\n", clr);
+    clr = GetPixel(hdc, 13, 12);
+    ok(clr == RGB(255, 0, 0), "Got unexpected colour 0x%08lx.\n", clr);
 
     /* Bind to a subrectangle. */
     SetRect(&rect, 0, 0, 16, 16);
@@ -18517,6 +18575,8 @@ static void test_glyph_run_world_bounds(BOOL d3d11)
 START_TEST(d2d1)
 {
     HMODULE d2d1_dll = GetModuleHandleA("d2d1.dll");
+    BOOL run_bezier_tests = FALSE;
+    BOOL run_outline_tests = FALSE;
     unsigned int argc, i;
     char **argv;
 
@@ -18544,9 +18604,32 @@ START_TEST(d2d1)
             run_glyph_run_benchmark = TRUE;
         else if (!strcmp(argv[i], "--benchmark-geometry-draw"))
             run_geometry_benchmark = TRUE;
+        else if (!strcmp(argv[i], "--bezier-only"))
+            run_bezier_tests = TRUE;
+        else if (!strcmp(argv[i], "--outline-only"))
+            run_outline_tests = TRUE;
     }
 
     print_adapter_info();
+
+    if (run_outline_tests)
+    {
+        queue_test(test_draw_text_layout);
+        queue_test(test_glyph_run_repeat_draw);
+        queue_test(test_glyph_run_cache_size_limit);
+        queue_test(test_glyph_run_world_bounds);
+        run_queued_tests();
+        return;
+    }
+
+    if (run_bezier_tests)
+    {
+        queue_test(test_path_geometry);
+        queue_test(test_bezier_intersect);
+        queue_test(test_compute_geometry_area);
+        run_queued_tests();
+        return;
+    }
 
     if (run_glyph_run_benchmark)
     {

@@ -172,6 +172,7 @@ struct d2d_indexed_objects
 
 struct d2d_glyph_run_cache_entry
 {
+    struct d2d_glyph_run_cache_entry *next, **prev;
     IDWriteFontFace *fontface;
     D2D1_POINT_2F baseline_origin;
     D2D1_MATRIX_3X2_F transform;
@@ -189,12 +190,14 @@ struct d2d_glyph_run_cache_entry
     BOOL is_sideways;
     UINT32 bidi_level;
     ID2D1Bitmap *opacity_bitmap;
+    ID2D1PathGeometry *geometry;
     unsigned int age;
 };
 
 struct d2d_glyph_run_cache
 {
     struct d2d_glyph_run_cache_entry *entries;
+    struct d2d_glyph_run_cache_entry **buckets;
     size_t size;
     size_t count;
     unsigned int age;
@@ -216,6 +219,8 @@ struct d2d_device_context
     struct d2d_device *device;
     ID3D11Device1 *d3d_device;
     ID3DDeviceContextState *d3d_state;
+    ID3D11DeviceContext1 *deferred;
+    BOOL recording, resume_recording, bindings_valid;
     struct
     {
         ID2D1Image *object;
@@ -231,9 +236,22 @@ struct d2d_device_context
     ID3D11Buffer *vs_cb;
     ID3D11PixelShader *ps;
     ID3D11Buffer *ps_cb;
+    struct d2d_vs_cb last_vs;
+    struct d2d_ps_cb last_ps;
+    BOOL vs_valid, ps_valid;
     ID3D11Buffer *ib;
     unsigned int vb_stride;
     ID3D11Buffer *vb;
+    struct
+    {
+        ID3D11Buffer *vb;
+        void *vertices;
+        enum d2d_shape_type shape;
+        unsigned int stride;
+        unsigned int count;
+        D2D1_COLOR_F color;
+        float opacity, width;
+    } batch;
     ID3D11RasterizerState *rs;
     ID3D11BlendState *bs;
     ID3D11SamplerState *sampler_states
@@ -250,6 +268,7 @@ struct d2d_device_context
     D2D1_SIZE_U pixel_size;
     struct d2d_clip_stack clip_stack;
     struct d2d_glyph_run_cache glyph_run_cache;
+    struct d2d_glyph_run_cache glyph_geometry_cache;
 
     struct d2d_indexed_objects vertex_buffers;
 };
@@ -534,6 +553,8 @@ struct d2d_outline_vertex
     D2D1_POINT_2F prev;
     D2D1_POINT_2F next;
 };
+
+void d2d_line_vertices(struct d2d_outline_vertex *v, const D2D1_POINT_2F *p0, const D2D1_POINT_2F *next);
 
 struct d2d_curve_outline_vertex
 {
