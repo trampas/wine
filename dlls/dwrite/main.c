@@ -22,6 +22,8 @@
 
 #include <stdarg.h>
 #include <math.h>
+#include <limits.h>
+#include <stdint.h>
 
 #include "windef.h"
 #include "winbase.h"
@@ -649,6 +651,7 @@ static void factory_cleanup_fontset(struct dwritefactory *factory)
 
     for (i = 0; i < factory->system_set.count; ++i)
         release_fontset_entry(factory->system_set.entries[i]);
+    free(factory->system_set.entries);
     memset(&factory->system_set, 0, sizeof(factory->system_set));
 }
 
@@ -1553,28 +1556,31 @@ static HKEY open_fonts_key(void)
 
 static HRESULT create_system_path_list(WCHAR ***ret, unsigned int *ret_count)
 {
-    unsigned int index = 0, value_size, max_name_count;
+    static const WCHAR suffix[] = L"\\fonts\\*";
+    WCHAR fonts_path[MAX_PATH + ARRAY_SIZE(suffix)];
+    unsigned int index = 0, value_size, max_name_count = MAX_PATH;
     WCHAR **paths = NULL, *name, *value = NULL;
-    DWORD name_count, type, data_size;
+    DWORD name_count, type, data_size, dir_len;
     size_t capacity = 0, count = 0;
     HKEY hkey;
     LONG r;
 
+    dir_len = GetWindowsDirectoryW(fonts_path, MAX_PATH);
+    if (!dir_len || dir_len >= MAX_PATH) return E_FAIL;
+    memcpy(fonts_path + dir_len, suffix, sizeof(suffix));
+    dir_len += ARRAY_SIZE(suffix) - 2; /* Exclude the wildcard and terminator. */
+
     if (!(hkey = open_fonts_key()))
         return E_UNEXPECTED;
 
-    value_size = MAX_PATH * sizeof(*value);
-    value = malloc(value_size);
-
-    max_name_count = MAX_PATH;
-    name = malloc(max_name_count * sizeof(*name));
+    if (!(name = malloc(max_name_count * sizeof(*name)))) goto oom;
 
     for (;;)
     {
         if (!value)
         {
             value_size = MAX_PATH * sizeof(*value);
-            value = malloc(value_size);
+            if (!(value = malloc(value_size))) goto oom;
         }
 
         do
@@ -1585,18 +1591,20 @@ static HRESULT create_system_path_list(WCHAR ***ret, unsigned int *ret_count)
             r = RegEnumValueW(hkey, index, name, &name_count, NULL, &type, (BYTE *)value, &data_size);
             if (r == ERROR_MORE_DATA)
             {
-                if (name_count >= max_name_count)
+                if (name_count >= max_name_count || data_size <= value_size - sizeof(*value))
                 {
+                    if (max_name_count > UINT_MAX / (2 * sizeof(*name))) goto oom;
                     max_name_count *= 2;
                     free(name);
-                    name = malloc(max_name_count * sizeof(*name));
+                    if (!(name = malloc(max_name_count * sizeof(*name)))) goto oom;
                 }
 
                 if (data_size > value_size - sizeof(*value))
                 {
+                    if (data_size > UINT_MAX - sizeof(*value)) goto oom;
                     free(value);
-                    value_size = max(data_size + sizeof(*value), value_size * 2);
-                    value = malloc(value_size);
+                    value_size = data_size + sizeof(*value);
+                    if (!(value = malloc(value_size))) goto oom;
                 }
             }
         } while (r == ERROR_MORE_DATA);
@@ -1607,30 +1615,30 @@ static HRESULT create_system_path_list(WCHAR ***ret, unsigned int *ret_count)
         value[data_size / sizeof(*value)] = 0;
         if (type == REG_SZ && *name != '@')
         {
-            if (dwrite_array_reserve((void **)&paths, &capacity, count + 1, sizeof(*paths)))
+            if (!dwrite_array_reserve((void **)&paths, &capacity, count + 1, sizeof(*paths))) goto oom;
+            if (!wcschr(value, '\\'))
             {
-                if (!wcschr(value, '\\'))
-                {
-                    WCHAR *ptrW;
+                size_t len = wcslen(value) + 1;
+                WCHAR *ptrW;
 
-                    ptrW = malloc((MAX_PATH + wcslen(value)) * sizeof(WCHAR));
-                    GetWindowsDirectoryW(ptrW, MAX_PATH);
-                    wcscat(ptrW, L"\\fonts\\");
-                    wcscat(ptrW, value);
+                if (len > SIZE_MAX / sizeof(WCHAR) - dir_len) goto oom;
+                if (!(ptrW = malloc((dir_len + len) * sizeof(WCHAR)))) goto oom;
+                memcpy(ptrW, fonts_path, dir_len * sizeof(WCHAR));
+                memcpy(ptrW + dir_len, value, len * sizeof(WCHAR));
 
-                    free(value);
-                    value = ptrW;
-                }
-
-                paths[count++] = value;
-                value = NULL;
+                free(value);
+                value = ptrW;
             }
+
+            paths[count++] = value;
+            value = NULL;
         }
         index++;
     }
 
     free(value);
     free(name);
+    value = name = NULL;
 
     /* Wine's win32u/GDI font code exposes font files that live in the Windows
      * Fonts directory even when they have no HKLM\...\Fonts registry entry (the
@@ -1645,15 +1653,8 @@ static HRESULT create_system_path_list(WCHAR ***ret, unsigned int *ret_count)
      * covered by a registry entry (matched by file name, so registered fonts
      * take precedence). */
     {
-        WCHAR fonts_path[MAX_PATH + 16];
         WIN32_FIND_DATAW data;
         HANDLE find;
-        unsigned int dir_len;
-
-        dir_len = GetWindowsDirectoryW(fonts_path, MAX_PATH);
-        lstrcpyW(fonts_path + dir_len, L"\\fonts\\");
-        dir_len = lstrlenW(fonts_path);
-        lstrcpyW(fonts_path + dir_len, L"*");
 
         if ((find = FindFirstFileW(fonts_path, &data)) != INVALID_HANDLE_VALUE)
         {
@@ -1688,12 +1689,13 @@ static HRESULT create_system_path_list(WCHAR ***ret, unsigned int *ret_count)
                 if (listed)
                     continue;
 
-                if (!dwrite_array_reserve((void **)&paths, &capacity, count + 1, sizeof(*paths)))
-                    continue;
-
-                name_len = lstrlenW(data.cFileName);
-                if (!(full = malloc((dir_len + name_len + 1) * sizeof(WCHAR))))
-                    continue;
+                name_len = wcslen(data.cFileName);
+                if (!dwrite_array_reserve((void **)&paths, &capacity, count + 1, sizeof(*paths))
+                        || !(full = malloc((dir_len + name_len + 1) * sizeof(WCHAR))))
+                {
+                    FindClose(find);
+                    goto oom;
+                }
                 memcpy(full, fonts_path, dir_len * sizeof(WCHAR));
                 memcpy(full + dir_len, data.cFileName, (name_len + 1) * sizeof(WCHAR));
                 paths[count++] = full;
@@ -1708,6 +1710,14 @@ static HRESULT create_system_path_list(WCHAR ***ret, unsigned int *ret_count)
     RegCloseKey(hkey);
 
     return S_OK;
+
+oom:
+    while (count) free(paths[--count]);
+    free(paths);
+    free(value);
+    free(name);
+    RegCloseKey(hkey);
+    return E_OUTOFMEMORY;
 }
 
 static void get_system_fonts_mtime(FILETIME *mtime)
@@ -1738,11 +1748,15 @@ static HRESULT factory_create_system_fontset(struct dwritefactory *factory, cons
     HRESULT hr;
 
     factory_cleanup_fontset(factory);
-    factory->system_set.timestamp = *timestamp;
 
     if (FAILED(hr = create_fontset_builder(&factory->IDWriteFactory7_iface, TRUE, &builder))) return hr;
 
-    if (SUCCEEDED(hr = create_system_path_list(&paths, &count)))
+    if (FAILED(hr = create_system_path_list(&paths, &count)))
+    {
+        IDWriteFontSetBuilder2_Release(builder);
+        return hr;
+    }
+    if (count)
     {
         /* Sort, skip duplicates. */
 
@@ -1760,10 +1774,11 @@ static HRESULT factory_create_system_fontset(struct dwritefactory *factory, cons
 
         for (i = 0; i < count; ++i)
             free(paths[i]);
-        free(paths);
     }
+    free(paths);
 
     hr = fontset_builder_get_entries(builder, &factory->system_set.entries, &factory->system_set.count);
+    if (SUCCEEDED(hr)) factory->system_set.timestamp = *timestamp;
     IDWriteFontSetBuilder2_Release(builder);
 
     return hr;

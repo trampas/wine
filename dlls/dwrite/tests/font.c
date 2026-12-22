@@ -10814,7 +10814,8 @@ static void test_system_fontset_covers_fonts_dir(void)
      * font collection. */
     IDWriteFontCollection *collection;
     IDWriteFactory *factory;
-    WCHAR fonts_dir[MAX_PATH + 16], path[MAX_PATH + 16];
+    static const WCHAR suffix[] = L"\\Fonts\\*";
+    WCHAR path[2 * MAX_PATH + ARRAY_SIZE(suffix)];
     WIN32_FIND_DATAW data;
     unsigned int checked = 0, missing = 0;
     HANDLE find;
@@ -10826,10 +10827,21 @@ static void test_system_fontset_covers_fonts_dir(void)
     hr = IDWriteFactory_GetSystemFontCollection(factory, &collection, FALSE);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
 
-    len = GetWindowsDirectoryW(fonts_dir, MAX_PATH);
-    lstrcpyW(fonts_dir + len, L"\\Fonts\\");
-    lstrcpyW(path, fonts_dir);
-    lstrcatW(path, L"*");
+    if (FAILED(hr))
+    {
+        IDWriteFactory_Release(factory);
+        return;
+    }
+    len = GetWindowsDirectoryW(path, MAX_PATH);
+    if (!len || len >= MAX_PATH)
+    {
+        skip("Cannot determine the Windows directory.\n");
+        IDWriteFontCollection_Release(collection);
+        IDWriteFactory_Release(factory);
+        return;
+    }
+    memcpy(path + len, suffix, sizeof(suffix));
+    len += ARRAY_SIZE(suffix) - 2;
 
     find = FindFirstFileW(path, &data);
     ok(find != INVALID_HANDLE_VALUE, "Failed to enumerate the Fonts directory.\n");
@@ -10856,8 +10868,7 @@ static void test_system_fontset_covers_fonts_dir(void)
         if (wcsicmp(dot, L".ttf") && wcsicmp(dot, L".ttc") && wcsicmp(dot, L".otf"))
             continue;
 
-        lstrcpyW(path, fonts_dir);
-        lstrcatW(path, data.cFileName);
+        wcscpy(path + len, data.cFileName);
 
         if (FAILED(IDWriteFactory_CreateFontFileReference(factory, path, NULL, &file)))
             continue;
