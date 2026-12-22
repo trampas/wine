@@ -1198,8 +1198,6 @@ static void test_swapchain_pnext_chain(VkInstance instance, VkPhysicalDevice phy
 {
     static const char *const device_extensions[] = {"VK_KHR_swapchain", "VK_KHR_swapchain_maintenance1"};
     static const VkFormat view_formats[] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB};
-    trace("test_swapchain_pnext_chain: instance=%p physical_device=%p\n", instance, physical_device);
-
     VkWin32SurfaceCreateInfoKHR surface_create_info = {.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
     VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR sm1_features = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR,
@@ -1216,6 +1214,8 @@ static void test_swapchain_pnext_chain(VkInstance instance, VkPhysicalDevice phy
     VkDevice device;
     VkResult vr;
     HWND hwnd;
+
+    trace("test_swapchain_pnext_chain: instance=%p physical_device=%p\n", instance, physical_device);
 
     /* Skip if the host driver doesn't support swapchain_maintenance1; without
      * it, win32u_vkCreateSwapchainKHR's scaling-injection branch isn't taken

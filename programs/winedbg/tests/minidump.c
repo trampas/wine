@@ -49,16 +49,18 @@ static BOOL write_temp_file(const BYTE *buf, DWORD len, char *path_out)
     char tmp_dir[MAX_PATH];
     HANDLE hf;
     DWORD written;
-    BOOL ok;
+    BOOL success;
+    DWORD length;
 
-    GetTempPathA(MAX_PATH, tmp_dir);
-    GetTempFileNameA(tmp_dir, "wdb", 0, path_out);
+    length = GetTempPathA(ARRAY_SIZE(tmp_dir), tmp_dir);
+    if (!length || length >= ARRAY_SIZE(tmp_dir) || !GetTempFileNameA(tmp_dir, "wdb", 0, path_out))
+        return FALSE;
     hf = CreateFileA(path_out, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                      FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hf == INVALID_HANDLE_VALUE) return FALSE;
-    ok = WriteFile(hf, buf, len, &written, NULL) && written == len;
-    CloseHandle(hf);
-    return ok;
+    success = hf != INVALID_HANDLE_VALUE && WriteFile(hf, buf, len, &written, NULL) && written == len;
+    if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+    if (!success) DeleteFileA(path_out);
+    return success;
 }
 
 static char *run_winedbg(const char *dump_path, const char *commands,
@@ -107,11 +109,18 @@ static char *run_winedbg(const char *dump_path, const char *commands,
     {
         char tmp[1024]; DWORD rd;
         if (!ReadFile(stdout_r, tmp, sizeof(tmp), &rd, NULL) || !rd) break;
-        if (out_size + rd + 1 > cap)
+        if (rd > cap - out_size)
         {
-            cap = out_size + rd + 4096;
-            char *nb = HeapReAlloc(GetProcessHeap(), 0, out_buf, cap + 1);
-            if (!nb) break;
+            char *nb;
+            if (cap > MAXDWORD / 2 || !(nb = HeapReAlloc(GetProcessHeap(), 0, out_buf, cap * 2 + 1)))
+            {
+                ok(0, "Failed to grow debugger output buffer.\n");
+                HeapFree(GetProcessHeap(), 0, out_buf);
+                TerminateProcess(pi.hProcess, 1);
+                out_buf = NULL;
+                goto cleanup;
+            }
+            cap *= 2;
             out_buf = nb;
         }
         memcpy(out_buf + out_size, tmp, rd);
