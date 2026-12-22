@@ -17,10 +17,14 @@ int main()
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"DialogPresent";
     if (!RegisterClassW(&wc)) return 2;
+    HWND owner = CreateWindowW(wc.lpszClassName, L"Document", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                               0, 0, 900, 700, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!owner) return 2;
+    EnableWindow(owner, FALSE);
     HWND parent = CreateWindowW(wc.lpszClassName, L"Dialog", WS_POPUP | WS_VISIBLE,
-                                10, 10, 680, 520, nullptr, nullptr, wc.hInstance, nullptr);
+                                10, 10, 770, 454, owner, nullptr, wc.hInstance, nullptr);
     HWND child = CreateWindowW(wc.lpszClassName, L"", WS_CHILD | WS_VISIBLE,
-                               20, 20, 640, 480, parent, nullptr, wc.hInstance, nullptr);
+                               20, 20, 730, 414, parent, nullptr, wc.hInstance, nullptr);
     if (!parent || !child) return 2;
     UpdateWindow(parent);
     UpdateWindow(child);
@@ -28,8 +32,8 @@ int main()
     if (!d3d) return 2;
     params.Windowed = TRUE;
     params.hDeviceWindow = child;
-    params.BackBufferWidth = 640;
-    params.BackBufferHeight = 480;
+    params.BackBufferWidth = 730;
+    params.BackBufferHeight = 414;
     params.BackBufferFormat = D3DFMT_X8R8G8B8;
     params.BackBufferCount = 1;
     params.SwapEffect = D3DSWAPEFFECT_COPY;
@@ -39,9 +43,11 @@ int main()
 
     for (unsigned int i = 0; i < 64; ++i)
     {
-        D3DCOLOR colors[] = {0xffffffff, D3DCOLOR_XRGB(64 + i, 0, 0)};
-        for (auto color : colors)
+        // Layout can trigger several clears before the only content frame.
+        unsigned int clears = 1 + i % 8;
+        for (unsigned int j = 0; j <= clears; ++j)
         {
+            D3DCOLOR color = j == clears ? D3DCOLOR_XRGB(64 + i, 0, 0) : 0xffffffff;
             if (FAILED(device->Clear(0, nullptr, D3DCLEAR_TARGET, color, 1.f, 0))
                     || FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return 2;
         }
@@ -63,5 +69,7 @@ int main()
     device->Release();
     d3d->Release();
     DestroyWindow(parent);
+    EnableWindow(owner, TRUE);
+    DestroyWindow(owner);
     return stale != 0;
 }

@@ -1991,6 +1991,20 @@ static BOOL consume_input_present( HWND hwnd, BOOL follow_release )
     return pending;
 }
 
+/* Dialog layout may present any number of intermediate clears. There is
+ * no final-frame signal, and the dialog may never repaint after it goes
+ * idle. Keep its offscreen copies synchronized for the entire dialog. */
+static BOOL is_dialog_surface( HWND hwnd )
+{
+    HWND root = NtUserGetAncestor( hwnd, GA_ROOT ), owner;
+
+    if (!root) return FALSE;
+    if (get_window_long( root, GWL_EXSTYLE ) & WS_EX_DLGMODALFRAME) return TRUE;
+    if (!(owner = get_window_relative( root, GW_OWNER ))) return FALSE;
+    return (get_window_long( root, GWL_STYLE ) & WS_POPUP) ||
+           (get_window_long( owner, GWL_STYLE ) & WS_DISABLED);
+}
+
 static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentInfoKHR *client_present_info )
 {
     VkPresentInfoKHR *present_info = (VkPresentInfoKHR *)client_present_info; /* cast away const, it has been copied in the thunks */
@@ -2044,14 +2058,14 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
         BOOL has_id = ids && ids->swapchainCount == 1 && ids->pPresentIds && ids->pPresentIds[0];
         DWORD now = NtGetTickCount();
 
-        /* A newly shown dialog may present a background followed immediately
-         * by its contents, then stop presenting until the next input. Wait
-         * for both copies, without serializing a continuous render loop. */
+        /* Keep the two-frame idle heuristic for regular document surfaces.
+         * Do not serialize continuous drawing in the main editor. */
         if (ReadNoFence( &surface->client->offscreen ))
         {
             BOOL idle = !chain->has_presented || now - chain->last_present_tick >= PRESENT_IDLE_MS;
 
-            wait_for_frame = consume_input_present( surface->hwnd, TRUE ) || idle || chain->follow_idle_present;
+            wait_for_frame = consume_input_present( surface->hwnd, TRUE ) || idle ||
+                             chain->follow_idle_present || is_dialog_surface( surface->hwnd );
             chain->follow_idle_present = idle;
         }
         else chain->follow_idle_present = FALSE;
