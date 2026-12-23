@@ -4028,6 +4028,96 @@ static void test_heap_shared_bins(void)
     ok( HeapDestroy( workers.heap ), "HeapDestroy failed.\n" );
 }
 
+/* Leave partially used groups behind at thread exit. The next owner must
+ * not hand out any of the live blocks, including blocks freed remotely
+ * and then reused before the allocating thread exits. */
+struct heap_handoff
+{
+    HANDLE heap, ready, resume;
+    BYTE *blocks[47];
+};
+
+static DWORD WINAPI allocate_handoff_blocks( void *arg )
+{
+    struct heap_handoff *data = arg;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(data->blocks); ++i)
+    {
+        if (!(data->blocks[i] = HeapAlloc( data->heap, 0, 64 ))) return 1;
+        memset( data->blocks[i], 0xcc, 64 );
+    }
+    SetEvent( data->ready );
+    if (WaitForSingleObject( data->resume, 10000 ) != WAIT_OBJECT_0) return 2;
+    for (i = 0; i < ARRAY_SIZE(data->blocks); ++i)
+    {
+        if (!data->blocks[i])
+        {
+            if (!(data->blocks[i] = HeapAlloc( data->heap, HEAP_ZERO_MEMORY, 64 ))) return 3;
+            if (data->blocks[i][0] || data->blocks[i][63]) return 4;
+        }
+        memset( data->blocks[i], i + 1, 64 );
+    }
+    return 0;
+}
+
+static void test_heap_handoff(void)
+{
+    struct heap_handoff data;
+    HANDLE handles[2];
+    BYTE *other[64];
+    unsigned int i, round;
+    DWORD code;
+
+    data.heap = HeapCreate( 0, 0, 0 );
+    data.ready = CreateEventW( NULL, FALSE, FALSE, NULL );
+    data.resume = CreateEventW( NULL, FALSE, FALSE, NULL );
+    ok( data.heap && data.ready && data.resume, "Failed to set up heap handoff.\n" );
+    if (!data.heap || !data.ready || !data.resume) goto done;
+
+    handles[0] = data.ready;
+    for (round = 0; round < 40; ++round)
+    {
+        handles[1] = CreateThread( NULL, 0, allocate_handoff_blocks, &data, 0, NULL );
+        ok( !!handles[1], "Failed to start thread.\n" );
+        if (!handles[1]) break;
+        if (WaitForMultipleObjects( 2, handles, FALSE, INFINITE ) == WAIT_OBJECT_0)
+        {
+            for (i = 0; i < ARRAY_SIZE(data.blocks); i += 2)
+            {
+                ok( HeapFree( data.heap, 0, data.blocks[i] ), "Remote free %u failed.\n", i );
+                data.blocks[i] = NULL;
+            }
+            SetEvent( data.resume );
+        }
+        WaitForSingleObject( handles[1], INFINITE );
+        code = ~0u;
+        GetExitCodeThread( handles[1], &code );
+        CloseHandle( handles[1] );
+        ok( !code, "Worker failed with code %lu.\n", code );
+        if (code) break;
+
+        for (i = 0; i < ARRAY_SIZE(other); ++i)
+        {
+            other[i] = HeapAlloc( data.heap, HEAP_ZERO_MEMORY, 64 );
+            ok( !!other[i], "Allocation %u failed.\n", i );
+            if (!other[i]) goto done;
+        }
+        for (i = 0; i < ARRAY_SIZE(data.blocks); ++i)
+        {
+            ok( data.blocks[i][0] == i + 1 && data.blocks[i][63] == i + 1, "Live block %u overwritten.\n", i );
+            ok( HeapFree( data.heap, 0, data.blocks[i] ), "Free %u failed.\n", i );
+        }
+        for (i = 0; i < ARRAY_SIZE(other); ++i)
+            ok( HeapFree( data.heap, 0, other[i] ), "Free %u failed.\n", i );
+    }
+    ok( HeapValidate( data.heap, 0, NULL ), "Invalid heap after handoff.\n" );
+done:
+    if (data.ready) CloseHandle( data.ready );
+    if (data.resume) CloseHandle( data.resume );
+    if (data.heap) ok( HeapDestroy( data.heap ), "HeapDestroy failed.\n" );
+}
+
 START_TEST(heap)
 {
     int argc;
@@ -4046,6 +4136,7 @@ START_TEST(heap)
     test_heap_reuse();
     test_heap_concurrent_free();
     test_heap_shared_bins();
+    test_heap_handoff();
     test_GlobalAlloc();
     test_LocalAlloc();
 

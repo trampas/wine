@@ -260,6 +260,21 @@ C_ASSERT( BIN_SIZE_STEP_7 + 3 * BLOCK_ALIGN <= FIELD_MAX( struct block, tail_siz
 static BYTE affinity_mapping[] = {20,6,31,15,14,29,27,4,18,24,26,13,0,9,2,30,17,7,23,25,10,19,12,3,22,21,5,16,1,28,11,8};
 static LONG next_thread_affinity;
 
+/* One private group per small size class. Store the cache with the heap
+ * so destroying a private heap cannot leave pointers in another thread. */
+#define LFH_CACHE_BINS (BLOCK_SIZE_BIN( 256 + sizeof(struct block) ) + 1)
+struct cached_group
+{
+    struct group *group;
+    ULONG bits;
+};
+
+struct DECLSPEC_ALIGN(64) lfh_cache
+{
+    TEB *owner;
+    struct cached_group bins[LFH_CACHE_BINS];
+};
+
 /* a bin, tracking heap blocks of a certain size */
 struct bin
 {
@@ -277,6 +292,14 @@ struct bin
      * hopefully in separate cache lines.
      */
     struct group **affinity_group_base;
+};
+
+/* A single virtual allocation, released with the heap. */
+struct lfh_data
+{
+    struct bin bins[BLOCK_SIZE_BIN_COUNT];
+    struct lfh_cache caches[ARRAY_SIZE(affinity_mapping)];
+    struct group *groups[ARRAY_SIZE(affinity_mapping) * BLOCK_SIZE_BIN_COUNT];
 };
 
 static inline struct group **bin_get_affinity_group( struct bin *bin, BYTE affinity )
@@ -1602,15 +1625,17 @@ HANDLE WINAPI RtlCreateHeap( ULONG flags, void *addr, SIZE_T total_size, SIZE_T 
 
     if (heap->flags & HEAP_GROWABLE)
     {
-        SIZE_T size = (sizeof(struct bin) + sizeof(struct group *) * ARRAY_SIZE(affinity_mapping)) * BLOCK_SIZE_BIN_COUNT;
-        NtAllocateVirtualMemory( NtCurrentProcess(), (void *)&heap->bins,
-                                 0, &size, MEM_COMMIT, PAGE_READWRITE );
+        struct lfh_data *data = NULL;
+        SIZE_T size = sizeof(*data);
 
-        for (i = 0; heap->bins && i < BLOCK_SIZE_BIN_COUNT; ++i)
+        if (!NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&data, 0, &size, MEM_COMMIT, PAGE_READWRITE ))
         {
-            RtlInitializeSListHead( &heap->bins[i].groups );
-            /* offset affinity_group_base to interleave the bin affinity group pointers */
-            heap->bins[i].affinity_group_base = (struct group **)(heap->bins + BLOCK_SIZE_BIN_COUNT) + i;
+            heap->bins = data->bins;
+            for (i = 0; i < BLOCK_SIZE_BIN_COUNT; ++i)
+            {
+                RtlInitializeSListHead( &heap->bins[i].groups );
+                heap->bins[i].affinity_group_base = data->groups + i;
+            }
         }
     }
 
@@ -1910,13 +1935,61 @@ static NTSTATUS heap_release_bin_group( struct heap *heap, ULONG flags, struct b
     return group_release( heap, flags, bin, group );
 }
 
+static inline struct lfh_cache *heap_get_cache( struct heap *heap, ULONG affinity )
+{
+    struct lfh_data *data = CONTAINING_RECORD( heap->bins, struct lfh_data, bins );
+    return &data->caches[affinity];
+}
+
+/* Affinity slots are shared. Only the owning thread may touch the private
+ * masks. A collision falls back to the ordinary shared allocator. */
+static inline struct cached_group *get_cached_group( struct heap *heap, ULONG affinity, SIZE_T bin, BOOL claim )
+{
+    struct lfh_cache *cache;
+    TEB *owner;
+
+    /* Zero also denotes an unassigned affinity and may change on the next allocation. */
+    if (bin >= LFH_CACHE_BINS || !affinity) return NULL;
+    cache = heap_get_cache( heap, affinity );
+    owner = ReadPointerAcquire( (void *)&cache->owner );
+    if (owner != NtCurrentTeb())
+    {
+        if (owner || !claim) return NULL;
+        if (InterlockedCompareExchangePointer( (void *)&cache->owner, NtCurrentTeb(), NULL )) return NULL;
+    }
+    return &cache->bins[bin];
+}
+
+static inline struct block *allocate_cached_block( struct cached_group *cached, SIZE_T block_size )
+{
+    struct group *group = cached->group;
+    ULONG bits, index;
+
+    bits = cached->bits;
+    cached->bits = bits & (bits - 1);
+    if (!cached->bits)
+    {
+        /* Remote frees accumulate in free_bits. Only mark a group full
+         * when there are no remote blocks to bring into the cache. */
+        if (InterlockedCompareExchange( &group->free_bits, GROUP_FLAG_FREE, 0 ))
+            cached->bits = InterlockedExchange( &group->free_bits, 0 );
+        else
+            cached->group = NULL;
+    }
+    BitScanForward( &index, bits );
+    return group_get_block( group, block_size, index );
+}
+
 static struct block *find_free_bin_block( struct heap *heap, ULONG flags, SIZE_T block_size, struct bin *bin )
 {
     ULONG affinity = heap_current_thread_affinity();
+    struct cached_group *cached = get_cached_group( heap, affinity, bin - heap->bins, TRUE );
     struct group **slot = bin_get_affinity_group( bin, affinity );
     ULONG bits, remaining, index;
     struct block *block;
     struct group *group;
+
+    if (cached && cached->group) return allocate_cached_block( cached, block_size );
 
     /* Reserve the slot so we can return the group with a release store.
      * A thread sharing our affinity can use the shared list without waiting. */
@@ -1931,6 +2004,19 @@ static struct block *find_free_bin_block( struct heap *heap, ULONG flags, SIZE_T
         }
     }
     group->affinity = affinity;
+
+    /* Reserve all available blocks in one exchange. The group is private
+     * until the last bit is consumed or the owner detaches. Remote frees
+     * can still set bits in free_bits, but cannot retire the group while
+     * GROUP_FLAG_FREE is clear. A nested allocation during group creation
+     * may already have populated this cache. */
+    if (cached && !cached->group)
+    {
+        cached->bits = InterlockedExchange( &group->free_bits, 0 );
+        cached->group = group;
+        if (slot) WritePointerRelease( (void *)slot, NULL );
+        return allocate_cached_block( cached, block_size );
+    }
 
     /* Only the owner can clear bits. Claim the lowest free block and mark a
      * full group in one operation. A concurrent free can only add bits, so
@@ -1983,6 +2069,7 @@ static NTSTATUS heap_free_block_lfh( struct heap *heap, ULONG flags, struct bloc
     struct bin *bin, *last = heap->bins + BLOCK_SIZE_BIN_COUNT - 1;
     SIZE_T i, block_size = block_get_size( block );
     struct group *group = block_get_group( block );
+    struct cached_group *cached;
     NTSTATUS status = STATUS_SUCCESS;
 
     if (!(block_get_flags( block ) & BLOCK_FLAG_LFH)) return STATUS_UNSUCCESSFUL;
@@ -1995,6 +2082,13 @@ static NTSTATUS heap_free_block_lfh( struct heap *heap, ULONG flags, struct bloc
     block_set_type( block, BLOCK_TYPE_FREE );
     block_set_flags( block, (BYTE)~BLOCK_FLAG_LFH, BLOCK_FLAG_FREE );
     mark_block_free( block + 1, (char *)block + block_size - (char *)(block + 1), flags );
+
+    cached = get_cached_group( heap, NtCurrentTeb()->HeapVirtualAffinity, bin - heap->bins, FALSE );
+    if (cached && cached->group == group)
+    {
+        cached->bits |= 1u << i;
+        return STATUS_SUCCESS;
+    }
 
     /* if this was the last used block in a group and GROUP_FLAG_FREE was set */
     if (InterlockedOr( &group->free_bits, 1 << i ) == ~(1 << i))
@@ -2039,8 +2133,23 @@ static void bin_try_enable( struct heap *heap, struct bin *bin )
 static void heap_thread_detach_bin_groups( struct heap *heap )
 {
     ULONG i, affinity = NtCurrentTeb()->HeapVirtualAffinity;
+    struct lfh_cache *cache;
 
     if (!heap->bins) return;
+    cache = heap_get_cache( heap, affinity );
+    if (ReadPointerAcquire( (void *)&cache->owner ) == NtCurrentTeb())
+    {
+        for (i = 0; i < LFH_CACHE_BINS; ++i)
+        {
+            struct cached_group *cached = &cache->bins[i];
+            struct group *group = cached->group;
+            if (!group) continue;
+            cached->group = NULL;
+            InterlockedOr( &group->free_bits, cached->bits );
+            RtlInterlockedPushEntrySList( &heap->bins[i].groups, &group->entry );
+        }
+        WritePointerRelease( (void *)&cache->owner, NULL );
+    }
 
     for (i = 0; i < BLOCK_SIZE_BIN_COUNT; ++i)
     {
