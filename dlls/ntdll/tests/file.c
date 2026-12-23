@@ -4876,11 +4876,26 @@ static void test_nested_lookup(void)
     ok( attrs == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND,
         "unexpected attributes %#lx, error %lu\n", attrs, GetLastError() );
 
-    /* Alternate missing components at different depths, then rename a directory
-     * into the missing path using different case. */
+    /* Probe an empty directory repeatedly, then add a differently cased name. */
+    swprintf( path, ARRAY_SIZE(path), L"%ls\\Empty Probe", parent );
+    for (i = 0; i < 64; i++)
+    {
+        attrs = GetFileAttributesW( path );
+        ok( attrs == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND,
+            "unexpected attributes %#lx, error %lu\n", attrs, GetLastError() );
+    }
+    swprintf( other, ARRAY_SIZE(other), L"%ls\\empty PROBE", parent );
+    ret = CreateDirectoryW( other, NULL );
+    ok( ret, "CreateDirectory failed %lu\n", GetLastError() );
+    attrs = GetFileAttributesW( path );
+    ok( attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY),
+        "unexpected attributes %#lx, error %lu\n", attrs, GetLastError() );
+
+    /* Alternate missing components at different depths in populated directories,
+     * then rename a directory into the missing path using different case. */
     swprintf( other, ARRAY_SIZE(other), L"%ls\\Missing Folder\\Child", root );
     swprintf( path, ARRAY_SIZE(path), L"%ls\\Long Folder Name\\Child", parent );
-    for (i = 0; i < 4; i++)
+    for (i = 0; i < 64; i++)
     {
         attrs = GetFileAttributesW( other );
         ok( attrs == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_PATH_NOT_FOUND,
@@ -4889,10 +4904,8 @@ static void test_nested_lookup(void)
         ok( attrs == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_PATH_NOT_FOUND,
             "unexpected attributes %#lx, error %lu\n", attrs, GetLastError() );
     }
-    swprintf( other, ARRAY_SIZE(other), L"%ls\\Staging", parent );
+    swprintf( other, ARRAY_SIZE(other), L"%ls\\empty PROBE", parent );
     swprintf( renamed, ARRAY_SIZE(renamed), L"%ls\\long FOLDER name", parent );
-    ret = CreateDirectoryW( other, NULL );
-    ok( ret, "CreateDirectory failed %lu\n", GetLastError() );
     ret = MoveFileW( other, renamed );
     ok( ret, "MoveFile failed %lu\n", GetLastError() );
     attrs = GetFileAttributesW( path );

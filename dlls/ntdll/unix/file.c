@@ -96,6 +96,11 @@
 #ifdef HAVE_SYS_STATFS_H
 #include <sys/statfs.h>
 #endif
+#if defined(__linux__) && defined(__has_include)
+# if __has_include(<sys/fanotify.h>)
+#  include <sys/fanotify.h>
+# endif
+#endif
 #ifdef HAVE_SYS_XATTR_H
 #include <sys/xattr.h>
 #endif
@@ -2989,6 +2994,171 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
 }
 
 
+#ifdef FAN_REPORT_FID
+/* A completed case-insensitive scan can rule out both a component and its
+ * reparse name. Only reuse it while the same parent is still being watched. */
+struct watched_dir
+{
+    dev_t dev;
+    ino_t ino;
+    struct timespec ctime;
+    UINT64 generation;
+    unsigned int count, next;
+    BOOL empty;
+    struct
+    {
+        int len;
+        WCHAR name[64];
+    } misses[8];
+};
+
+struct miss_scan
+{
+    struct watched_dir *dir;
+    UINT64 generation;
+};
+
+static pthread_mutex_t miss_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct watched_dir watched[4];
+static unsigned int watch_count;
+static int notify_fd = -1;
+
+static void invalidate_misses( struct watched_dir *dir )
+{
+    dir->generation++;
+    dir->empty = FALSE;
+    dir->count = dir->next = 0;
+}
+
+/* A single nonblocking notification group covers the whole cache. A change,
+ * overflow or read error drops all entries, including scans in flight. No
+ * event parsing or file descriptors from the kernel are needed in FID mode. */
+static void reset_watches(void)
+{
+    while (watch_count) invalidate_misses( &watched[--watch_count] );
+    if (fanotify_mark( notify_fd, FAN_MARK_FLUSH, 0, AT_FDCWD, NULL ) == -1)
+    {
+        close( notify_fd );
+        notify_fd = -1;
+    }
+}
+
+static BOOL watches_clean(void)
+{
+    char buf[4096];
+
+    if (read( notify_fd, buf, sizeof(buf) ) == -1 && errno == EAGAIN) return TRUE;
+    reset_watches();
+    return FALSE;
+}
+
+static void watch_directory( int fd, const struct stat *st )
+{
+    static unsigned int backoff;
+    static struct { dev_t dev; ino_t ino; unsigned int count; } candidates[16];
+    struct watched_dir *dir;
+    struct stat actual;
+    struct statfs fs;
+    unsigned int i;
+
+    if (backoff)
+    {
+        backoff--;
+        return;
+    }
+    for (i = 0; i < watch_count; i++)
+        if (watched[i].dev == st->st_dev && watched[i].ino == st->st_ino)
+            return;
+
+    /* Avoid spending kernel resources on occasional probes. */
+    i = st->st_ino % ARRAY_SIZE(candidates);
+    if (candidates[i].dev != st->st_dev || candidates[i].ino != st->st_ino)
+    {
+        candidates[i].dev = st->st_dev;
+        candidates[i].ino = st->st_ino;
+        candidates[i].count = 0;
+    }
+    if (++candidates[i].count < 32) return;
+    candidates[i].count = 0;
+    if (fstat( fd, &actual ) || actual.st_dev != st->st_dev || actual.st_ino != st->st_ino ||
+        fstatfs( fd, &fs )) return;
+    if (fs.f_type != 0xef53 /* ext */ && fs.f_type != 0x01021994 /* tmpfs */ &&
+        fs.f_type != 0x58465342 /* XFS */) return;
+
+    /* Watch only the opened directory, never a mount. FAN_REPORT_FID allows
+     * unprivileged notification groups on recent Linux kernels. */
+    if (watch_count == ARRAY_SIZE(watched)) reset_watches();
+    if (notify_fd == -1)
+        notify_fd = fanotify_init( FAN_REPORT_FID | FAN_NONBLOCK | FAN_CLOEXEC, O_RDONLY );
+    if (notify_fd == -1 || fanotify_mark( notify_fd, FAN_MARK_ADD | FAN_MARK_ONLYDIR,
+            FAN_EVENT_ON_CHILD | FAN_ONDIR | FAN_CREATE | FAN_DELETE | FAN_MOVE | FAN_ATTRIB |
+            FAN_DELETE_SELF | FAN_MOVE_SELF, fd, NULL ) == -1)
+    {
+        backoff = 4096;
+        return;
+    }
+    dir = &watched[watch_count++];
+    dir->dev = st->st_dev;
+    dir->ino = st->st_ino;
+    dir->ctime = st->st_ctim;
+}
+
+/* The exact prefix was just verified in lookup_unix_name. Only use this
+ * shortcut for that parent, never for an unverified path string. */
+static BOOL lookup_miss( const struct stat *parent, const WCHAR *name, int length, struct miss_scan *scan )
+{
+    unsigned int i, j;
+    BOOL hit = FALSE;
+
+    if (process_exiting || pthread_mutex_trylock( &miss_mutex )) return FALSE;
+    for (i = 0; i < watch_count; i++)
+    {
+        struct watched_dir *dir = &watched[i];
+
+        if (dir->dev != parent->st_dev || dir->ino != parent->st_ino) continue;
+        if (!watches_clean()) break;
+        if (dir->ctime.tv_sec != parent->st_ctim.tv_sec || dir->ctime.tv_nsec != parent->st_ctim.tv_nsec)
+            invalidate_misses( dir );
+        dir->ctime = parent->st_ctim;
+        hit = dir->empty;
+        for (j = 0; !hit && j < dir->count; j++)
+            hit = dir->misses[j].len == length && !memcmp( name, dir->misses[j].name, length * sizeof(WCHAR) );
+        scan->dir = dir;
+        scan->generation = dir->generation;
+        break;
+    }
+    pthread_mutex_unlock( &miss_mutex );
+    return hit;
+}
+
+static void record_miss( const struct miss_scan *scan, int fd, const struct stat *parent,
+                         const WCHAR *name, int length, BOOL empty )
+{
+    struct watched_dir *dir = scan->dir;
+    struct stat st;
+    unsigned int i;
+
+    /* Verify that the directory actually scanned was the verified parent.
+     * Never publish the scan that first installs a watch. */
+    if (process_exiting || pthread_mutex_trylock( &miss_mutex )) return;
+    if (!dir) watch_directory( fd, parent );
+    /* A concurrent lookup may have consumed a notification during readdir.
+     * Pending notifications will be checked before the next hit. */
+    else if (dir->generation == scan->generation && !fstat( fd, &st ) &&
+             st.st_dev == parent->st_dev && st.st_ino == parent->st_ino &&
+             st.st_ctim.tv_sec == parent->st_ctim.tv_sec && st.st_ctim.tv_nsec == parent->st_ctim.tv_nsec)
+    {
+        dir->empty = empty;
+        i = dir->next++ % ARRAY_SIZE(dir->misses);
+        if (dir->count < ARRAY_SIZE(dir->misses)) dir->count++;
+        dir->misses[i].len = length;
+        memcpy( dir->misses[i].name, name, length * sizeof(WCHAR) );
+    }
+    pthread_mutex_unlock( &miss_mutex );
+}
+#endif
+
+
 /***********************************************************************
  *           find_file_in_dir
  *
@@ -2998,7 +3168,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
  * There must be at least MAX_DIR_ENTRY_LEN+2 chars available at pos.
  */
 static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
-                                  BOOLEAN check_case, BOOLEAN *check_reparse )
+                                  BOOLEAN check_case, BOOLEAN *check_reparse, const struct stat *parent )
 {
     WCHAR buffer[MAX_DIR_ENTRY_LEN];
     BOOLEAN is_name_8_dot_3, check_alias, reparse_found = FALSE;
@@ -3006,6 +3176,10 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     struct dirent *de;
     struct stat st;
     int fd, ret;
+#ifdef FAN_REPORT_FID
+    struct miss_scan scan = {0};
+    BOOL empty = TRUE, cacheable = FALSE;
+#endif
 
     /* try a shortcut for this directory */
 
@@ -3015,11 +3189,22 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     {
         unix_name[pos + ret] = 0;
         if (!fstatat( root_fd, unix_name, &st, 0 )) return STATUS_SUCCESS;
+#ifdef FAN_REPORT_FID
+        cacheable = check_reparse && parent && errno == ENOENT && length <= ARRAY_SIZE(watched[0].misses[0].name);
+#endif
     }
     if (check_case) goto not_found;  /* we want an exact match */
 
     if (pos > 1) unix_name[pos - 1] = 0;
     else unix_name[1] = 0;  /* keep the initial slash */
+
+#ifdef FAN_REPORT_FID
+    if (cacheable && lookup_miss( parent, name, length, &scan ))
+    {
+        *check_reparse = FALSE;
+        goto not_found;
+    }
+#endif
 
     /* check if it fits in 8.3 so that we don't look for short names if we won't need them */
 
@@ -3104,6 +3289,9 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     {
         size_t len = strlen( de->d_name );
 
+#ifdef FAN_REPORT_FID
+        if (scan.dir && empty && strcmp( de->d_name, "." ) && strcmp( de->d_name, ".." )) empty = FALSE;
+#endif
         if (!check_alias && len < length) continue;
         ret = ntdll_umbstowcs( de->d_name, len, buffer, MAX_DIR_ENTRY_LEN );
         /* Wine stores a reparse point as the same name followed by '?'.
@@ -3131,7 +3319,13 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
             }
         }
     }
-    if (check_reparse && !errno && !reparse_found) *check_reparse = FALSE;
+    if (check_reparse && !errno && !reparse_found)
+    {
+        *check_reparse = FALSE;
+#ifdef FAN_REPORT_FID
+        if (cacheable) record_miss( &scan, fd, parent, name, length, empty );
+#endif
+    }
     closedir( dir );
 
 not_found:
@@ -3603,6 +3797,7 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
                                   UINT disposition, BOOL open_reparse, BOOL is_unix, unsigned int reparse_count )
 {
     static unsigned int missing_offset;
+    const struct stat *parent = NULL;
     const WCHAR *start = attr->ObjectName->Buffer + nt_pos;
     const WCHAR *name = start;
     unsigned int name_len = (attr->ObjectName->Length / sizeof(WCHAR)) - nt_pos;
@@ -3673,6 +3868,7 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
                     for (p = unix_name + pos + 1; *p; p++) if (*p == '\\') *p = '/';
                     if (!fstatat( root_fd, unix_name, &st, 0 ) && S_ISDIR( st.st_mode ))
                     {
+                        parent = &st;
                         nt_pos += offset;
                         name_len -= offset;
                         name += offset;
@@ -3712,7 +3908,8 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
             unix_name = *buffer = new_name;
         }
 
-        status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix, &check_reparse );
+        status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix, &check_reparse, parent );
+        parent = NULL;
 
         /* try to resolve it as a reparse point */
         if (status == STATUS_OBJECT_NAME_NOT_FOUND && check_reparse
@@ -3725,11 +3922,11 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
 
             if (!name_len && open_reparse)
             {
-                status = find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix, NULL );
+                status = find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix, NULL, NULL );
             }
             else
             {
-                if (!find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix, NULL )
+                if (!find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix, NULL, NULL )
                     && (reparse_fd = openat( root_fd, unix_name, O_RDONLY )) >= 0)
                 {
                     status = resolve_reparse_point( reparse_fd, root_fd, attr, nt_name, nt_pos, next - name, buffer,
