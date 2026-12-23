@@ -37,6 +37,14 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(heap);
 
+#ifdef __GNUC__
+#define likely(expr) __builtin_expect( !!(expr), 1 )
+#define unlikely(expr) __builtin_expect( !!(expr), 0 )
+#else
+#define likely(expr) (!!(expr))
+#define unlikely(expr) (!!(expr))
+#endif
+
 /* HeapCompatibilityInformation values */
 
 #define HEAP_STD 0
@@ -476,7 +484,7 @@ static inline void valgrind_make_writable( void const *ptr, SIZE_T size )
 /* mark a block of memory as free for debugging purposes */
 static inline void mark_block_free( void *ptr, SIZE_T size, DWORD flags )
 {
-    if (flags & HEAP_FREE_CHECKING_ENABLED)
+    if (unlikely(flags & HEAP_FREE_CHECKING_ENABLED))
     {
         SIZE_T i;
         for (i = 0; i < size / sizeof(DWORD); i++) ((DWORD *)ptr)[i] = BLOCK_FILL_FREE;
@@ -488,7 +496,7 @@ static inline void mark_block_free( void *ptr, SIZE_T size, DWORD flags )
 static inline void mark_block_tail( struct block *block, DWORD flags )
 {
     char *tail = (char *)block + block_get_size( block ) - block->tail_size;
-    if (flags & HEAP_TAIL_CHECKING_ENABLED)
+    if (unlikely(flags & HEAP_TAIL_CHECKING_ENABLED))
     {
         valgrind_make_writable( tail, BLOCK_ALIGN );
         memset( tail, BLOCK_FILL_TAIL, BLOCK_ALIGN );
@@ -517,7 +525,7 @@ static inline void initialize_block( struct block *block, SIZE_T old_size, SIZE_
         memset( data + old_size, 0, aligned_size - old_size );
         valgrind_make_noaccess( data + size, aligned_size - size );
     }
-    else if (flags & HEAP_FREE_CHECKING_ENABLED)
+    else if (unlikely(flags & HEAP_FREE_CHECKING_ENABLED))
     {
         valgrind_make_writable( data + old_size, size - old_size );
         i = ROUND_SIZE( old_size, sizeof(DWORD) - 1 ) / sizeof(DWORD);
@@ -600,7 +608,7 @@ static inline void heap_unlock( struct heap *heap, ULONG flags )
 static void heap_set_status( const struct heap *heap, ULONG flags, NTSTATUS status )
 {
     if (status == STATUS_NO_MEMORY && (flags & HEAP_GENERATE_EXCEPTIONS)) RtlRaiseStatus( status );
-    if (status) RtlSetLastWin32ErrorAndNtStatusFromNtStatus( status );
+    if (unlikely(status)) RtlSetLastWin32ErrorAndNtStatusFromNtStatus( status );
 }
 
 static SIZE_T get_free_list_block_size( unsigned int index )
@@ -755,12 +763,12 @@ static struct heap *unsafe_heap_from_handle( HANDLE handle, ULONG flags, ULONG *
     struct heap *heap = handle;
     BOOL valid = TRUE;
 
-    if (!heap || (heap->magic != HEAP_MAGIC))
+    if (unlikely(!heap || heap->magic != HEAP_MAGIC))
     {
         ERR( "Invalid handle %p!\n", handle );
         return NULL;
     }
-    if (heap->flags & HEAP_VALIDATE_ALL)
+    if (unlikely(heap->flags & HEAP_VALIDATE_ALL))
     {
         heap_lock( heap, 0 );
         valid = heap_validate( heap );
@@ -889,7 +897,7 @@ static struct block *heap_delay_free( struct heap *heap, ULONG flags, struct blo
 {
     struct block *tmp;
 
-    if (!heap->pending_free) return block;
+    if (likely(!heap->pending_free)) return block;
 
     block_set_type( block, BLOCK_TYPE_DEAD );
     mark_block_free( block + 1, block_get_size( block ) - sizeof(*block), flags );
@@ -1390,7 +1398,7 @@ static inline struct block *unsafe_block_from_ptr( struct heap *heap, ULONG flag
     const char *err = NULL;
     SUBHEAP *subheap;
 
-    if (flags & HEAP_VALIDATE)
+    if (unlikely(flags & HEAP_VALIDATE))
     {
         heap_lock( heap, flags );
         if (!heap_validate_ptr( heap, ptr )) block = NULL;
@@ -1398,16 +1406,16 @@ static inline struct block *unsafe_block_from_ptr( struct heap *heap, ULONG flag
         return block;
     }
 
-    if ((ULONG_PTR)ptr % BLOCK_ALIGN)
+    if (unlikely((ULONG_PTR)ptr % BLOCK_ALIGN))
         err = "invalid ptr alignment";
-    else if (block_get_type( block ) == BLOCK_TYPE_DEAD)
+    else if (unlikely(block_get_type( block ) == BLOCK_TYPE_DEAD))
         err = "delayed freed block";
-    else if (block_get_type( block ) == BLOCK_TYPE_FREE)
+    else if (unlikely(block_get_type( block ) == BLOCK_TYPE_FREE))
         err = "already freed block";
     else if (block_get_flags( block ) & BLOCK_FLAG_LFH)
     {
         /* LFH block base_offset points to the group, not the subheap */
-        if (block_get_type( block ) != BLOCK_TYPE_USED)
+        if (unlikely(block_get_type( block ) != BLOCK_TYPE_USED))
             err = "invalid block type";
     }
     else if ((subheap = block_get_subheap( heap, block )) >= (SUBHEAP *)block)
@@ -1711,16 +1719,16 @@ static SIZE_T heap_get_block_size( const struct heap *heap, ULONG flags, SIZE_T 
     static const ULONG check_flags = HEAP_TAIL_CHECKING_ENABLED | HEAP_FREE_CHECKING_ENABLED | HEAP_CHECKING_ENABLED;
     SIZE_T overhead, block_size;
 
-    if ((flags & check_flags)) overhead = BLOCK_ALIGN;
+    if (unlikely(flags & check_flags)) overhead = BLOCK_ALIGN;
     else overhead = sizeof(struct block);
 
-    if ((flags & HEAP_TAIL_CHECKING_ENABLED) || RUNNING_ON_VALGRIND) overhead += BLOCK_ALIGN;
+    if (unlikely((flags & HEAP_TAIL_CHECKING_ENABLED) || RUNNING_ON_VALGRIND)) overhead += BLOCK_ALIGN;
     if (flags & padd_flags) overhead += BLOCK_ALIGN;
 
     if (size < BLOCK_ALIGN) size = BLOCK_ALIGN;
     block_size = ROUND_SIZE( size + overhead, BLOCK_ALIGN - 1 );
 
-    if (block_size < size) return ~0U;  /* overflow */
+    if (unlikely(block_size < size)) return ~0U;  /* overflow */
     if (block_size < HEAP_MIN_BLOCK_SIZE) block_size = HEAP_MIN_BLOCK_SIZE;
     return block_size;
 }
@@ -2071,7 +2079,7 @@ void *WINAPI DECLSPEC_HOTPATCH RtlAllocateHeap( HANDLE handle, ULONG flags, SIZE
     NTSTATUS status;
 
     heap = unsafe_heap_from_handle( handle, flags, &heap_flags );
-    if ((block_size = heap_get_block_size( heap, heap_flags, size )) == ~0U)
+    if (unlikely((block_size = heap_get_block_size( heap, heap_flags, size )) == ~0U))
         status = STATUS_NO_MEMORY;
     else if (block_size >= HEAP_MIN_LARGE_BLOCK_SIZE)
         status = heap_allocate_large( heap, heap_flags, block_size, size, &ptr );
@@ -2113,9 +2121,9 @@ BOOLEAN WINAPI DECLSPEC_HOTPATCH RtlFreeHeap( HANDLE handle, ULONG flags, void *
 
     valgrind_notify_free( ptr );
 
-    if (!(heap = unsafe_heap_from_handle( handle, flags, &heap_flags )))
+    if (unlikely(!(heap = unsafe_heap_from_handle( handle, flags, &heap_flags ))))
         status = STATUS_INVALID_PARAMETER;
-    else if (!(block = unsafe_block_from_ptr( heap, heap_flags, ptr )))
+    else if (unlikely(!(block = unsafe_block_from_ptr( heap, heap_flags, ptr ))))
         status = STATUS_INVALID_PARAMETER;
     else if (block_get_flags( block ) & BLOCK_FLAG_LARGE)
         status = heap_free_large( heap, heap_flags, block );
