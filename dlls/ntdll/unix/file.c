@@ -3159,6 +3159,12 @@ static void record_miss( const struct miss_scan *scan, int fd, const struct stat
 #endif
 
 
+struct lookup_parent
+{
+    struct stat st;
+    BOOL valid;
+};
+
 /***********************************************************************
  *           find_file_in_dir
  *
@@ -3168,7 +3174,7 @@ static void record_miss( const struct miss_scan *scan, int fd, const struct stat
  * There must be at least MAX_DIR_ENTRY_LEN+2 chars available at pos.
  */
 static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
-                                  BOOLEAN check_case, BOOLEAN *check_reparse, const struct stat *parent )
+                                  BOOLEAN check_case, BOOLEAN *check_reparse, struct lookup_parent *parent )
 {
     WCHAR buffer[MAX_DIR_ENTRY_LEN];
     BOOLEAN is_name_8_dot_3, check_alias, reparse_found = FALSE;
@@ -3178,8 +3184,22 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     int fd, ret;
 #ifdef FAN_REPORT_FID
     struct miss_scan scan = {0};
-    BOOL empty = TRUE, cacheable = FALSE;
+    BOOL empty = TRUE, cacheable = check_reparse && parent && parent->valid &&
+                                  length <= ARRAY_SIZE(watched[0].misses[0].name);
+
+    /* The full path already failed with ENOENT and the parent was just
+     * verified. A watched miss also rules out the exact component. */
+    if (cacheable && lookup_miss( &parent->st, name, length, &scan ))
+    {
+        *check_reparse = FALSE;
+        unix_name[pos] = 0;
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
 #endif
+
+    /* Only an exact match below supplies a verified parent for the next
+     * component. A directory scan may return a different spelling or alias. */
+    if (parent) parent->valid = FALSE;
 
     /* try a shortcut for this directory */
 
@@ -3188,23 +3208,23 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     if (ret >= 0 && ret <= MAX_DIR_ENTRY_LEN)
     {
         unix_name[pos + ret] = 0;
-        if (!fstatat( root_fd, unix_name, &st, 0 )) return STATUS_SUCCESS;
-#ifdef FAN_REPORT_FID
-        cacheable = check_reparse && parent && errno == ENOENT && length <= ARRAY_SIZE(watched[0].misses[0].name);
-#endif
+        if (!fstatat( root_fd, unix_name, &st, 0 ))
+        {
+            if (parent && S_ISDIR( st.st_mode ))
+            {
+                parent->st = st;
+                parent->valid = TRUE;
+            }
+            return STATUS_SUCCESS;
+        }
     }
+#ifdef FAN_REPORT_FID
+    if (ret < 0 || ret > MAX_DIR_ENTRY_LEN || errno != ENOENT) cacheable = FALSE;
+#endif
     if (check_case) goto not_found;  /* we want an exact match */
 
     if (pos > 1) unix_name[pos - 1] = 0;
     else unix_name[1] = 0;  /* keep the initial slash */
-
-#ifdef FAN_REPORT_FID
-    if (cacheable && lookup_miss( parent, name, length, &scan ))
-    {
-        *check_reparse = FALSE;
-        goto not_found;
-    }
-#endif
 
     /* check if it fits in 8.3 so that we don't look for short names if we won't need them */
 
@@ -3323,7 +3343,7 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     {
         *check_reparse = FALSE;
 #ifdef FAN_REPORT_FID
-        if (cacheable) record_miss( &scan, fd, parent, name, length, empty );
+        if (cacheable) record_miss( &scan, fd, &parent->st, name, length, empty );
 #endif
     }
     closedir( dir );
@@ -3797,7 +3817,7 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
                                   UINT disposition, BOOL open_reparse, BOOL is_unix, unsigned int reparse_count )
 {
     static unsigned int missing_offset;
-    const struct stat *parent = NULL;
+    struct lookup_parent verified, *parent = NULL;
     const WCHAR *start = attr->ObjectName->Buffer + nt_pos;
     const WCHAR *name = start;
     unsigned int name_len = (attr->ObjectName->Length / sizeof(WCHAR)) - nt_pos;
@@ -3853,6 +3873,9 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
         {
             unsigned int offset = __atomic_load_n( &missing_offset, __ATOMIC_RELAXED );
 
+            parent = &verified;
+            parent->valid = FALSE;
+
             if (!offset || offset >= name_len || name[offset - 1] != '\\')
             {
                 offset = name_len;
@@ -3866,9 +3889,9 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
                 {
                     unix_name[pos + 1 + ret] = 0;
                     for (p = unix_name + pos + 1; *p; p++) if (*p == '\\') *p = '/';
-                    if (!fstatat( root_fd, unix_name, &st, 0 ) && S_ISDIR( st.st_mode ))
+                    if (!fstatat( root_fd, unix_name, &parent->st, 0 ) && S_ISDIR( parent->st.st_mode ))
                     {
-                        parent = &st;
+                        parent->valid = TRUE;
                         nt_pos += offset;
                         name_len -= offset;
                         name += offset;
@@ -3909,7 +3932,6 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
         }
 
         status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix, &check_reparse, parent );
-        parent = NULL;
 
         /* try to resolve it as a reparse point */
         if (status == STATUS_OBJECT_NAME_NOT_FOUND && check_reparse

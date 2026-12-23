@@ -4904,6 +4904,17 @@ static void test_nested_lookup(void)
         ok( attrs == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_PATH_NOT_FOUND,
             "unexpected attributes %#lx, error %lu\n", attrs, GetLastError() );
     }
+    /* A missing name in the parent can exist below a child found by case folding. */
+    swprintf( other, ARRAY_SIZE(other), L"%ls\\empty PROBE\\Long Folder Name", parent );
+    ret = CreateDirectoryW( other, NULL );
+    ok( ret, "CreateDirectory failed %lu\n", GetLastError() );
+    swprintf( renamed, ARRAY_SIZE(renamed), L"%ls\\EMPTY probe\\Long Folder Name\\Child", parent );
+    attrs = GetFileAttributesW( renamed );
+    ok( attrs == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND,
+        "unexpected attributes %#lx, error %lu\n", attrs, GetLastError() );
+    ret = RemoveDirectoryW( other );
+    ok( ret, "RemoveDirectory failed %lu\n", GetLastError() );
+
     swprintf( other, ARRAY_SIZE(other), L"%ls\\empty PROBE", parent );
     swprintf( renamed, ARRAY_SIZE(renamed), L"%ls\\long FOLDER name", parent );
     ret = MoveFileW( other, renamed );
