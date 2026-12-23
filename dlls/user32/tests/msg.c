@@ -12706,6 +12706,53 @@ static char *get_test_dll_path(void)
     return path;
 }
 
+static unsigned int filter_calls;
+static HHOOK filter_tail;
+
+static LRESULT CALLBACK tail_filter_proc(int code, WPARAM wp, LPARAM lp)
+{
+    if (code >= MSGF_USER && code <= MSGF_USER + 2) filter_calls++;
+    return CallNextHookEx(NULL, code, wp, lp);
+}
+
+static LRESULT CALLBACK head_filter_proc(int code, WPARAM wp, LPARAM lp)
+{
+    MSG msg = {0};
+
+    if (code == MSGF_USER)
+    {
+        CallMsgFilterW(&msg, MSGF_USER + 1);
+        CallNextHookEx(NULL, code, wp, lp);
+    }
+    else if (code == MSGF_USER + 2)
+    {
+        ok(UnhookWindowsHookEx(filter_tail), "UnhookWindowsHookEx failed %lu.\n", GetLastError());
+        filter_tail = NULL;
+    }
+    return CallNextHookEx(NULL, code, wp, lp);
+}
+
+static void test_filter_chain(void)
+{
+    MSG msg = {0};
+    HHOOK head;
+
+    filter_tail = SetWindowsHookExW(WH_MSGFILTER, tail_filter_proc, NULL, GetCurrentThreadId());
+    ok(!!filter_tail, "SetWindowsHookEx failed %lu.\n", GetLastError());
+    head = SetWindowsHookExW(WH_MSGFILTER, head_filter_proc, NULL, GetCurrentThreadId());
+    ok(!!head, "SetWindowsHookEx failed %lu.\n", GetLastError());
+
+    filter_calls = 0;
+    CallMsgFilterW(&msg, MSGF_USER);
+    ok(filter_calls == 3, "Got %u tail calls.\n", filter_calls);
+    CallMsgFilterW(&msg, MSGF_USER + 2);
+    ok(!filter_tail, "Tail was not removed.\n");
+    CallMsgFilterW(&msg, MSGF_USER);
+    ok(filter_calls == 3, "Got %u tail calls.\n", filter_calls);
+    ok(UnhookWindowsHookEx(head), "UnhookWindowsHookEx failed %lu.\n", GetLastError());
+    if (filter_tail) UnhookWindowsHookEx(filter_tail);
+}
+
 static void test_set_hook(void)
 {
     LRESULT (CALLBACK *p_dummy_hook_proc)(int code, WPARAM wp, LPARAM lp);
@@ -21622,6 +21669,7 @@ START_TEST(msg)
     test_timers();
     test_timers_no_wnd();
     test_timers_exceptions();
+    test_filter_chain();
     if (hCBT_hook)
     {
         test_set_hook();

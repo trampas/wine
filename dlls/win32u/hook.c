@@ -58,18 +58,23 @@ static const char *debugstr_hook_id( unsigned int id )
     return hook_names[id - WH_MINHOOK];
 }
 
-BOOL is_hooked( INT id )
+static struct hook_chain get_hook_chain( INT id )
 {
     struct object_lock lock = OBJECT_LOCK_INIT;
     const queue_shm_t *queue_shm;
-    BOOL ret = TRUE;
+    int count = -1;
     UINT status;
 
     while ((status = get_shared_queue( &lock, &queue_shm )) == STATUS_PENDING)
-        ret = queue_shm->hooks_count[id - WH_MINHOOK] > 0;
+        count = queue_shm->hooks_count[id - WH_MINHOOK];
 
-    if (status) return TRUE;
-    return ret;
+    if (status) return (struct hook_chain){ 0, 0, -1 };
+    return (struct hook_chain){ lock.id, lock.seq, count };
+}
+
+BOOL is_hooked( INT id )
+{
+    return get_hook_chain( id ).count != 0;
 }
 
 /***********************************************************************
@@ -204,7 +209,7 @@ static UINT get_ll_hook_timeout(void)
  * thread.
  */
 static LRESULT call_hook( struct win_hook_params *info, const WCHAR *module, size_t lparam_size,
-                          size_t message_size, BOOL ansi )
+                          size_t message_size, BOOL ansi, struct hook_chain chain )
 {
     DWORD_PTR ret = 0;
 
@@ -241,6 +246,7 @@ static LRESULT call_hook( struct win_hook_params *info, const WCHAR *module, siz
         struct user_thread_info *thread_info = get_user_thread_info();
         size_t size, lparam_offset = 0, message_offset = 0;
         size_t lparam_ret_size = lparam_size;
+        struct hook_chain prev_chain = thread_info->hook_chain;
         HHOOK prev = thread_info->hook;
         BOOL prev_unicode = thread_info->hook_unicode;
         struct win_hook_params *params = info;
@@ -333,6 +339,7 @@ static LRESULT call_hook( struct win_hook_params *info, const WCHAR *module, siz
                params->proc, hook_names[params->id-WH_MINHOOK], params->code, (long)params->wparam,
                params->lparam, debugstr_w(module) );
 
+        thread_info->hook_chain = chain;
         thread_info->hook = params->handle;
         thread_info->hook_unicode = params->next_unicode;
         thread_info->hook_call_depth++;
@@ -344,6 +351,7 @@ static LRESULT call_hook( struct win_hook_params *info, const WCHAR *module, siz
             if (ret_len == sizeof(ret) + lparam_ret_size)
                 memcpy( (void *)params->lparam, result_ptr + 1, ret_len - sizeof(ret) );
         }
+        thread_info->hook_chain = prev_chain;
         thread_info->hook = prev;
         thread_info->hook_unicode = prev_unicode;
         thread_info->hook_call_depth--;
@@ -362,8 +370,22 @@ static LRESULT call_hook( struct win_hook_params *info, const WCHAR *module, siz
 LRESULT WINAPI NtUserCallNextHookEx( HHOOK hhook, INT code, WPARAM wparam, LPARAM lparam )
 {
     struct user_thread_info *thread_info = get_user_thread_info();
+    struct hook_chain chain = thread_info->hook_chain;
     struct win_hook_params info;
     WCHAR module[MAX_PATH];
+
+    /* The server updates the queue sequence on every hook insertion or removal.
+     * Only skip the terminal request if the original count is still valid.
+     * Decrement a copy since a callback may call CallNextHookEx repeatedly. */
+    if (chain.count > 0 && !--chain.count)
+    {
+        struct object_lock lock = OBJECT_LOCK_INIT;
+        const queue_shm_t *queue_shm;
+        NTSTATUS status;
+
+        while ((status = get_shared_queue( &lock, &queue_shm )) == STATUS_PENDING) ;
+        if (!status && lock.id == chain.queue_id && lock.seq == chain.queue_seq) return 0;
+    }
 
     memset( &info, 0, sizeof(info) );
 
@@ -390,7 +412,7 @@ LRESULT WINAPI NtUserCallNextHookEx( HHOOK hhook, INT code, WPARAM wparam, LPARA
     info.wparam = wparam;
     info.lparam = lparam;
     info.prev_unicode = thread_info->hook_unicode;
-    return call_hook( &info, module, 0, 0, FALSE );
+    return call_hook( &info, module, 0, 0, FALSE, chain );
 }
 
 LRESULT call_current_hook( HHOOK hhook, INT code, WPARAM wparam, LPARAM lparam )
@@ -423,19 +445,21 @@ LRESULT call_current_hook( HHOOK hhook, INT code, WPARAM wparam, LPARAM lparam )
     info.wparam = wparam;
     info.lparam = lparam;
     info.prev_unicode = TRUE;  /* assume Unicode for this function */
-    return call_hook( &info, module, 0, 0, FALSE );
+    return call_hook( &info, module, 0, 0, FALSE, (struct hook_chain){0} );
 }
 
 LRESULT call_message_hooks( INT id, INT code, WPARAM wparam, LPARAM lparam, size_t lparam_size,
                             size_t message_size, BOOL ansi )
 {
+    struct hook_chain chain;
     struct win_hook_params info;
     WCHAR module[MAX_PATH];
     DWORD_PTR ret;
 
     user_check_not_lock();
 
-    if (!is_hooked( id ))
+    chain = get_hook_chain( id );
+    if (!chain.count)
     {
         TRACE( "skipping hook %s\n", hook_names[id - WH_MINHOOK] );
         return 0;
@@ -466,7 +490,7 @@ LRESULT call_message_hooks( INT id, INT code, WPARAM wparam, LPARAM lparam, size
     info.code   = code;
     info.wparam = wparam;
     info.lparam = lparam;
-    ret = call_hook( &info, module, lparam_size, message_size, ansi );
+    ret = call_hook( &info, module, lparam_size, message_size, ansi, chain );
 
     SERVER_START_REQ( finish_hook_chain )
     {
