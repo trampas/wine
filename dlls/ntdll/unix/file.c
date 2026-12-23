@@ -1248,6 +1248,21 @@ done:
 }
 #endif
 
+#ifdef __linux__
+static BOOLEAN is_fd_case_sensitive( int fd )
+{
+    struct statfs stfs;
+    struct stat st;
+    int flags;
+
+    if (ioctl( fd, EXT2_IOC_GETFLAGS, &flags ) != -1 && (flags & EXT4_CASEFOLD_FL)) return FALSE;
+    /* CIOPFS is a case-insensitive FUSE filesystem. */
+    if (!fstatfs( fd, &stfs ) && stfs.f_type == 0x65735546 /* FUSE_SUPER_MAGIC */ &&
+        !fstatat( fd, ".ciopfs", &st, AT_NO_AUTOMOUNT )) return FALSE;
+    return TRUE;
+}
+#endif
+
 /***********************************************************************
  *           get_dir_case_sensitivity_stat
  *
@@ -1306,25 +1321,11 @@ static BOOLEAN get_dir_case_sensitivity_stat( int root_fd, const char *dir )
     return TRUE;
 
 #elif defined(__linux__)
-    BOOLEAN sens = TRUE;
-    struct statfs stfs;
-    struct stat st;
-    int fd, flags;
+    BOOLEAN sens;
+    int fd;
 
-    if ((fd = openat( root_fd, dir, O_RDONLY | O_NONBLOCK )) == -1)
-        return TRUE;
-
-    if (ioctl( fd, EXT2_IOC_GETFLAGS, &flags ) != -1 && (flags & EXT4_CASEFOLD_FL))
-    {
-        sens = FALSE;
-    }
-    else if (fstatfs( fd, &stfs ) == 0 &&                          /* CIOPFS is case insensitive.  Instead of */
-             stfs.f_type == 0x65735546 /* FUSE_SUPER_MAGIC */ &&   /* parsing mtab to discover if the FUSE FS */
-             fstatat( fd, ".ciopfs", &st, AT_NO_AUTOMOUNT ) == 0)  /* is CIOPFS, look for .ciopfs in the dir. */
-    {
-        sens = FALSE;
-    }
-
+    if ((fd = openat( root_fd, dir, O_RDONLY | O_NONBLOCK )) == -1) return TRUE;
+    sens = is_fd_case_sensitive( fd );
     close( fd );
     return sens;
 #else
@@ -3030,19 +3031,25 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     is_name_8_dot_3 = check_alias;
 #endif
 
-    if (!is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name )) goto not_found;
-
-    /* now look for it through the directory */
-
 #ifdef VFAT_IOCTL_READDIR_BOTH
+    /* Keep the directory open for the scan after checking case sensitivity. */
+    if ((fd = openat( root_fd, unix_name, O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC )) == -1)
+        return errno_to_status( errno );
+    if (!is_name_8_dot_3 && !is_fd_case_sensitive( fd ))
+    {
+        close( fd );
+        goto not_found;
+    }
+
     if (is_name_8_dot_3)
     {
-        int fd = openat( root_fd, unix_name, O_RDONLY | O_DIRECTORY );
-        if (fd != -1)
-        {
-            KERNEL_DIRENT kde[2];
+        KERNEL_DIRENT kde[2];
+        int res = ioctl( fd, VFAT_IOCTL_READDIR_BOTH, (long)kde );
 
-            if (ioctl( fd, VFAT_IOCTL_READDIR_BOTH, (long)kde ) != -1)
+        /* ENOTTY leaves the directory position untouched on non-VFAT filesystems. */
+        if (res != -1 || errno != ENOTTY)
+        {
+            if (res != -1)
             {
                 unix_name[pos - 1] = '/';
                 while (kde[0].d_reclen)
@@ -3077,12 +3084,14 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
                 unix_name[pos - 1] = 0;
             }
             close( fd );
+            if ((fd = openat( root_fd, unix_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1)
+                return errno_to_status( errno );
         }
-        /* fall through to normal handling */
     }
-#endif /* VFAT_IOCTL_READDIR_BOTH */
-
+#else
+    if (!is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name )) goto not_found;
     if ((fd = openat( root_fd, unix_name, O_RDONLY )) == -1) return errno_to_status( errno );
+#endif
     if (!(dir = fdopendir( fd )))
     {
         close( fd );

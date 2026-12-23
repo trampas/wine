@@ -4841,6 +4841,8 @@ static void test_query_volume_information_file(void)
 static void test_nested_lookup(void)
 {
     WCHAR temp[MAX_PATH], root[MAX_PATH], parent[MAX_PATH], path[MAX_PATH];
+    WCHAR other[MAX_PATH], renamed[MAX_PATH];
+    unsigned int i;
     DWORD attrs;
     BOOL ret;
 
@@ -4872,6 +4874,34 @@ static void test_nested_lookup(void)
     ok( ret, "RemoveDirectory failed %lu\n", GetLastError() );
     attrs = GetFileAttributesW( path );
     ok( attrs == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND,
+        "unexpected attributes %#lx, error %lu\n", attrs, GetLastError() );
+
+    /* Alternate missing components at different depths, then rename a directory
+     * into the missing path using different case. */
+    swprintf( other, ARRAY_SIZE(other), L"%ls\\Missing Folder\\Child", root );
+    swprintf( path, ARRAY_SIZE(path), L"%ls\\Long Folder Name\\Child", parent );
+    for (i = 0; i < 4; i++)
+    {
+        attrs = GetFileAttributesW( other );
+        ok( attrs == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_PATH_NOT_FOUND,
+            "unexpected attributes %#lx, error %lu\n", attrs, GetLastError() );
+        attrs = GetFileAttributesW( path );
+        ok( attrs == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_PATH_NOT_FOUND,
+            "unexpected attributes %#lx, error %lu\n", attrs, GetLastError() );
+    }
+    swprintf( other, ARRAY_SIZE(other), L"%ls\\Staging", parent );
+    swprintf( renamed, ARRAY_SIZE(renamed), L"%ls\\long FOLDER name", parent );
+    ret = CreateDirectoryW( other, NULL );
+    ok( ret, "CreateDirectory failed %lu\n", GetLastError() );
+    ret = MoveFileW( other, renamed );
+    ok( ret, "MoveFile failed %lu\n", GetLastError() );
+    attrs = GetFileAttributesW( path );
+    ok( attrs == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND,
+        "unexpected attributes %#lx, error %lu\n", attrs, GetLastError() );
+    ret = RemoveDirectoryW( renamed );
+    ok( ret, "RemoveDirectory failed %lu\n", GetLastError() );
+    attrs = GetFileAttributesW( path );
+    ok( attrs == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_PATH_NOT_FOUND,
         "unexpected attributes %#lx, error %lu\n", attrs, GetLastError() );
     RemoveDirectoryW( parent );
     RemoveDirectoryW( root );
