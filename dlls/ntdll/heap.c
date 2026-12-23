@@ -1772,6 +1772,7 @@ struct DECLSPEC_ALIGN(BLOCK_ALIGN) group
 
 #define GROUP_BLOCK_COUNT     (sizeof(((struct group *)0)->free_bits) * 8 - 1)
 #define GROUP_FLAG_FREE       (1u << GROUP_BLOCK_COUNT)
+#define GROUP_BUSY            ((struct group *)1)
 
 static inline UINT block_get_group_index( const struct block *block )
 {
@@ -1869,15 +1870,10 @@ static inline ULONG heap_current_thread_affinity(void)
     return affinity;
 }
 
-/* acquire a group from the bin, thread takes ownership of a shared group or allocates a new one */
+/* Fall back to the shared list when the affinity slot is empty or busy. */
 static struct group *heap_acquire_bin_group( struct heap *heap, ULONG flags, SIZE_T block_size, struct bin *bin )
 {
-    ULONG affinity = NtCurrentTeb()->HeapVirtualAffinity;
-    struct group *group;
     SLIST_ENTRY *entry;
-
-    if ((group = InterlockedExchangePointer( (void *)bin_get_affinity_group( bin, affinity ), NULL )))
-        return group;
 
     if ((entry = RtlInterlockedPopEntrySList( &bin->groups )))
         return CONTAINING_RECORD( entry, struct group, entry );
@@ -1909,14 +1905,23 @@ static NTSTATUS heap_release_bin_group( struct heap *heap, ULONG flags, struct b
 static struct block *find_free_bin_block( struct heap *heap, ULONG flags, SIZE_T block_size, struct bin *bin )
 {
     ULONG affinity = heap_current_thread_affinity();
+    struct group **slot = bin_get_affinity_group( bin, affinity );
     ULONG bits, remaining, index;
     struct block *block;
     struct group *group;
 
-    /* acquire a group, the thread will own it and no other thread can clear free bits.
-     * some other thread might still set the free bits if they are freeing blocks.
-     */
-    if (!(group = heap_acquire_bin_group( heap, flags, block_size, bin ))) return NULL;
+    /* Reserve the slot so we can return the group with a release store.
+     * A thread sharing our affinity can use the shared list without waiting. */
+    group = InterlockedExchangePointer( (void *)slot, GROUP_BUSY );
+    if (!group || group == GROUP_BUSY)
+    {
+        if (group == GROUP_BUSY) slot = NULL;
+        if (!(group = heap_acquire_bin_group( heap, flags, block_size, bin )))
+        {
+            if (slot) WritePointerRelease( (void *)slot, NULL );
+            return NULL;
+        }
+    }
     group->affinity = affinity;
 
     /* Only the owner can clear bits. Claim the lowest free block and mark a
@@ -1931,12 +1936,9 @@ static struct block *find_free_bin_block( struct heap *heap, ULONG flags, SIZE_T
     BitScanForward( &index, bits );
     block = group_get_block( group, block_size, index );
 
-    if (remaining)
-    {
-        /* if GROUP_FLAG_FREE isn't set, thread is responsible for putting it back into group list. */
-        if ((group = InterlockedExchangePointer( (void *)bin_get_affinity_group( bin, affinity ), group )))
-            RtlInterlockedPushEntrySList( &bin->groups, &group->entry );
-    }
+    /* Only the owner may replace GROUP_BUSY, including during thread detach. */
+    if (slot) WritePointerRelease( (void *)slot, remaining ? group : NULL );
+    else if (remaining) RtlInterlockedPushEntrySList( &bin->groups, &group->entry );
 
     return block;
 }
@@ -2035,8 +2037,10 @@ static void heap_thread_detach_bin_groups( struct heap *heap )
     for (i = 0; i < BLOCK_SIZE_BIN_COUNT; ++i)
     {
         struct bin *bin = heap->bins + i;
-        struct group *group;
-        if (!(group = InterlockedExchangePointer( (void *)bin_get_affinity_group( bin, affinity ), NULL ))) continue;
+        struct group **slot = bin_get_affinity_group( bin, affinity );
+        struct group *group = ReadPointerAcquire( (void *)slot );
+        if (!group || group == GROUP_BUSY) continue;
+        if (InterlockedCompareExchangePointer( (void *)slot, NULL, group ) != group) continue;
         RtlInterlockedPushEntrySList( &bin->groups, &group->entry );
     }
 }

@@ -3961,6 +3961,73 @@ done:
     ok( HeapDestroy( data.heap ), "HeapDestroy failed.\n" );
 }
 
+struct heap_workers
+{
+    HANDLE heap, start;
+};
+
+static DWORD WINAPI allocate_small_blocks( void *arg )
+{
+    const struct heap_workers *workers = arg;
+    DWORD *blocks[64], id = GetCurrentThreadId();
+    unsigned int i, round;
+
+    if (WaitForSingleObject( workers->start, INFINITE ) != WAIT_OBJECT_0) return 1;
+    for (round = 0; round < 64; ++round)
+    {
+        for (i = 0; i < ARRAY_SIZE(blocks); ++i)
+        {
+            if (!(blocks[i] = HeapAlloc( workers->heap, 0, 24 ))) return 2;
+            blocks[i][0] = id;
+            blocks[i][5] = round * ARRAY_SIZE(blocks) + i;
+        }
+        for (i = 0; i < ARRAY_SIZE(blocks); ++i)
+        {
+            if (blocks[i][0] != id || blocks[i][5] != round * ARRAY_SIZE(blocks) + i) return 3;
+            if (!HeapFree( workers->heap, 0, blocks[i] )) return 4;
+        }
+    }
+    return 0;
+}
+
+static void test_heap_shared_bins(void)
+{
+    struct heap_workers workers;
+    HANDLE threads[40];
+    unsigned int count;
+    DWORD code;
+
+    workers.heap = HeapCreate( 0, 0, 0 );
+    ok( !!workers.heap, "HeapCreate failed.\n" );
+    if (!workers.heap) return;
+    workers.start = CreateEventW( NULL, TRUE, FALSE, NULL );
+    ok( !!workers.start, "CreateEvent failed.\n" );
+    if (workers.start)
+    {
+        /* Use more threads than LFH affinity slots. Some workers will
+         * exit while others are still allocating from the same bin. */
+        for (count = 0; count < ARRAY_SIZE(threads); ++count)
+        {
+            threads[count] = CreateThread( NULL, 0, allocate_small_blocks, &workers, 0, NULL );
+            ok( !!threads[count], "Failed to start worker %u.\n", count );
+            if (!threads[count]) break;
+        }
+        SetEvent( workers.start );
+        while (count)
+        {
+            HANDLE thread = threads[--count];
+            WaitForSingleObject( thread, INFINITE );
+            code = ~0u;
+            GetExitCodeThread( thread, &code );
+            ok( !code, "Worker %u failed with code %lu.\n", count, code );
+            CloseHandle( thread );
+        }
+        CloseHandle( workers.start );
+        ok( HeapValidate( workers.heap, 0, NULL ), "Invalid heap after concurrent allocations.\n" );
+    }
+    ok( HeapDestroy( workers.heap ), "HeapDestroy failed.\n" );
+}
+
 START_TEST(heap)
 {
     int argc;
@@ -3978,6 +4045,7 @@ START_TEST(heap)
     test_HeapCreate();
     test_heap_reuse();
     test_heap_concurrent_free();
+    test_heap_shared_bins();
     test_GlobalAlloc();
     test_LocalAlloc();
 
