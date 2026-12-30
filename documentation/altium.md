@@ -13,7 +13,7 @@ On Ubuntu or Debian, download the Altium Designer installer from your
 [Altium account](https://www.altium.com/products/downloads), then run:
 
 ```sh
-curl -fLO https://raw.githubusercontent.com/trampas/wine/altium-12.0/tools/altium/install.sh
+curl -fLO https://raw.githubusercontent.com/trampas/wine/master/tools/altium/install.sh
 bash install.sh ~/Downloads/YOUR-ALTIUM-INSTALLER.exe
 ```
 
@@ -61,7 +61,7 @@ sudo apt install git build-essential flex bison gcc-mingw-w64-x86-64 gcc-mingw-w
 Then build:
 
 ```sh
-git clone --single-branch --branch altium-12.0 https://github.com/trampas/wine.git
+git clone --single-branch --branch master https://github.com/trampas/wine.git
 cd wine
 mkdir build && cd build
 ../configure --enable-archs=i386,x86_64
@@ -141,7 +141,7 @@ launch to see which one is involved.
 ## What this fork fixes
 
 These are the changes most relevant to Altium. Use
-`git log origin/altium-12.0 --author=Trampas` in a full clone for the list.
+`git log origin/master --author=Trampas` in a full clone for the list.
 
 | Area | Problem in unpatched Wine | Fix |
 | --- | --- | --- |

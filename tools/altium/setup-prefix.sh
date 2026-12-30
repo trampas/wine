@@ -57,6 +57,17 @@ sys32=$WINEPREFIX/drive_c/windows/syswow64
 fonts=$WINEPREFIX/drive_c/windows/Fonts
 [[ -d $sys32 ]] || die "no syswow64 directory, build Wine with --enable-archs=i386,x86_64"
 
+# Prefix creation installs Mono but can leave out Gecko, which Altium's HTML reports need.
+if [[ ! -d $sys64/gecko/$GECKO_VERSION/wine_gecko || ! -d $sys32/gecko/$GECKO_VERSION/wine_gecko ]]; then
+    step "Installing Wine Gecko"
+    for arch in x86_64 x86; do
+        "$WINE" msiexec /i "Z:$cache/wine-gecko-$GECKO_VERSION-$arch.msi" /qn
+    done
+    "$WINESERVER" -w
+    [[ -d $sys64/gecko/$GECKO_VERSION/wine_gecko && -d $sys32/gecko/$GECKO_VERSION/wine_gecko ]] ||
+        die "Wine Gecko was not installed"
+fi
+
 step "Installing fonts and Microsoft runtimes with winetricks"
 "$WINETRICKS" -q corefonts tahoma micross calibri cambria candara consolas \
     constantia corbel lucida vcrun2022 gdiplus d3dcompiler_47 riched20

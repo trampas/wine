@@ -25,7 +25,7 @@
 set -euo pipefail
 
 REPO=${ALTIUM_WINE_REPO:-https://github.com/trampas/wine.git}
-BRANCH=${ALTIUM_WINE_BRANCH:-altium-12.0}
+BRANCH=${ALTIUM_WINE_BRANCH:-master}
 ALTIUM_HOME=${ALTIUM_HOME:-$HOME/altium-linux}
 DOWNLOAD_PAGE=https://www.altium.com/products/downloads
 
