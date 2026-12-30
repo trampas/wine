@@ -36,6 +36,21 @@ hints. The legacy variable `WINE_ALTIUM_MODAL_OWNER=0` disables inference
 for troubleshooting. No setting is needed to enable it. Explicit topmost
 requests and the Xwayland focus model are unchanged.
 
+Only managed windows that are mapped in X can become an inferred owner.
+Win32 also reports empty windows and layered windows without attributes
+as visible. A disabled one used to make the choice ambiguous, which left
+the dialog attached to the 1x1 helper and below the document.
+
+Mutter unmanages a mapped dialog when its owner changes and either owner
+attaches modal dialogs (`attach-modal-dialogs`, enabled in Ubuntu). It
+does not manage a frameless window again. Wine withdraws and maps the
+dialog to change its owner, and keeps an inferred owner that is enabled
+again until the dialog closes.
+
+When the window manager activates a disabled window, Wine redirects the
+focus to the active dialog and also raises it. This covers dialogs whose
+owner cannot be inferred.
+
 A quick minimize and restore can remove WM_STATE before Wine reads a
 queued property change. Wine ignores the failed read and processes the
 deletion event so a pending restore is preserved.
@@ -61,7 +76,15 @@ tools/test-xvfb bash "$dir/nested.sh" "$work/nested.exe"
 bash "$dir/run.sh"
 ```
 
-The second script invokes tools/test-xvfb internally. The extended test
+mutter.sh runs a private headless GNOME Shell. It takes the value of
+attach-modal-dialogs as an optional second argument, true by default.
+
+```sh
+x86_64-w64-mingw32-gcc -Wall -Wextra -O2 "$dir/mutter.c" -o "$work/mutter.exe"
+tools/test-xvfb bash "$dir/mutter.sh" "$work/mutter.exe"
+```
+
+run.sh invokes tools/test-xvfb internally. The extended test
 checks native owners, modal hints, transient relationships, stacking after
 document activation, placement on a monitor and removal of stale hints.
-Xvfb cannot confirm the behavior of a live Mutter/Xwayland session.
+The Openbox and Fluxbox tests cannot confirm the behavior of Mutter.
