@@ -680,6 +680,7 @@ static void handle_wm_protocols( HWND hwnd, XClientMessageEvent *event )
 {
     Atom protocol = (Atom)event->data.l[0];
     Time event_time = (Time)event->data.l[1];
+    Window window;
 
     if (!protocol) return;
 
@@ -777,7 +778,14 @@ static void handle_wm_protocols( HWND hwnd, XClientMessageEvent *event )
         if (hwnd) hwnd = NtUserGetAncestor( hwnd, GA_ROOT );
         if (!hwnd) hwnd = get_active_window();
         if (!hwnd) hwnd = last_focus;
-        if (hwnd && can_activate_window(hwnd)) set_focus( event->display, hwnd, event_time );
+        if (hwnd && can_activate_window(hwnd))
+        {
+            /* The window manager has raised the disabled window that it tried to
+             * activate. Raise the window which gets the focus instead, as it
+             * may not be a transient of the disabled one. */
+            if ((window = X11DRV_get_whole_window( hwnd ))) XRaiseWindow( event->display, window );
+            set_focus( event->display, hwnd, event_time );
+        }
     }
     else if (protocol == x11drv_atom(_NET_WM_PING))
     {

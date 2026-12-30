@@ -1112,14 +1112,35 @@ static void window_set_net_wm_icon( struct x11drv_win_data *data, const void *ic
 /* Delphi maps its zero-sized application window as a 1x1 X window.
  * It is a real Win32 owner, but stacking above it does not keep a modal
  * dialog above the disabled document. Preserve ordinary tool owners. */
+static BOOL is_empty_window( HWND hwnd )
+{
+    RECT rect;
+
+    return NtUserGetWindowRect( hwnd, &rect, NtUserGetDpiForWindow( hwnd ) ) && IsRectEmpty( &rect );
+}
+
 static BOOL is_empty_modal_helper( HWND hwnd )
 {
     const DWORD mask = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-    RECT rect;
 
     if ((NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & mask) != mask) return FALSE;
     if (!(NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_DISABLED)) return FALSE;
-    return NtUserGetWindowRect( hwnd, &rect, NtUserGetDpiForWindow( hwnd ) ) && IsRectEmpty( &rect );
+    return is_empty_window( hwnd );
+}
+
+/* Only a window that the window manager knows about can anchor a transient.
+ * Empty windows and layered windows without attributes are visible for Win32
+ * but have no mapped X window. */
+static BOOL is_wm_anchor( HWND hwnd )
+{
+    struct x11drv_win_data *data;
+    BOOL ret;
+
+    if (!(data = get_win_data( hwnd ))) return FALSE;
+    ret = data->whole_window && data->managed && !data->embedded &&
+          (data->desired_state.wm_state != WithdrawnState || data->wm_owner_iconic);
+    release_win_data( data );
+    return ret;
 }
 
 static BOOL is_wm_owner( HWND owner, HWND hwnd )
@@ -1166,7 +1187,7 @@ static HWND get_wm_owner( struct x11drv_win_data *data, DWORD style, DWORD ex_st
         root = NtUserGetAncestor( owner, GA_ROOT );
         if (!root) break;
         if (NtUserIsWindowVisible( root ) && X11DRV_get_whole_window( root ) &&
-            ((ex_style & WS_EX_NOACTIVATE) || !is_empty_modal_helper( root )))
+            ((ex_style & WS_EX_NOACTIVATE) || !is_empty_window( root )))
             return root;
         owner = NtUserGetWindowRelative( root, GW_OWNER );
     }
@@ -1208,7 +1229,7 @@ static HWND get_wm_owner( struct x11drv_win_data *data, DWORD style, DWORD ex_st
             if (!original && is_empty_modal_helper( list[i] )) helper = TRUE;
             continue;
         }
-        if (!X11DRV_get_whole_window( list[i] )) continue;
+        if (!is_wm_anchor( list[i] )) continue;
         if (is_wm_owner( hwnd, list[i] )) continue;
         /* Several disabled ancestors of the same modal are unambiguous.
          * Keep the innermost one regardless of enumeration order. */
@@ -2045,6 +2066,41 @@ static void window_request_desired_state( struct x11drv_win_data *data )
     window_set_config( data, data->desired_state.rect, FALSE );
 }
 
+/* The owner is usually enabled right before the dialog is closed. Keep the
+ * inferred anchor until then instead of going back to an unusable helper. */
+static HWND keep_wm_owner( struct x11drv_win_data *data, HWND owner )
+{
+    if (!owner || !data->wm_owner || owner == data->wm_owner) return owner;
+    if (NtUserIsWindowVisible( owner ) && !is_empty_window( owner )) return owner;
+    if (is_empty_window( data->wm_owner ) || !is_wm_anchor( data->wm_owner )) return owner;
+    return data->wm_owner;
+}
+
+/* Mutter unmanages a mapped window when the owner of an attached modal dialog
+ * changes, and doesn't manage it again if it has no frame. Map the window again
+ * to change its owner, this updates all of the window manager hints. */
+static void remap_window( struct x11drv_win_data *data )
+{
+    BOOL activate = data->hwnd == NtUserGetForegroundWindow();
+
+    TRACE( "window %p/%lx owner changed, remapping\n", data->hwnd, data->whole_window );
+    window_set_wm_state( data, WithdrawnState, FALSE );
+    window_set_wm_state( data, NormalState, activate );
+}
+
+static void update_wm_owner( struct x11drv_win_data *data )
+{
+    DWORD style, ex_style;
+
+    if (!data->wm_owner_changed || data->wm_state_serial) return;
+    data->wm_owner_changed = 0;
+    if (!data->managed || data->embedded || data->current_state.wm_state != NormalState ||
+        data->desired_state.wm_state != NormalState) return;
+    style = NtUserGetWindowLongW( data->hwnd, GWL_STYLE );
+    ex_style = NtUserGetWindowLongW( data->hwnd, GWL_EXSTYLE );
+    if (keep_wm_owner( data, get_wm_owner( data, style, ex_style, NULL ) ) != data->wm_owner) remap_window( data );
+}
+
 void window_wm_state_notify( struct x11drv_win_data *data, unsigned long serial, UINT value, Time time )
 {
     UINT *desired = &data->desired_state.wm_state, *pending = &data->pending_state.wm_state, *current = &data->current_state.wm_state;
@@ -2066,6 +2122,7 @@ void window_wm_state_notify( struct x11drv_win_data *data, unsigned long serial,
 
     /* send any pending changes from the desired state */
     window_request_desired_state( data );
+    update_wm_owner( data );
     if (was_iconic != (data->current_state.wm_state == IconicState))
         sync_wm_owned_windows( data, data->current_state.wm_state == IconicState );
 
@@ -2804,7 +2861,18 @@ static void refresh_modal_windows( struct x11drv_win_data *changed )
         ex_style = NtUserGetWindowLongW( data->hwnd, GWL_EXSTYLE );
         if (!data->wm_owner && !(ex_style & WS_EX_APPWINDOW)) continue;
         owner = get_wm_owner( data, style, ex_style, list );
-        if (owner != data->wm_owner) set_style_hints( data, style, ex_style, owner );
+        owner = keep_wm_owner( data, owner );
+        if (owner != data->wm_owner)
+        {
+            if (data->managed)
+            {
+                /* if a WM_STATE update is pending, wait for it to complete */
+                if (data->wm_state_serial) data->wm_owner_changed = 1;
+                else remap_window( data );
+                continue;
+            }
+            set_style_hints( data, style, ex_style, owner );
+        }
         else if (owner != changed->hwnd) continue;
         update_net_wm_states( data );
     }

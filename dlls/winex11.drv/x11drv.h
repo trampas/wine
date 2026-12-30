@@ -670,6 +670,7 @@ struct x11drv_win_data
     HWND        hwnd;           /* hwnd that this private data belongs to */
     HWND        wm_owner;       /* visible modal owner used for window manager hints */
     BOOL        wm_owner_iconic; /* inferred window-manager owner is minimized */
+    BOOL        wm_owner_changed; /* owner changed while a WM_STATE update was pending */
     Window      whole_window;   /* X window for the complete window */
     Window      client_window;  /* X window for the client area */
     struct window_rects rects;  /* window rects in monitor DPI, relative to parent client area */
