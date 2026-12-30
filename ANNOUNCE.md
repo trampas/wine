@@ -1,13 +1,9 @@
-The Wine development release 11.9 is now available.
+The Wine development release 12.0-rc3 is now available.
 
 What's new in this release:
-  - Bundled SQLite library.
-  - Initial support for system threads.
-  - Thread suspension in emulated code on ARM64.
-  - More VBScript compatibility improvements.
-  - Various bug fixes.
+  - Bug fixes only, we are in code freeze.
 
-The source is available at <https://dl.winehq.org/wine/source/11.x/wine-11.9.tar.xz>
+The source is available at <https://dl.winehq.org/wine/source/12.0/wine-12.0-rc3.tar.xz>
 
 Binary packages for various distributions will be available
 from the respective [download sites][1].
@@ -19,292 +15,174 @@ See the file [AUTHORS][3] for the complete list.
 
 [1]: https://gitlab.winehq.org/wine/wine/-/wikis/Download
 [2]: https://gitlab.winehq.org/wine/wine/-/wikis/Documentation
-[3]: https://gitlab.winehq.org/wine/wine/-/raw/wine-11.9/AUTHORS
+[3]: https://gitlab.winehq.org/wine/wine/-/raw/wine-12.0-rc3/AUTHORS
 
 ----------------------------------------------------------------
 
-### Bugs fixed in 11.9 (total 24):
+### Bugs fixed in 12.0-rc3 (total 50):
 
- - #36484  Lotus Notes 8.x installer aborts with SAX parser exception (line breaks not preserved)
- - #53317  Logos 9: Crash When Indexing: Invalid String Format
- - #53551  Unable to run a hello world console program: unhandled page fault
- - #53637  WinSCP UI rendering issue
- - #53877  vbscript compile_assignment assertion when assigning multidimensional array by indices
- - #54177  vbscript fails to compile sub call when argument expression contains multiplication
- - #56281  vbscript: String number converted to ascii value instead of parsed value
- - #57852  rebase (tool from the Windows SDK) crashes on unimplemented function imagehlp.dll.ReBaseImage64
- - #58125  Homesite 5.5 installer's progress bar misses its outline
- - #58925  GOM Player: UI elements not responding to mouse clicks
- - #59011  Wargaming Game Center Window not appearing / invisible
- - #59028  Graphpad Prism 9: project (.pzfx) files cannot be saved if msxml6 is not installed
- - #59409  msvcrt: scanf scanset character ranges with high bytes (\x80-\xff) broken due to signed char comparison in scanf.h
- - #59425  GXSCC crashes when a valid MIDI file is dragged in its window
- - #59611  ExamDiff Pro Fileeditor blocks on end of file
- - #59672  winhttp: DOAXVV fails with error 9003 at title screen
- - #59689  SEC_WINNT_AUTH_IDENTITY_EX support in AcquireCredentialsHandle
- - #59690  Both Command & Conquer 3 and Command & Conquer Red Alert 3 show the same kind of error
- - #59708  d3d9: missing MSVC vtable byte-pattern
- - #59718  d2d1: Three correctness issues in arc Bezier-approximation code (d2d_arc_to_bezier, d2d_figure_add_arc, d2d_arc_transform)
- - #59722  RemoveDirectoryW fails with ERROR_SHARING_VIOLATION after subprocess exit
- - #59729  Volumes do not report FILE_SUPPORTS_OPEN_BY_FILE_ID
- - #59743  regression: Wine crashes / segmentation fault's when starting Photoshop CS 2
- - #59746  SteelSeries GG 110.0 crashes on startup in .NET System.Security.Cryptography.X509Certificates.CertificateRequest..ctor
+ - #10845  Application Menu doesn't work in Propellerhead Reason
+ - #15949  MSYS does not integrate with MinGW install correctly
+ - #16968  environment variables not passed across to commands that are run with popen
+ - #17124  MSYS 1.0 installer doesn't create console window for interactive postinstall batch file
+ - #32449  Quantum GIS Lisboa 1.8.x fails to run (broken 'for' loop processing causes .bat files for setting up Python environment not run)
+ - #33711  GetModuleFileNameA returns "UNC\server\share\application.exe"
+ - #35424  tinycc/tcc fails its libtest/abitest
+ - #47454  wrong "appearance" of linux ext4 symlink under wine environment - regression
+ - #48967  KDE task bar no longer pops up and dialog ok button cannot be selected due to no window containment
+ - #49979  EasyCash&Tax Ribbon menu (VS2008 Feature Pack) no longer reacts to mouse clicks on submenu items
+ - #50553  SetEnvironmentVariableW function sets last error on deleting non-existent variable
+ - #50999  Adobe Creative Cloud can't be installed
+ - #52015  Final Fantasy XIV crashes on game startup on wine-6.21
+ - #54975  win32u:win32u exits prematurely, leaves child process behind, interferes with windows.globalization:globalization
+ - #57547  All HIDRAW devices stop working after pressing extra button on Logitech G903 mouse
+ - #57591  Chessbase 17 title bar top is not drawn
+ - #57676  Dn-FamiTracker 0.5.1.1: most of instrument editor is blank
+ - #57837  game controller unusable
+ - #57927  Sony Vegas 13 no longer starts
+ - #58076  app window flickers with wine 10.5
+ - #58931  d3dx9_*:surface tests read beyond buffer in copy_pixels (ASan)
+ - #59237  EGS game (NSFW) not displaying properly (vertical offset when windowed, blank screen when full screen)
+ - #59461  Transformers Fall of Cybertron: Regression in WINE causes multiplayer to never load.
+ - #59513  winegstreamer fails to link with gstreamer < 1.18
+ - #59521  Ubisoft Connect shows a dark window after launching
+ - #59915  Two unwind testcases fail on x86_64, with Wine built in MSVC mode
+ - #60001  LMMS 1.2.2 SF2 soundfonts do not work in Wine 11.13
+ - #60035  InfoCentral 7 freezes after a few operations - solved
+ - #60086  Alt+Tab doesn't work in Guild Wars 1
+ - #60418  Euro Truck Simulator 2 and American Truck Simulator fail to initialize their native OpenGL renderer when Wine uses the EGL backend through XWayland
+ - #60557  Ubisoft Connect starts with a blank window on X11
+ - #60563  Kerberos (Negotiate) login to MS SQL Server fails since out-of-process lsass: second InitializeSecurityContext gets empty input token
+ - #60583  Cumulus 1.9.4: opening Graphs causes invalid FP operation in GdipWidenPath (11.20 regression)
+ - #60850  Hemekonomi: Crash on start with new wow64
+ - #60884  Homeworld Remastered Collection launcher is black or invisible after c9afae1540f7
+ - #60886  Mad Max: main menu items are missing
+ - #60892  ntdll: a PAGE_GUARD page that begins exactly at the thread's StackBase is handled as stack growth (no STATUS_GUARD_PAGE_VIOLATION, StackLimit changes)
+ - #60895  e-Racer: keyboard menu navigation and activation are broken with the Wayland driver
+ - #60911  WM_NCHITTEST sent from inside CreateWindowEx() (owner hint lookup in apply_window_pos) breaks WinForms apps, e.g. IDEC WindLDR
+ - #60926  Deus Ex: Human Revolution Director’s Cut crashes during video playback with the WineD3D Vulkan renderer
+ - #60934  IWICFormatConverter does not support GUID_WICPixelFormat8bppAlpha (The Settlers 4: History Edition with S4HD-Patch)
+ - #60937  comctl32_v6: SysLink control hangs at 100% CPU in SYSLINK_Render (regression, likely 1e3979fd3c)
+ - #60952  Sinking Island: Mouse cursor doesn't move on the opening screen with the X11 driver
+ - #60966  winhttp: WinHttpReceiveResponse times out after 21 s although the receive timeout is infinite
+ - #60992  No Wine windows appear in 8-bit Xephyr since Wine 11.17
+ - #60999  iphlpapi: GetAdaptersInfo() entries are 648 bytes apart in 32-bit code since Wine 11.19 (640 on Windows)
+ - #61012  cmd.exe: current directory not restored after a called batch that pushd's without popd (regression in 11.23)
+ - #61025  setProperty("SelectionNamespaces") does not handle VT_BSTR|VT_BYREF
+ - #61027  Distorted menu in Lazarus
+ - #61031  Steam client briefly displays a black window and starts minimized under XWayland with EmulateModeset disabled (X_CopyArea BadMatch errors present)
 
-### Changes since 11.8:
+### Changes since 12.0-rc2:
 ```
-Alexandre Julliard (36):
-      ntdll: Add a helper function to create a thread on the server side.
-      ntdll: Add a helper function to create a thread with pthread.
-      ntdll: Move single-step handling to the SIGTRAP handler.
-      ntdll: Don't allow getting/setting the context for threads without a TEB.
-      ntdll: Don't try to return from syscall for threads without a TEB.
-      ntdll: Handle signals in thread without a TEB.
-      ntdll: Don't raise an exception for threads without a TEB.
-      ntdll: Support last error functions in threads without a TEB.
-      ntdll: Pass the thread data explicitly in a few more functions.
-      ntdll: Store the initial suspend flag in the thread data.
-      ntdll: Move all the thread initialization into server_init_thread().
-      ntdll: Export PsCreateSystemThread.
-      server: Add support for system threads.
-      server: Don't return system threads in enumerations.
-      server: Don't allow accessing the context of system threads.
-      server: Don't send debug events for system threads.
-      server: Fix crash on invalid thread handle.
-      ntdll: Return explicit load order when checking version heuristics.
-      ntdll: Add builtin heuristics for Twain dll.
-      winemac: Use pthread instead of the TEB to access per-thread data.
-      winex11: Use pthread instead of the TEB to access per-thread data.
-      ntdll: Always get the 64-bit TEB from the 32-bit one.
-      ntdll: Pass the thread data to get_cpu_area().
-      ntdll: Add a helper function to initialize a CLIENT_ID structure.
-      winealsa.drv: Move zero_bits initialization to the wow64 attach callback.
-      winecoreaudio.drv: Move zero_bits initialization to the wow64 attach callback.
-      wineoss.drv: Move zero_bits initialization to the wow64 attach callback.
-      winepulse.drv: Move zero_bits initialization to the wow64 attach callback.
-      kernel32/tests: Adapt sort order test for Japanese and Korean.
-      kernel32/tests: Remove a sorting test that depends on Windows version.
-      kernel32/tests: Fix some geo name tests on latest Windows.
-      kernelbase: Don't store invalid geo names in the registry.
-      kernelbase: Implement GetGeoInfo(GEO_NAME).
-      kernelbase: Implement GetGeoInfo(GEO_RFC1766).
-      kernelbase: Implement GetGeoInfo(GEO_LCID).
-      kernelbase: Partially implement GetGeoInfo(GEO_FRIENDLYNAME).
+Alexandre Julliard (6):
+      include: Avoid time_t type in IP_ADAPTER_INFO.
+      ntdll: Fix boundary conditions in is_inside_thread_stack().
+      wow64: Set 32-bit segment registers before calling 32-bit callbacks.
+      ntdll: Allow setting DS and ES in the wow64 context.
+      wow64cpu: Set DS and ES when potentially returning to 16-bit code.
+      configure: Check for gst_video_format_info_component for GStreamer.
 
-Alistair Leslie-Hughes (5):
-      propsys: Only trace Properties that cannot be found.
-      include: Add struct SHARDAPPIDINFOLINK.
-      include: Add JOB_STATUS_RESTART define.
-      include: Add define WC_NETADDRESS.
-      msado15: Correctly increase the cnt value.
+Alistair Leslie-Hughes (1):
+      localspl: Use correct pointer for JOB_INFO data.
 
-Aurimas Fišeras (1):
-      po: Update Lithuanian translation.
+Conor McCarthy (5):
+      winegstreamer/wm_reader: Free the format block in output_props_Release().
+      winegstreamer/wg_parser: Free the desired caps in free_stream().
+      winegstreamer/wg_parser: Free the desired caps before replacing them.
+      winegstreamer/wg_parser: Free the current caps before replacing them.
+      winegstreamer/wg_parser: Free the result caps in autoplug_query_cb().
 
-Bernhard Übelacker (4):
-      windows.ui.core.textinput/tests: Move Release below check_interface.
-      kernelbase: Run conhost.exe from c:\windows\system32 directory.
-      ntdll: Use debugstr_wn instead of debugstr_w in nt_to_unix_file_name.
-      winex11.drv: Use hwnd_drop instead of hwnd in x11drv_dnd_drop_event.
+Daniel Lehman (1):
+      cryptbase: Dynamically allocate random buffer using number of CPUs.
 
-Brendan McGrath (2):
-      mf: Remove periodic callback on clock shutdown.
-      mf: Call GetCorrelatedTime without critical section.
+Dmitry Timoshkov (10):
+      msv1_0: Use correct token buffer index in SpAcceptLsaModeContext().
+      lsass: Transfer complete array of SecBuffers in an RPC call.
+      secur32/tests: Use more than 1 security buffer in the tests.
+      windowscodecs: Add support for converting 32bppRGB to 32bppBGRA.
+      windowscodecs: Add support for WICPixelFormat8bppAlpha.
+      secur32/tests: Print correct information in traces.
+      secur32/tests: Use more than 1 security buffer in Negotiate tests.
+      secur32/tests: Add some NTLM tests for InitializeSecurityContext() with missing or empty input token buffer.
+      secur32/tests: Add some Negotiate tests for InitializeSecurityContext() with missing or empty input token buffer.
+      msv1_0: Ignore input if the token buffer is missing or empty.
 
-Brendan Shanks (3):
-      ntdll: Always synthesize ESR in SIGTRAP handler on ARM64 Linux.
-      ntdll/tests: Test unaligned access on ARM64.
-      ntdll: Add constants/helpers, and be more explicit when parsing the ARM64 ESR.
+Elizabeth Figura (2):
+      ntoskrnl: Free the IO_SECURITY_CONTEXT structure.
+      ntdll: Free the IOCTL_SCSI_PASS_THROUGH_DIRECT buffer.
 
-Conor McCarthy (12):
-      mf/tests: Test optional topology nodes.
-      mf/topology_loader: Resolve topologies by walking down from each source node.
-      mf/topology_loader: Try to insert optional nodes after resolving the surrounding branch.
-      mf/tests: Add asynchronous transform tests.
-      mf/session: Support asynchronous transforms.
-      mf/tests: Test for preroll support in the sample grabber.
-      mf/tests: Test preroll notification when the rate has not been set.
-      mf/session: Initialise the stored presentation rate.
-      mf/scheme_handler: Call PathCreateFromUrlW() for URL to path conversion.
-      mfplat/tests: Create the new file in the temp path in test_file_stream().
-      mfplat/tests: Test leading forward slashes and colons in filename URLs.
-      mfplat: Normalise URLs before passing to BeginCreateObject().
+Eric Pouech (4):
+      cmd/tests: Add tests about current directory environment variables.
+      cmd: Let %=c:% be correctly expanded.
+      cmd: Always set =c: env variables when changing directory.
+      dbghelp/dwarf: Fail against base address selection in debug_loc.
 
-Dan Ginovker (1):
-      d3d9: Add a fake d3d9 device vtbl initialization sequence.
+Hans Leidekker (1):
+      advapi32/tests: Fix a test failure on Windows.
 
-Dmitry Timoshkov (4):
-      wineboot: Run services.exe from c:\windows\system32 directory.
-      adsldp: Add support for ADS_OPTION_REFERRALS.
-      crypt32: Use case-insensitive comparison for registered OID names.
-      adsldp: Add support for ADS_SEARCHPREF_CHASE_REFERRALS.
+Jacek Caban (12):
+      ntdll/tests: Add a test for JumpTarget handling in __C_specific_handler.
+      ntdll/tests: Port __C_specific_handler to ARM64.
+      ntdll: Stop at the target __except record when unwinding in __C_specific_handler.
+      msvcrt: Stop at the target __except record when unwinding in __C_specific_handler.
+      ntdll/tests: Allow xtajit64se.dll and xtajitse.dll for XTA module names.
+      ntdll/tests: Use a separate process for process termination notification test.
+      ntdll/tests: Open version.dll with FILE_SHARE_READ.
+      ntdll/tests: Mark selector tests failing on ARM64 Wine as todo.
+      ntdll/tests: Remove todo_wine from a succeeding test.
+      ntdll/tests: Mark tests failing with FEX as todo_wine.
+      ntdll/tests: Port test_set_live_context to ARM64.
+      ntdll: Don't zero high FP registers when the server context doesn't include them.
 
-Esme Povirk (2):
-      win32u: Support OBJID_CLASSNAMEIDX in scrollbar controls.
-      wbemprox: Stub Win32_DiskDrive TotalHeads and Signature properties.
+Joel Holdsworth (1):
+      winex11: Check XInput2 availability before clearing clipping events.
 
-Francis De Brabandere (35):
-      vbscript/tests: Add coverage for BSTR vs numeric comparison.
-      vbscript/tests: Cover BSTR comparison with VT_BYREF and additional numeric VTs.
-      vbscript/tests: Cover BSTR comparison literal vs non-literal dispatch.
-      vbscript: Match native BSTR-vs-numeric and BSTR-vs-Boolean comparison.
-      vbscript/tests: Cover BSTR comparison with dispatch-only numeric VTs.
-      vbscript: Reject Automation types not supported in VBScript on compare.
-      vbscript/tests: Cover bare match.SubMatches(N) indexing.
-      vbscript: Implement DateValue and TimeValue functions.
-      vbscript/tests: Cover non-literal numeric vs whitespace-only and control-char BSTR.
-      vbscript: Treat all-whitespace and control-char BSTR as greater than numeric.
-      vbscript: Return subscript-out-of-range from UBound/LBound on uninitialized array.
-      vbscript: Return Null from Day/Month/Year/Hour/Minute/Second on Null operand.
-      vbscript: Handle Null operands in Left().
-      vbscript: Return the script class name from TypeName() on a class instance.
-      oleaut32: Fix Null handling in VarAnd.
-      oleaut32: Fix VT_CY Null handling in VarImp.
-      oleaut32: Fix VT_DATE Null handling in VarImp.
-      vbscript: Match native UI1 Imp Null behavior.
-      vbscript/tests: Add Null handling smoke tests for logical operators.
-      vbscript/tests: Cover Dim/Sub shadowing of host members.
-      vbscript: Coerce VT_EMPTY operands before Var* calls.
-      vbscript: Support assignment to chained array index expressions.
-      vbscript: Implement DateDiff built-in function.
-      vbscript/tests: Cover empty parens on properties, Dim variables, and arrays.
-      vbscript: Raise illegal-func-call on empty parens of class variant property.
-      vbscript: Delegate do_icall is_call branch to variant_call.
-      vbscript/tests: Cover top-level Const behavior.
-      vbscript/tests: Cover cross-parse name redefinition semantics.
-      vbscript: Match native cross-parse name redefinition rules.
-      vbscript: Implement IDispatch::GetTypeInfo for class instances via ICreateTypeLib2.
-      vbscript: Fix crash on fixed-size Dim array inside Execute called from a local scope.
-      vbscript/tests: Add tests for BSTR vs numeric/bool with neither side literal.
-      vbscript: Treat non-literal BSTR as greater than non-literal numeric/bool.
-      vbscript/tests: Add tests for &H8000 literal type.
-      vbscript: Parse &H8000 as Long(-32768) like native.
+Marc-Aurel Zent (3):
+      imm32: Return FALSE in ImeProcessKey for closed IME contexts.
+      server: Don't return an error when thread_get_inflight_mach_port() succeeds.
+      server: Verify the sender of incoming Mach messages with audit tokens.
 
-Georg Lehmann (1):
-      winevulkan: Update to VK spec version 1.4.350.
+Nikolay Sivov (9):
+      msxml3/tests: Add more setProperty() tests.
+      msxml3: Properly convert to VT_BSTR in setProperty(SelectionNamespaces).
+      msxml3/tests: Add some tests for srcText property.
+      msxml3/saxreader: Only capture error state on failure.
+      msxml3/saxreader: Add internal interface to return parsing error source text.
+      msxml3/parseerror: Duplicate error strings at the callee.
+      msxml3: Add a helper to parse and attach resulting tree.
+      msxml3: Propagate error source text to the DOM.
+      msxml3: Use error source text in parse error instances.
 
-Giang Nguyen (3):
-      d2d1: Fix coordinate in arc-to-bezier conversion for degenerate case.
-      d2d1: Fix arc center translation in arc-to-bezier conversion.
-      d2d1: Do not translate radius vectors in arc-to-bezier conversion.
+Paul Gofman (1):
+      wininet: Always set last error in InternetGetConnectedStateExW().
 
-Hans Leidekker (3):
-      winhttp: Don't buffer more than one chunk.
-      winhttp: Always queue async writes.
-      msv1_0: Handle SEC_WINNT_AUTH_IDENTITY_EX.
+Piotr Caban (2):
+      server: Avoid overflow in timeout_to_abstime.
+      nls: Fix az-Arab sortlocale.
 
-Ivan Ivlev (3):
-      winmm/tests: Use non-static struct to avoid clang compilation errors.
-      vccorlib140/tests: Use non-static objects to avoid clang compilation errors.
-      dmsynth/tests: Use macro instead of static function to avoid clang compilation errors.
+Rémi Bernon (8):
+      winex11: Use offscreen rendering for other process windows.
+      win32u: Use the FBO surface when format doesn't match default visual depth.
+      win32u: Use the toplevel window as owner hint for child windows.
+      winex11: Take the X11 input focus if the window is already foreground.
+      Revert "win32u: Use NtUserDrawMenuBarTemp to recompute menu bar height."
+      win32u: Actually use the framebuffer surface on visual mismatch.
+      winex11: Avoid a crash if keyboard layout variant is NULL.
+      server: Only wait for other thread with non-internal messages.
 
-Jacek Caban (25):
-      advapi32/tests: Remove unused variable.
-      kernel32/tests: Avoid unused variables.
-      server: Store the client page size in the process struct.
-      ntdll/tests: Avoid unused global variables in exception.c.
-      ntdll/tests: Avoid unused global variables in wow64.c.
-      ntdll/tests: Avoid unused global variables.
-      gitlab: Update to llvm-mingw 20260505.
-      msvcrt: Provide trunc in the import library.
-      keyboard.drv: Remove unused global variables.
-      mouse.drv: Remove unused global variable.
-      win87em: Remove unused global variables.
-      comctl32/tests: Avoid unused global variables.
-      localui/tests: Remove unused global variables.
-      secur32/tests: Directly use secur32 functions in main.c.
-      kerberos: Remove unused variable.
-      msv1_0: Remove unused variables.
-      kernel32/tests: Avoid unused global variables on 32-bit ARM target.
-      mountmgr.drv: Avoid unused global variable.
-      ntdll: Avoid unused global variables.
-      ntdll/tests: Avoid unused global variables in wow64.c.
-      ntoskrnl/tests: Remove unused variable.
-      windows.media.speech/tests: Remove unused variables.
-      ntdll: Add support for ARM64EC cooperative suspend.
-      ntdll: Use unwind_context values only if the caller is not EC in capture_context.
-      ntdll/tests: Add SuspendDoorbell tests.
+Vitaly Lipatov (7):
+      po: Fix Latin and Cyrillic letter mix-ups in the Russian translation.
+      po: Restore keyboard accelerators in the Russian translation.
+      wine.desktop: Update Russian translation.
+      po: Translate missing strings in the Russian translation.
+      po: Fix mistranslated strings in the Russian translation.
+      po: Unify terminology in the Russian translation.
+      po: Fix grammar and typos in the Russian translation.
 
-Joel Holdsworth (4):
-      ntdll/tests: Add test for FILE_SUPPORTS_OPEN_BY_FILE_ID in FileFsAttributeInformation.
-      ntdll: Report FILE_SUPPORTS_OPEN_BY_FILE_ID.
-      kernel32/tests: Add test for FILE_SUPPORTS_OPEN_BY_FILE_ID on volume handles.
-      mountmgr: Report FILE_SUPPORTS_OPEN_BY_FILE_ID.
+Yuxuan Shui (2):
+      windows.devices.bluetooth/tests: Prevent double deletion of str.
+      mf/tests: Fix use-after-free of sampler grabber callback.
 
-Jon Koops (2):
-      dsound/tests: Test primary buffer independence across IDirectSound objects.
-      dsound: Create independent devices for each DirectSoundCreate call.
-
-Luca Bacci (1):
-      msvcrt: Set errno in failure path.
-
-Matteo Bruni (3):
-      winmm: Fix voicecom IMMDevice leak in device enumeration.
-      winmm/tests: Add some DRVM_MAPPER_CONSOLEVOICECOM_GET tests.
-      winmm/tests: Check that the preferred device is always at index 0.
-
-Mykola Mykhno (2):
-      cmd: Update tests for parentheses in quoted parameter.
-      cmd: Remove parentheses from list of illegal characters for quote strip.
-
-Nikolay Sivov (7):
-      msxml3: Fix missing document output in save().
-      msxml3/tests: Add some tests for cloning textual nodes.
-      msxml3: Clone textual contents when cloning nodes.
-      msxml3: Handle baseName property for entity references.
-      msxml3/tests: Remove some refcount tests.
-      msxml3/tests: Add a basic test for replaceChild() on attributes.
-      msxml3/tests: Add some tests for selecting from detached nodes.
-
-Paul Gofman (16):
-      wininet/tests: Add a test for multiple server addresses.
-      wininet: Pass proxy server addr_str if present in open_http_connection().
-      wininet: Store server address related data in the new server_addr_t structure.
-      wininet: Enclose ipv6 address string in square brackets.
-      wininet: Introduce and use create_connect_socket().
-      wininet: Try to connect to multiple server addresses.
-      wininet: Do not force ipv4 addresses.
-      ws2_32/tests: Properly check for loopback address in test_gethostbyname().
-      ws2_32: Exclude not found and loopback addresses in get_local_ips() if others present.
-      win32u: Bump D3DKMT driver version.
-      ddraw/tests: Don't leak window and ddraw in test_d3d_state_reset() on ddraw2.
-      ddraw/tests: Add tests for clipper in exclusive fullscreen mode.
-      ddraw: Do not render to the clipping window in exclusive fullscreen mode.
-      winsqlite3: Import sqlite3 from upstream release 3.51.1.
-      include: Add winsqlite3.h.
-      winsqlite3/tests: Add a basic test.
-
-Piotr Pawłowski (2):
-      comctl32/tests: Print id field of logged/expected messages on failure.
-      uxtheme/tests: Print id field of logged/expected messages on failure.
-
-Rémi Bernon (5):
-      mf/topology_loader: Get rid of the topoloader_context.
-      mf/topology_loader: Clone and validate topology in a dedicated helper.
-      mf/topology_loader: Copy branches with cloned nodes before connecting.
-      mf/topology_loader: Add some sanity checks for optional output nodes.
-      mf/topology_loader: Force enumerate types when optional node method is set.
-
-Sameer Singh (समीर सिंह) (2):
-      gdi32/uniscribe: Perform bounds check in insert_glyph().
-      gdi32/uniscribe: Resize the buffers if glyph count exceeds limit.
-
-Sven Baars (1):
-      wine: Show all dlopen() error messages instead of just the last one.
-
-Twaik Yont (5):
-      wineandroid: Add reply_fd plumbing to ioctl path.
-      wineandroid: Switch ioctl dispatch to socket transport on main thread looper.
-      wineandroid: Switch dequeueBuffer to socket transport.
-      wineandroid: Remove unixlib/ntoskrnl ioctl path.
-      wineandroid: Return ioctl errors directly.
-
-Yuxuan Shui (1):
-      preloader: Account for ld.so stack usage when reserving.
-
-Zakaria Habri (1):
-      winewayland: Use wp_pointer_warp_v1 for SetCursorPos when available.
-
-Zhiyi Zhang (2):
-      include: Add D2D1_TURBULENCE_NOISE.
-      include: Add IDCompositionDevice3.
+Zhiyi Zhang (1):
+      comctl32_v6/syslink: Skip the rest of unfitted characters for a DOC_ITEM in SYSLINK_Render().
 ```

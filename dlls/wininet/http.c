@@ -1158,6 +1158,7 @@ static BOOL HTTP_DoAuthorization( http_request_t *request, LPCWSTR pszAuthValue,
                                                 in.pvBuffer ? &in_desc : NULL,
                                                 0, &pAuthInfo->ctx, &out_desc,
                                                 &pAuthInfo->attr, &pAuthInfo->exp);
+        free(in.pvBuffer);
         if (sec_status == SEC_E_OK)
         {
             pAuthInfo->finished = TRUE;
@@ -1963,13 +1964,17 @@ static void HTTPREQ_CloseConnection(object_header_t *hdr)
 static DWORD str_to_buffer(const WCHAR *str, void *buffer, DWORD *size, BOOL unicode)
 {
     int len;
+
+    if (!size)
+        return ERROR_INVALID_PARAMETER;
+
     if (unicode)
     {
         WCHAR *buf = buffer;
 
         if (str) len = lstrlenW(str);
         else len = 0;
-        if (*size < (len + 1) * sizeof(WCHAR))
+        if (!buf || *size < (len + 1) * sizeof(WCHAR))
         {
             *size = (len + 1) * sizeof(WCHAR);
             return ERROR_INSUFFICIENT_BUFFER;
@@ -1986,7 +1991,7 @@ static DWORD str_to_buffer(const WCHAR *str, void *buffer, DWORD *size, BOOL uni
 
         if (str) len = WideCharToMultiByte(CP_ACP, 0, str, -1, NULL, 0, NULL, NULL);
         else len = 1;
-        if (*size < len)
+        if (!buf || *size < len)
         {
             *size = len;
             return ERROR_INSUFFICIENT_BUFFER;
@@ -2432,14 +2437,16 @@ static void write_cache_file(http_request_t *req, const BYTE *buf, DWORD len)
     }
 
     if(len) {
-        BOOL bres;
         DWORD written;
 
-        bres = WriteFile(req->hCacheFile, buf, len, &written, NULL);
-        if(bres)
+        if(WriteFile(req->hCacheFile, buf, len, &written, NULL)) {
             req->cache_size += written;
-        else
-            FIXME("WriteFile failed: %lu\n", GetLastError());
+        }else {
+            WARN("WriteFile failed: %lu\n", GetLastError());
+            CloseHandle(req->hCacheFile);
+            req->hCacheFile = NULL;
+            return;
+        }
     }
 
     if(req->data_stream->vtbl->end_of_data(req->data_stream, req))
@@ -2453,13 +2460,13 @@ static void create_cache_entry(http_request_t *req)
     BOOL b = TRUE;
 
     /* FIXME: We should free previous cache file earlier */
-    if(req->req_file) {
-        req_file_release(req->req_file);
-        req->req_file = NULL;
-    }
     if(req->hCacheFile) {
         CloseHandle(req->hCacheFile);
         req->hCacheFile = NULL;
+    }
+    if(req->req_file) {
+        req_file_release(req->req_file);
+        req->req_file = NULL;
     }
 
     if(req->hdr.dwFlags & INTERNET_FLAG_NO_CACHE_WRITE)
@@ -2515,10 +2522,15 @@ static void create_cache_entry(http_request_t *req)
     b = CreateUrlCacheEntryW(url, req->contentLength == ~0 ? 0 : req->contentLength, NULL, file_name, 0);
     if(!b) {
         WARN("Could not create cache entry: %08lx\n", GetLastError());
+        free(url);
         return;
     }
 
-    create_req_file(file_name, &req->req_file);
+    if(create_req_file(file_name, &req->req_file) != ERROR_SUCCESS) {
+        DeleteFileW(file_name);
+        free(url);
+        return;
+    }
     req->req_file->url = url;
     req->content_pos = 0;
     req->cache_size = 0;
@@ -3041,6 +3053,11 @@ static DWORD read_req_file(http_request_t *req, BYTE *buffer, DWORD size, DWORD 
     LARGE_INTEGER off;
     BYTE buf[1024];
 
+    if (!req->hCacheFile && !req->req_file->is_committed) {
+        *read = 0;
+        return ERROR_SUCCESS;
+    }
+
     while (req->content_pos > req->cache_size) {
         res = read_http_stream(req, (BYTE*)buf, min(sizeof(buf), req->content_pos - req->cache_size),
                                &ret_read, allow_blocking);
@@ -3149,7 +3166,7 @@ static void async_read_file_proc(task_header_t *hdr)
 
     TRACE("req %p buf %p size %lu read_pos %lu ret_read %p\n", req, task->buf, task->size, task->read_pos, task->ret_read);
 
-    if(req->req_file && req->req_file->file_handle) {
+    if(req->req_file && req->req_file->file_handle && (req->hCacheFile || req->req_file->is_committed)) {
         DWORD ret, ret_read;
         BYTE buf[1024];
         while (req->content_pos > req->cache_size) {
@@ -3517,6 +3534,10 @@ static DWORD HTTP_HttpOpenRequestW(http_session_t *session,
     if (lpszObjectName && *lpszObjectName) {
         HRESULT rc;
         WCHAR dummy;
+
+        /* The object name is a path. UrlCanonicalizeW() would take "//name" for
+         * a host. Altium 365 rejects request paths with a doubled slash. */
+        while (lpszObjectName[0] == '/' && lpszObjectName[1] == '/') lpszObjectName++;
 
         len = 1;
         rc = UrlCanonicalizeW(lpszObjectName, &dummy, &len, URL_ESCAPE_SPACES_ONLY);
@@ -5587,7 +5608,7 @@ BOOL WINAPI HttpSendRequestExA(HINTERNET hRequest,
 
     if (lpBuffersIn)
     {
-        BuffersInW.dwStructSize = sizeof(LPINTERNET_BUFFERSW);
+        BuffersInW.dwStructSize = sizeof(INTERNET_BUFFERSW);
         if (lpBuffersIn->lpcszHeader)
         {
             if (lpBuffersIn->dwHeadersLength == 0 && *lpBuffersIn->lpcszHeader != '\0')

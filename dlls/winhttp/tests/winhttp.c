@@ -27,6 +27,7 @@
 #include <schannel.h>
 #include <winhttp.h>
 #include <wincrypt.h>
+#include <sspi.h>
 #include <winreg.h>
 #include <initguid.h>
 #include <httprequest.h>
@@ -1099,7 +1100,12 @@ static void test_secure_connection(void)
     CERT_CONTEXT *cert;
     WINHTTP_CERTIFICATE_INFO info;
     WINHTTP_SECURITY_INFO secinfo;
+    PCCERT_CHAIN_CONTEXT chain;
+    CERT_CHAIN_POLICY_PARA chain_policy = { .cbSize = sizeof(chain_policy) };
+    CERT_CHAIN_POLICY_STATUS policy_status = { .cbSize = sizeof(policy_status) };
+    SecPkgContext_Bindings *cbt;
     char buffer[32];
+    const char *ptr;
 
     ses = WinHttpOpen(L"winetest", 0, NULL, NULL, 0);
     ok(ses != NULL, "failed to open session %lu\n", GetLastError());
@@ -1152,8 +1158,24 @@ static void test_secure_connection(void)
 
     WinHttpCloseHandle(req);
 
+    size = sizeof(chain);
+    chain = (void *)0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    ret = WinHttpQueryOption(ses, WINHTTP_OPTION_SERVER_CERT_CHAIN_CONTEXT, &chain, &size);
+    ok(!ret, "unexpected success.\n");
+    todo_wine ok(GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, "got error %lu.\n", GetLastError());
+    ok(chain == (void *)0xdeadbeef, "got %p.\n", chain);
+
     req = WinHttpOpenRequest(con, NULL, NULL, NULL, NULL, NULL, WINHTTP_FLAG_SECURE);
     ok(req != NULL, "failed to open a request %lu\n", GetLastError());
+
+    size = sizeof(chain);
+    chain = (void *)0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    ret = WinHttpQueryOption(req, WINHTTP_OPTION_SERVER_CERT_CHAIN_CONTEXT, &chain, &size);
+    ok(!ret, "unexpected success.\n");
+    ok(GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE, "got error %lu.\n", GetLastError());
+    ok(!chain, "got %p.\n", chain);
 
     flags = 0xdeadbeef;
     size = sizeof(flags);
@@ -1198,6 +1220,18 @@ static void test_secure_connection(void)
     }
     ok(ret, "failed to send request %lu\n", GetLastError());
 
+    size = sizeof(chain);
+    chain = (void *)0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    ret = WinHttpQueryOption(req, WINHTTP_OPTION_SERVER_CERT_CHAIN_CONTEXT, &chain, &size);
+    ok(ret, "got error %lu.\n", GetLastError());
+    ok(chain && chain != (void *)0xdeadbeef, "got %p.\n", chain);
+    ret = CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, chain, &chain_policy, &policy_status);
+    ok(ret, "got error %lu.\n", GetLastError());
+    ok(!chain->TrustStatus.dwErrorStatus, "got %#lx.\n", chain->TrustStatus.dwErrorStatus);
+    ok(!policy_status.dwError, "got %#lx.\n", policy_status.dwError);
+    CertFreeCertificateChain(chain);
+
     size = sizeof(cert);
     ret = WinHttpQueryOption(req, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert, &size );
     ok(ret, "failed to retrieve certificate context %lu\n", GetLastError());
@@ -1231,6 +1265,29 @@ static void test_secure_connection(void)
         ok(secinfo.ConnectionInfo.dwProtocol == SP_PROT_TLS1_2_CLIENT, "got %lu\n", secinfo.ConnectionInfo.dwProtocol);
         ok(secinfo.ConnectionInfo.dwCipherStrength == info.dwKeySize, "got %lu\n", secinfo.ConnectionInfo.dwCipherStrength);
     }
+
+    size = 0;
+    ret = WinHttpQueryOption(req, WINHTTP_OPTION_SERVER_CBT, NULL, &size);
+    ok(!ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d %lu\n", ret, GetLastError());
+
+    cbt = calloc( 1, size );
+    ret = WinHttpQueryOption(req, WINHTTP_OPTION_SERVER_CBT, cbt, &size);
+    ok(ret, "got %lu\n", GetLastError());
+    ok(cbt->BindingsLength > sizeof(*cbt->Bindings) + sizeof("tls-server-end-point:"), "got %lu\n", cbt->BindingsLength);
+    ok(!!cbt->Bindings, "bindings not set\n");
+    ok(!cbt->Bindings->dwInitiatorAddrType, "got %lu\n", cbt->Bindings->dwInitiatorAddrType);
+    ok(!cbt->Bindings->cbInitiatorLength, "got %lu\n", cbt->Bindings->cbInitiatorLength);
+    ok(!cbt->Bindings->dwInitiatorOffset, "got %lu\n", cbt->Bindings->dwInitiatorOffset);
+    ok(!cbt->Bindings->dwAcceptorAddrType, "got %lu\n", cbt->Bindings->dwAcceptorAddrType);
+    ok(!cbt->Bindings->cbAcceptorLength, "got %lu\n", cbt->Bindings->cbAcceptorLength);
+    ok(!cbt->Bindings->dwAcceptorOffset, "got %lu\n", cbt->Bindings->dwAcceptorOffset);
+    ok(cbt->Bindings->cbApplicationDataLength > sizeof("tls-server-end-point:"), "got %lu\n",
+       cbt->Bindings->cbApplicationDataLength);
+    ok(cbt->Bindings->dwApplicationDataOffset, "data offset not set\n");
+    ptr = (const char *)cbt->Bindings + cbt->Bindings->dwApplicationDataOffset;
+    ok(!memcmp(ptr, "tls-server-end-point:", sizeof("tls-server-end-point:") - 1),
+       "got %s\n", wine_dbgstr_an(ptr, cbt->Bindings->cbApplicationDataLength));
+    free( cbt );
 
     ret = WinHttpReceiveResponse(req, NULL);
     if (!ret && GetLastError() == ERROR_WINHTTP_CONNECTION_ERROR)
@@ -1285,6 +1342,7 @@ static void test_request_parameter_defaults(void)
     HINTERNET ses, con, req;
     DWORD size, status, error;
     WCHAR *version;
+    ULONG64 val64;
     BOOL ret;
 
     ses = WinHttpOpen(L"winetest", 0, NULL, NULL, 0);
@@ -1313,6 +1371,16 @@ static void test_request_parameter_defaults(void)
     ret = WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &size, NULL);
     ok(ret, "failed unexpectedly %lu\n", GetLastError());
     ok(status == HTTP_STATUS_OK, "request failed unexpectedly %lu\n", status);
+
+    val64 = 0xdeadbeeffeedcafe;
+    size = sizeof(val64) * 2;
+    SetLastError(0xdeadbeef);
+    ret = WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER64, NULL, &val64, &size, NULL);
+    error = GetLastError();
+    ok(!ret, "succeeded unexpectedly\n");
+    ok(size == sizeof(val64) * 2, "got %#lx.\n", size);
+    ok(error == ERROR_WINHTTP_INVALID_QUERY_REQUEST, "got %lu.\n", error);
+    ok(val64 == 0xdeadbeeffeedcafe, "got %#I64x.\n", val64);
 
     WinHttpCloseHandle(req);
 
@@ -3459,6 +3527,7 @@ static void test_websocket(int port)
     WCHAR header[32];
     char buf[128], *large_buf;
     USHORT close_status;
+    ULONG64 val64;
     BOOL ret;
 
     if (!pWinHttpWebSocketCompleteUpgrade)
@@ -3575,6 +3644,13 @@ static void test_websocket(int port)
                               &size, NULL);
     ok(ret, "failure\n");
     ok(len == 4, "got %lu\n", len);
+
+    val64 = 0xdeadbeeffeedcafe;
+    size = sizeof(val64) * 2;
+    ret = WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER64, NULL, &val64, &size, NULL);
+    ok(ret, "failed unexpectedly %lu\n", GetLastError());
+    ok(size == sizeof(val64), "got %lu.\n", size);
+    ok(val64 == 4, "request failed unexpectedly %lu\n", status);
 
     index = 0;
     size = sizeof(buf);
@@ -6321,10 +6397,24 @@ static void test_connection_cache(int port)
     WinHttpCloseHandle(ses);
 }
 
+static const WCHAR * get_raw_header(const WCHAR *headers, const WCHAR *name)
+{
+    const WCHAR *p = headers;
+
+    while (*p)
+    {
+        if (wcsstr(p, name)) return p;
+        p += wcslen(p) + 1;
+    }
+
+    return NULL;
+}
+
 static void test_decompression(void)
 {
     HINTERNET ses, req, con;
     DWORD decompression, len, status, size;
+    WCHAR *headers;
     BOOL ret;
 
     ses = WinHttpOpen( L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 );
@@ -6357,6 +6447,26 @@ static void test_decompression(void)
     ret = WinHttpQueryHeaders( req, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, NULL, &len, &size, 0 );
     ok( !ret && GetLastError() == ERROR_WINHTTP_HEADER_NOT_FOUND, "got %lu\n", GetLastError() );
     ok( len == 0xdeadbeef, "got %lu\n", len );
+
+    size = 0;
+    ret = WinHttpQueryHeaders( req, WINHTTP_QUERY_RAW_HEADERS_CRLF, NULL, NULL, &size, 0 );
+    ok( !ret, "success\n" );
+
+    headers = malloc( size );
+    ret = WinHttpQueryHeaders( req, WINHTTP_QUERY_RAW_HEADERS_CRLF, NULL, headers, &size, 0 );
+    ok( ret, "got %lu\n", GetLastError() );
+    ok( !wcsstr(headers, L"Content-Length"), "Unexpected header\n" );
+    free( headers );
+
+    size = 0;
+    ret = WinHttpQueryHeaders( req, WINHTTP_QUERY_RAW_HEADERS, NULL, NULL, &size, 0 );
+    ok( !ret, "success\n" );
+
+    headers = malloc( size );
+    ret = WinHttpQueryHeaders( req, WINHTTP_QUERY_RAW_HEADERS, NULL, headers, &size, 0 );
+    ok( ret, "got %lu\n", GetLastError() );
+    ok( !get_raw_header(headers, L"Content-Length"), "Unexpected header\n" );
+    free( headers );
 
     for (;;)
     {
@@ -6447,6 +6557,59 @@ static void test_recursive_async(void)
     CloseHandle( wait );
 }
 
+static void test_option_inheritance(void)
+{
+    HINTERNET ses, req, con;
+    DWORD opt, size, err;
+    BOOL ret;
+
+    ses = WinHttpOpen(NULL, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS, 0);
+    ok(ses != NULL, "got %lu\n", GetLastError());
+
+    opt = WINHTTP_AUTOLOGON_SECURITY_LEVEL_LOW;
+    size = sizeof(opt);
+    ret = WinHttpSetOption(ses, WINHTTP_OPTION_AUTOLOGON_POLICY, &opt, size);
+    ok(ret, "got %lu\n", GetLastError());
+
+    opt = 0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    ret = WinHttpQueryOption(ses, WINHTTP_OPTION_AUTOLOGON_POLICY, &opt, &size);
+    ok(ret, "query WINHTTP_OPTION_AUTOLOGON_POLICY failed for a session, error: %lu\n",
+            GetLastError());
+    ok(opt == WINHTTP_AUTOLOGON_SECURITY_LEVEL_LOW, "read value isn't matching: %lu\n", opt);
+
+    con = WinHttpConnect(ses, L"test.winehq.org", INTERNET_DEFAULT_HTTP_PORT, 0);
+    ok(con != NULL, "WinHttpConnect failed to open a connection, error: %lu\n", GetLastError());
+
+    SetLastError(0xdeadbeef);
+    req = WinHttpOpenRequest(con, NULL, NULL, NULL, WINHTTP_NO_REFERER,
+                             WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+    err = GetLastError();
+    if (req == NULL && err == ERROR_WINHTTP_NAME_NOT_RESOLVED)
+    {
+        skip("Network unreachable, skipping the test\n");
+        goto done;
+    }
+    ok(req != NULL, "got %lu\n", err);
+    ok(err == ERROR_SUCCESS, "got %lu\n", err);
+
+    opt = 0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    ret = WinHttpQueryOption(req, WINHTTP_OPTION_AUTOLOGON_POLICY, &opt, &size);
+    ok(ret, "query WINHTTP_OPTION_AUTOLOGON_POLICY failed for a request, error: %lu\n",
+            GetLastError());
+    ok(opt == WINHTTP_AUTOLOGON_SECURITY_LEVEL_LOW, "read value isn't matching: %lu\n", opt);
+
+done:
+    SetLastError(0xdeadbeef);
+    ret = WinHttpCloseHandle(con);
+    ok(ret, "WinHttpCloseHandle failed on closing connection: %lu\n", GetLastError());
+    SetLastError(0xdeadbeef);
+    ret = WinHttpCloseHandle(ses);
+    ok(ret, "WinHttpCloseHandle failed on closing session: %lu\n", GetLastError());
+}
+
 START_TEST (winhttp)
 {
     struct server_info si;
@@ -6483,6 +6646,7 @@ START_TEST (winhttp)
     test_max_http_automatic_redirects();
     test_decompression();
     test_recursive_async();
+    test_option_inheritance();
 
     si.event = CreateEventW(NULL, 0, 0, NULL);
     si.port = 7532;

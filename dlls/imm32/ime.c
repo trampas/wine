@@ -48,7 +48,7 @@ static BOOL is_ime_hkl( HKL hkl )
     case MAKELANGID(LANG_TIGRINYA, SUBLANG_TIGRINYA_ETHIOPIA): return TRUE;
     case MAKELANGID(LANG_VIETNAMESE, SUBLANG_VIETNAMESE_VIETNAM): return TRUE;
     case MAKELANGID(LANG_YI, SUBLANG_YI_PRC): return TRUE;
-    default: return (HIWORD(hkl) & 0xe000) == 0xe000;
+    default: return (HIWORD(hkl) & 0xf000) == 0xe000;
     }
 }
 
@@ -419,7 +419,7 @@ static UINT ime_set_comp_string( HIMC himc, LPARAM lparam )
 
 static LRESULT ime_ui_notify( HIMC himc, HWND hwnd, WPARAM wparam, LPARAM lparam )
 {
-    TRACE( "himc %p, hwnd %p, wparam %s, lparam %#Ix\n", hwnd, himc, debugstr_imn(wparam), lparam );
+    TRACE( "himc %p, hwnd %p, wparam %s, lparam %#Ix\n", himc, hwnd, debugstr_imn(wparam), lparam );
 
     switch (wparam)
     {
@@ -534,21 +534,33 @@ BOOL WINAPI ImeSelect( HIMC himc, BOOL select )
 
 BOOL WINAPI ImeSetActiveContext( HIMC himc, BOOL flag )
 {
+    INPUTCONTEXT *ctx;
+    UINT msg;
+
     TRACE( "himc %p, flag %#x stub!\n", himc, flag );
+    if (!flag && (msg = ime_set_composition_status( himc, FALSE )))
+    {
+        if ((ctx = ImmLockIMC( himc )))
+        {
+            input_context_set_comp_str( ctx, NULL, 0 );
+            ImmUnlockIMC( himc );
+        }
+        ime_send_message( himc, msg, 0, 0 );
+    }
     return TRUE;
 }
 
 BOOL WINAPI ImeProcessKey( HIMC himc, UINT vkey, LPARAM lparam, BYTE *state )
 {
     INPUTCONTEXT *ctx;
-    LRESULT ret;
+    BOOL ret;
 
     TRACE( "himc %p, vkey %#x, lparam %#Ix, state %p\n", himc, vkey, lparam, state );
 
     if (!is_ime_hkl( GetKeyboardLayout( 0 ) )) return FALSE;
 
     if (!(ctx = ImmLockIMC( himc ))) return FALSE;
-    ret = TRUE; /* TODO: should be ctx->fOpen */
+    ret = ctx->fOpen;
     switch (LOWORD(vkey))
     {
         case VK_SHIFT:
@@ -598,7 +610,7 @@ UINT WINAPI ImeToAsciiEx( UINT vkey, UINT vsc, BYTE *state, TRANSMSGLIST *msgs, 
 
     if (status == STATUS_NOT_IMPLEMENTED)
     {
-        TRANSMSG msg = {.message = vsc & KF_UP ? WM_KEYUP : WM_KEYDOWN, .wParam = vkey, .lParam = vsc};
+        TRANSMSG msg = {.message = vsc & KF_UP ? WM_KEYUP : WM_KEYDOWN, .wParam = vkey, .lParam = MAKELPARAM( 1, vsc ) };
         msgs->TransMsg[count++] = msg;
     }
     else if (status) WARN( "WINE_IME_TO_ASCII_EX returned unexpected status %#lx\n", status );
@@ -636,7 +648,7 @@ UINT WINAPI ImeToAsciiEx( UINT vkey, UINT vsc, BYTE *state, TRANSMSGLIST *msgs, 
 
         if (!key_consumed)
         {
-            TRANSMSG msg = {.message = WM_IME_KEYDOWN, .wParam = vkey, .lParam = vsc};
+            TRANSMSG msg = {.message = WM_IME_KEYDOWN, .wParam = vkey, .lParam = MAKELPARAM( 1, vsc ) };
             msgs->TransMsg[count++] = msg;
         }
     }
@@ -683,8 +695,11 @@ BOOL WINAPI ImeSetCompositionString( HIMC himc, DWORD index, const void *comp, D
     {
         UINT msg, flags = GCS_COMPSTR | GCS_COMPCLAUSE | GCS_COMPATTR | GCS_DELTASTART | GCS_CURSORPOS;
         WCHAR wparam = comp && comp_len >= sizeof(WCHAR) ? *(WCHAR *)comp : 0;
-        input_context_set_comp_str( ctx, comp, comp_len / sizeof(WCHAR) );
-        if ((msg = ime_set_composition_status( himc, TRUE ))) ime_send_message( himc, msg, 0, 0 );
+        DWORD len = comp_len / sizeof(WCHAR);
+
+        while (len && comp && !((WCHAR *)comp)[len - 1]) --len;
+        input_context_set_comp_str( ctx, comp, len );
+        if ((msg = ime_set_composition_status( himc, !!len ))) ime_send_message( himc, msg, 0, 0 );
         ime_send_message( himc, WM_IME_COMPOSITION, wparam, flags );
     }
 

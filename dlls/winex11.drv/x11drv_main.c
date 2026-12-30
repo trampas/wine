@@ -67,7 +67,6 @@ Window root_window;
 BOOL usexvidmode = TRUE;
 BOOL usexrandr = TRUE;
 BOOL usexcomposite = TRUE;
-BOOL use_egl = TRUE;
 BOOL use_take_focus = TRUE;
 BOOL is_xwayland = FALSE;
 BOOL use_primary_selection = FALSE;
@@ -290,8 +289,8 @@ static int error_handler( Display *display, XErrorEvent *error_evt )
     }
     if (TRACE_ON(synchronous))
     {
-        ERR( "X protocol error: serial=%ld, request_code=%d - breaking into debugger\n",
-             error_evt->serial, error_evt->request_code );
+        ERR( "X protocol error: serial %ld, error %d, request_code %d - breaking into debugger\n",
+             error_evt->serial, error_evt->error_code, error_evt->request_code );
         assert( 0 );
     }
     old_error_handler( display, error_evt );
@@ -455,9 +454,6 @@ static void setup_options(void)
 
     if (!get_config_key( hkey, appkey, "Managed", buffer, sizeof(buffer) ))
         managed_mode = IS_OPTION_TRUE( buffer[0] );
-
-    if (!get_config_key( hkey, appkey, "UseEGL", buffer, sizeof(buffer) ))
-        use_egl = IS_OPTION_TRUE( buffer[0] );
 
     if (!get_config_key( hkey, appkey, "UseXVidMode", buffer, sizeof(buffer) ))
         usexvidmode = IS_OPTION_TRUE( buffer[0] );
@@ -684,6 +680,7 @@ NTSTATUS __wine_unix_lib_init(void)
     x11drv_xinput2_load();
 
     x11drv_init_keyboard( gdi_display );
+    x11drv_init_mouse( gdi_display );
     if (use_xim) use_xim = xim_init( input_style );
 
     init_icm_profile();

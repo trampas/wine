@@ -4,7 +4,6 @@
  * by the following copyright and permission notice:
  *
  * Copyright 2015-2026 The Khronos Group Inc.
- *
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  *
  * and from Vulkan video.xml file covered
@@ -50,6 +49,8 @@ enum unix_call
     unix_vkCmdBeginConditionalRenderingEXT,
     unix_vkCmdBeginCustomResolveEXT,
     unix_vkCmdBeginDebugUtilsLabelEXT,
+    unix_vkCmdBeginGpaSampleAMD,
+    unix_vkCmdBeginGpaSessionAMD,
     unix_vkCmdBeginPerTileExecutionQCOM,
     unix_vkCmdBeginQuery,
     unix_vkCmdBeginQueryIndexedEXT,
@@ -99,6 +100,7 @@ enum unix_call
     unix_vkCmdClearColorImage,
     unix_vkCmdClearDepthStencilImage,
     unix_vkCmdControlVideoCodingKHR,
+    unix_vkCmdConvertCooperativeVectorMatrixEXT,
     unix_vkCmdConvertCooperativeVectorMatrixNV,
     unix_vkCmdCopyAccelerationStructureKHR,
     unix_vkCmdCopyAccelerationStructureNV,
@@ -109,6 +111,7 @@ enum unix_call
     unix_vkCmdCopyBufferToImage,
     unix_vkCmdCopyBufferToImage2,
     unix_vkCmdCopyBufferToImage2KHR,
+    unix_vkCmdCopyGpaSessionResultsAMD,
     unix_vkCmdCopyImage,
     unix_vkCmdCopyImage2,
     unix_vkCmdCopyImage2KHR,
@@ -176,6 +179,8 @@ enum unix_call
     unix_vkCmdEncodeVideoKHR,
     unix_vkCmdEndConditionalRenderingEXT,
     unix_vkCmdEndDebugUtilsLabelEXT,
+    unix_vkCmdEndGpaSampleAMD,
+    unix_vkCmdEndGpaSessionAMD,
     unix_vkCmdEndPerTileExecutionQCOM,
     unix_vkCmdEndQuery,
     unix_vkCmdEndQueryIndexedEXT,
@@ -353,6 +358,7 @@ enum unix_call
     unix_vkCmdWriteTimestamp2,
     unix_vkCmdWriteTimestamp2KHR,
     unix_vkCompileDeferredNV,
+    unix_vkConvertCooperativeVectorMatrixEXT,
     unix_vkConvertCooperativeVectorMatrixNV,
     unix_vkCopyAccelerationStructureKHR,
     unix_vkCopyAccelerationStructureToMemoryKHR,
@@ -388,6 +394,7 @@ enum unix_call
     unix_vkCreateEvent,
     unix_vkCreateFence,
     unix_vkCreateFramebuffer,
+    unix_vkCreateGpaSessionAMD,
     unix_vkCreateGraphicsPipelines,
     unix_vkCreateImage,
     unix_vkCreateImageView,
@@ -445,6 +452,7 @@ enum unix_call
     unix_vkDestroyEvent,
     unix_vkDestroyFence,
     unix_vkDestroyFramebuffer,
+    unix_vkDestroyGpaSessionAMD,
     unix_vkDestroyImage,
     unix_vkDestroyImageView,
     unix_vkDestroyIndirectCommandsLayoutEXT,
@@ -554,6 +562,9 @@ enum unix_call
     unix_vkGetFramebufferTilePropertiesQCOM,
     unix_vkGetGeneratedCommandsMemoryRequirementsEXT,
     unix_vkGetGeneratedCommandsMemoryRequirementsNV,
+    unix_vkGetGpaDeviceClockInfoAMD,
+    unix_vkGetGpaSessionResultsAMD,
+    unix_vkGetGpaSessionStatusAMD,
     unix_vkGetImageMemoryRequirements,
     unix_vkGetImageMemoryRequirements2,
     unix_vkGetImageMemoryRequirements2KHR,
@@ -570,6 +581,7 @@ enum unix_call
     unix_vkGetImageViewHandle64NVX,
     unix_vkGetImageViewHandleNVX,
     unix_vkGetImageViewOpaqueCaptureDescriptorDataEXT,
+    unix_vkGetLatencyTimingsLegacyNV,
     unix_vkGetLatencyTimingsNV,
     unix_vkGetMemoryHostPointerPropertiesEXT,
     unix_vkGetMemoryWin32HandleKHR,
@@ -581,8 +593,10 @@ enum unix_call
     unix_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT,
     unix_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR,
     unix_vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV,
+    unix_vkGetPhysicalDeviceCooperativeMatrixProperties2EXT,
     unix_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR,
     unix_vkGetPhysicalDeviceCooperativeMatrixPropertiesNV,
+    unix_vkGetPhysicalDeviceCooperativeVectorPropertiesEXT,
     unix_vkGetPhysicalDeviceCooperativeVectorPropertiesNV,
     unix_vkGetPhysicalDeviceDescriptorSizeEXT,
     unix_vkGetPhysicalDeviceExternalBufferProperties,
@@ -665,6 +679,7 @@ enum unix_call
     unix_vkGetShaderInstrumentationValuesARM,
     unix_vkGetShaderModuleCreateInfoIdentifierEXT,
     unix_vkGetShaderModuleIdentifierEXT,
+    unix_vkGetSleepStatusLegacyNV,
     unix_vkGetSwapchainImagesKHR,
     unix_vkGetSwapchainTimeDomainPropertiesEXT,
     unix_vkGetSwapchainTimingPropertiesEXT,
@@ -678,6 +693,7 @@ enum unix_call
     unix_vkImportSemaphoreWin32HandleKHR,
     unix_vkInitializePerformanceApiINTEL,
     unix_vkInvalidateMappedMemoryRanges,
+    unix_vkLatencySleepLegacyNV,
     unix_vkLatencySleepNV,
     unix_vkMapMemory,
     unix_vkMapMemory2,
@@ -688,6 +704,7 @@ enum unix_call
     unix_vkQueueBindSparse,
     unix_vkQueueEndDebugUtilsLabelEXT,
     unix_vkQueueInsertDebugUtilsLabelEXT,
+    unix_vkQueueNotifyOutOfBandLegacyNV,
     unix_vkQueueNotifyOutOfBandNV,
     unix_vkQueuePresentKHR,
     unix_vkQueueSetPerfHintQCOM,
@@ -707,18 +724,23 @@ enum unix_call
     unix_vkResetDescriptorPool,
     unix_vkResetEvent,
     unix_vkResetFences,
+    unix_vkResetGpaSessionAMD,
     unix_vkResetQueryPool,
     unix_vkResetQueryPoolEXT,
     unix_vkSetDebugUtilsObjectNameEXT,
     unix_vkSetDebugUtilsObjectTagEXT,
     unix_vkSetDeviceMemoryPriorityEXT,
     unix_vkSetEvent,
+    unix_vkSetGpaDeviceClockModeAMD,
     unix_vkSetHdrMetadataEXT,
+    unix_vkSetLatencyMarkerLegacyNV,
     unix_vkSetLatencyMarkerNV,
+    unix_vkSetLatencySleepModeLegacyNV,
     unix_vkSetLatencySleepModeNV,
     unix_vkSetPrivateData,
     unix_vkSetPrivateDataEXT,
     unix_vkSetSwapchainPresentTimingQueueSizeEXT,
+    unix_vkShutdownLatencyDeviceLegacyNV,
     unix_vkSignalSemaphore,
     unix_vkSignalSemaphoreKHR,
     unix_vkSubmitDebugUtilsMessageEXT,
@@ -961,6 +983,22 @@ struct vkCmdBeginDebugUtilsLabelEXT_params
 {
     VkCommandBuffer commandBuffer;
     const VkDebugUtilsLabelEXT *pLabelInfo;
+};
+
+struct vkCmdBeginGpaSampleAMD_params
+{
+    VkCommandBuffer commandBuffer;
+    VkGpaSessionAMD DECLSPEC_ALIGN(8) gpaSession;
+    const VkGpaSampleBeginInfoAMD *pGpaSampleBeginInfo;
+    uint32_t *pSampleID;
+    VkResult result;
+};
+
+struct vkCmdBeginGpaSessionAMD_params
+{
+    VkCommandBuffer commandBuffer;
+    VkGpaSessionAMD DECLSPEC_ALIGN(8) gpaSession;
+    VkResult result;
 };
 
 struct vkCmdBeginPerTileExecutionQCOM_params
@@ -1346,11 +1384,18 @@ struct vkCmdControlVideoCodingKHR_params
     const VkVideoCodingControlInfoKHR *pCodingControlInfo;
 };
 
+struct vkCmdConvertCooperativeVectorMatrixEXT_params
+{
+    VkCommandBuffer commandBuffer;
+    uint32_t infoCount;
+    const VkConvertCooperativeVectorMatrixInfoEXT *pInfos;
+};
+
 struct vkCmdConvertCooperativeVectorMatrixNV_params
 {
     VkCommandBuffer commandBuffer;
     uint32_t infoCount;
-    const VkConvertCooperativeVectorMatrixInfoNV *pInfos;
+    const VkConvertCooperativeVectorMatrixInfoEXT *pInfos;
 };
 
 struct vkCmdCopyAccelerationStructureKHR_params
@@ -1414,6 +1459,12 @@ struct vkCmdCopyBufferToImage2KHR_params
 {
     VkCommandBuffer commandBuffer;
     const VkCopyBufferToImageInfo2 *pCopyBufferToImageInfo;
+};
+
+struct vkCmdCopyGpaSessionResultsAMD_params
+{
+    VkCommandBuffer commandBuffer;
+    VkGpaSessionAMD DECLSPEC_ALIGN(8) gpaSession;
 };
 
 struct vkCmdCopyImage_params
@@ -1944,6 +1995,20 @@ struct vkCmdEndConditionalRenderingEXT_params
 struct vkCmdEndDebugUtilsLabelEXT_params
 {
     VkCommandBuffer commandBuffer;
+};
+
+struct vkCmdEndGpaSampleAMD_params
+{
+    VkCommandBuffer commandBuffer;
+    VkGpaSessionAMD DECLSPEC_ALIGN(8) gpaSession;
+    uint32_t sampleID;
+};
+
+struct vkCmdEndGpaSessionAMD_params
+{
+    VkCommandBuffer commandBuffer;
+    VkGpaSessionAMD DECLSPEC_ALIGN(8) gpaSession;
+    VkResult result;
 };
 
 struct vkCmdEndPerTileExecutionQCOM_params
@@ -3195,10 +3260,17 @@ struct vkCompileDeferredNV_params
     VkResult result;
 };
 
+struct vkConvertCooperativeVectorMatrixEXT_params
+{
+    VkDevice device;
+    const VkConvertCooperativeVectorMatrixInfoEXT *pInfo;
+    VkResult result;
+};
+
 struct vkConvertCooperativeVectorMatrixNV_params
 {
     VkDevice device;
-    const VkConvertCooperativeVectorMatrixInfoNV *pInfo;
+    const VkConvertCooperativeVectorMatrixInfoEXT *pInfo;
     VkResult result;
 };
 
@@ -3491,6 +3563,15 @@ struct vkCreateFramebuffer_params
     const VkFramebufferCreateInfo *pCreateInfo;
     const VkAllocationCallbacks *pAllocator;
     VkFramebuffer *pFramebuffer;
+    VkResult result;
+};
+
+struct vkCreateGpaSessionAMD_params
+{
+    VkDevice device;
+    const VkGpaSessionCreateInfoAMD *pCreateInfo;
+    const VkAllocationCallbacks *pAllocator;
+    VkGpaSessionAMD *pGpaSession;
     VkResult result;
 };
 
@@ -3969,6 +4050,13 @@ struct vkDestroyFramebuffer_params
 {
     VkDevice device;
     VkFramebuffer DECLSPEC_ALIGN(8) framebuffer;
+    const VkAllocationCallbacks *pAllocator;
+};
+
+struct vkDestroyGpaSessionAMD_params
+{
+    VkDevice device;
+    VkGpaSessionAMD DECLSPEC_ALIGN(8) gpaSession;
     const VkAllocationCallbacks *pAllocator;
 };
 
@@ -4789,6 +4877,30 @@ struct vkGetGeneratedCommandsMemoryRequirementsNV_params
     VkMemoryRequirements2 *pMemoryRequirements;
 };
 
+struct vkGetGpaDeviceClockInfoAMD_params
+{
+    VkDevice device;
+    VkGpaDeviceGetClockInfoAMD *pInfo;
+    VkResult result;
+};
+
+struct vkGetGpaSessionResultsAMD_params
+{
+    VkDevice device;
+    VkGpaSessionAMD DECLSPEC_ALIGN(8) gpaSession;
+    uint32_t sampleID;
+    size_t *pSizeInBytes;
+    void *pData;
+    VkResult result;
+};
+
+struct vkGetGpaSessionStatusAMD_params
+{
+    VkDevice device;
+    VkGpaSessionAMD DECLSPEC_ALIGN(8) gpaSession;
+    VkResult result;
+};
+
 struct vkGetImageMemoryRequirements_params
 {
     VkDevice device;
@@ -4913,6 +5025,12 @@ struct vkGetImageViewOpaqueCaptureDescriptorDataEXT_params
     VkResult result;
 };
 
+struct vkGetLatencyTimingsLegacyNV_params
+{
+    VkDevice device;
+    void *pTimings;
+};
+
 struct vkGetLatencyTimingsNV_params
 {
     VkDevice device;
@@ -5001,6 +5119,15 @@ struct vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV_params
     VkResult result;
 };
 
+struct vkGetPhysicalDeviceCooperativeMatrixProperties2EXT_params
+{
+    VkPhysicalDevice physicalDevice;
+    const VkPhysicalDeviceCooperativeMatrixInfo2EXT *pCooperativeMatrixInfo;
+    uint32_t *pPropertyCount;
+    VkCooperativeMatrixProperties2EXT *pProperties;
+    VkResult result;
+};
+
 struct vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR_params
 {
     VkPhysicalDevice physicalDevice;
@@ -5017,11 +5144,19 @@ struct vkGetPhysicalDeviceCooperativeMatrixPropertiesNV_params
     VkResult result;
 };
 
+struct vkGetPhysicalDeviceCooperativeVectorPropertiesEXT_params
+{
+    VkPhysicalDevice physicalDevice;
+    uint32_t *pPropertyCount;
+    VkCooperativeVectorPropertiesEXT *pProperties;
+    VkResult result;
+};
+
 struct vkGetPhysicalDeviceCooperativeVectorPropertiesNV_params
 {
     VkPhysicalDevice physicalDevice;
     uint32_t *pPropertyCount;
-    VkCooperativeVectorPropertiesNV *pProperties;
+    VkCooperativeVectorPropertiesEXT *pProperties;
     VkResult result;
 };
 
@@ -5677,6 +5812,12 @@ struct vkGetShaderModuleIdentifierEXT_params
     VkShaderModuleIdentifierEXT *pIdentifier;
 };
 
+struct vkGetSleepStatusLegacyNV_params
+{
+    VkDevice device;
+    VkBool32 *pLowLatencyMode;
+};
+
 struct vkGetSwapchainImagesKHR_params
 {
     VkDevice device;
@@ -5783,6 +5924,13 @@ struct vkInvalidateMappedMemoryRanges_params
     VkResult result;
 };
 
+struct vkLatencySleepLegacyNV_params
+{
+    VkDevice device;
+    VkSemaphore DECLSPEC_ALIGN(8) signalSemaphore;
+    uint64_t DECLSPEC_ALIGN(8) value;
+};
+
 struct vkLatencySleepNV_params
 {
     VkDevice device;
@@ -5860,6 +6008,12 @@ struct vkQueueInsertDebugUtilsLabelEXT_params
 {
     VkQueue queue;
     const VkDebugUtilsLabelEXT *pLabelInfo;
+};
+
+struct vkQueueNotifyOutOfBandLegacyNV_params
+{
+    VkQueue queue;
+    uint32_t queueType;
 };
 
 struct vkQueueNotifyOutOfBandNV_params
@@ -6003,6 +6157,13 @@ struct vkResetFences_params
     VkResult result;
 };
 
+struct vkResetGpaSessionAMD_params
+{
+    VkDevice device;
+    VkGpaSessionAMD DECLSPEC_ALIGN(8) gpaSession;
+    VkResult result;
+};
+
 struct vkResetQueryPool_params
 {
     VkDevice device;
@@ -6047,6 +6208,13 @@ struct vkSetEvent_params
     VkResult result;
 };
 
+struct vkSetGpaDeviceClockModeAMD_params
+{
+    VkDevice device;
+    VkGpaDeviceClockModeInfoAMD *pInfo;
+    VkResult result;
+};
+
 struct vkSetHdrMetadataEXT_params
 {
     VkDevice device;
@@ -6055,11 +6223,26 @@ struct vkSetHdrMetadataEXT_params
     const VkHdrMetadataEXT *pMetadata;
 };
 
+struct vkSetLatencyMarkerLegacyNV_params
+{
+    VkDevice device;
+    uint64_t DECLSPEC_ALIGN(8) frameID;
+    uint32_t marker;
+};
+
 struct vkSetLatencyMarkerNV_params
 {
     VkDevice device;
     VkSwapchainKHR DECLSPEC_ALIGN(8) swapchain;
     const VkSetLatencyMarkerInfoNV *pLatencyMarkerInfo;
+};
+
+struct vkSetLatencySleepModeLegacyNV_params
+{
+    VkDevice device;
+    VkBool32 lowLatencyMode;
+    VkBool32 lowLatencyBoost;
+    uint32_t minimumIntervalUs;
 };
 
 struct vkSetLatencySleepModeNV_params
@@ -6096,6 +6279,11 @@ struct vkSetSwapchainPresentTimingQueueSizeEXT_params
     VkSwapchainKHR DECLSPEC_ALIGN(8) swapchain;
     uint32_t size;
     VkResult result;
+};
+
+struct vkShutdownLatencyDeviceLegacyNV_params
+{
+    VkDevice device;
 };
 
 struct vkSignalSemaphore_params

@@ -355,6 +355,33 @@ static BOOL session_set_option( struct object_header *hdr, DWORD option, void *b
         FIXME( "WINHTTP_OPTION_IPV6_FAST_FALLBACK: %d\n", *(BOOL *)buffer );
         return TRUE;
 
+    case WINHTTP_OPTION_ASSURED_NON_BLOCKING_CALLBACKS:
+        if (buflen != sizeof(BOOL))
+        {
+            SetLastError( ERROR_INSUFFICIENT_BUFFER );
+            return FALSE;
+        }
+        FIXME( "WINHTTP_OPTION_ASSURED_NON_BLOCKING_CALLBACKS: %d\n", *(BOOL *)buffer );
+        return TRUE;
+
+    case WINHTTP_OPTION_ENABLE_HTTP2_PLUS_CLIENT_CERT:
+    {
+        FIXME( "WINHTTP_OPTION_ENABLE_HTTP2_PLUS_CLIENT_CERT: %d\n", *(BOOL *)buffer );
+        return TRUE;
+    }
+
+    case WINHTTP_OPTION_AUTOLOGON_POLICY:
+    {
+        if (buflen != sizeof(hdr->logon_policy))
+        {
+            SetLastError( ERROR_INSUFFICIENT_BUFFER );
+            return FALSE;
+        }
+        hdr->logon_policy = *(DWORD *)buffer;
+        TRACE( "logon_policy %#lx\n", hdr->logon_policy );
+        return TRUE;
+    }
+
     default:
         FIXME( "unimplemented option %lu\n", option );
         SetLastError( ERROR_WINHTTP_INVALID_OPTION );
@@ -698,6 +725,7 @@ HINTERNET WINAPI WinHttpConnect( HINTERNET hsession, const WCHAR *server, INTERN
     connect->hdr.context = session->hdr.context;
     connect->hdr.redirect_policy = session->hdr.redirect_policy;
     connect->hdr.decompression = session->hdr.decompression;
+    connect->hdr.logon_policy = session->hdr.logon_policy;
 
     addref_object( &session->hdr );
     connect->session = session;
@@ -739,6 +767,7 @@ static void request_destroy( struct object_header *hdr )
     free( request->verb );
     free( request->path );
     free( request->version );
+    free( request->reply );
     free( request->raw_headers );
     free( request->status_text );
     for (i = 0; i < request->num_headers; i++)
@@ -912,22 +941,18 @@ static BOOL request_query_option( struct object_header *hdr, DWORD option, void 
     }
     case WINHTTP_OPTION_SERVER_CERT_CHAIN_CONTEXT:
     {
-        const CERT_CHAIN_CONTEXT *cert_chain;
+        const CERT_CHAIN_CONTEXT *chain;
 
-        char oid_server_auth[] = szOID_PKIX_KP_SERVER_AUTH;
-        char *server_auth[] = { oid_server_auth };
-
-        CERT_CHAIN_PARA chainPara = { sizeof(chainPara), { 0 } };
-
-        chainPara.RequestedUsage.Usage.cUsageIdentifier = 1;
-        chainPara.RequestedUsage.Usage.rgpszUsageIdentifier = server_auth;
-
-        if (!validate_buffer( buffer, buflen, sizeof(cert_chain) )) return FALSE;
-        if (!CertGetCertificateChain(NULL, request->server_cert, NULL, NULL, &chainPara, 0, NULL, &cert_chain)) return FALSE;
-
-        *(CERT_CHAIN_CONTEXT **)buffer = (CERT_CHAIN_CONTEXT *)cert_chain;
-        *buflen = sizeof(cert_chain);
-
+        if (!validate_buffer( buffer, buflen, sizeof(chain) )) return FALSE;
+        if (!request->netconn || !request->netconn->chain)
+        {
+            SetLastError( ERROR_WINHTTP_INCORRECT_HANDLE_STATE );
+            *(CERT_CHAIN_CONTEXT **)buffer = NULL;
+            return FALSE;
+        }
+        if (!(chain = CertDuplicateCertificateChain( request->netconn->chain ))) return FALSE;
+        *(const CERT_CHAIN_CONTEXT **)buffer = chain;
+        *buflen = sizeof(chain);
         return TRUE;
     }
     case WINHTTP_OPTION_SECURITY_CERTIFICATE_STRUCT:
@@ -982,6 +1007,30 @@ static BOOL request_query_option( struct object_header *hdr, DWORD option, void 
         if (!copy_sockaddr( &local, &info->LocalAddress )) return FALSE;
         if (!copy_sockaddr( remote, &info->RemoteAddress )) return FALSE;
         info->cbSize = sizeof(*info);
+        return TRUE;
+    }
+    case WINHTTP_OPTION_SERVER_CBT:
+    {
+        SecPkgContext_Bindings cbt, *cbt_dest;
+        SECURITY_STATUS status;
+        DWORD size;
+
+        status = QueryContextAttributesW( &request->netconn->ssl_ctx, SECPKG_ATTR_ENDPOINT_BINDINGS, (void *)&cbt );
+        if (status != SEC_E_OK) return FALSE;
+
+        size = sizeof(cbt) + cbt.BindingsLength;
+        if (!validate_buffer( buffer, buflen, size ))
+        {
+            FreeContextBuffer( cbt.Bindings );
+            return FALSE;
+        }
+        cbt_dest = (SecPkgContext_Bindings *)buffer;
+        memcpy( cbt_dest, &cbt, sizeof(cbt) );
+        cbt_dest->Bindings = (SEC_CHANNEL_BINDINGS *)(cbt_dest + 1);
+        memcpy( cbt_dest->Bindings, cbt.Bindings, cbt.BindingsLength );
+        *buflen = size;
+
+        FreeContextBuffer( cbt.Bindings );
         return TRUE;
     }
     case WINHTTP_OPTION_RESOLVE_TIMEOUT:
@@ -1358,7 +1407,7 @@ static BOOL request_set_option( struct object_header *hdr, DWORD option, void *b
         }
         WARN( "currently has no effect\n" );
         request->websocket_receive_buffer_size = *(DWORD *)buffer;
-        TRACE( "websocket_receive_buffer_size %u\n", request->websocket_set_send_buffer_size);
+        TRACE( "websocket_receive_buffer_size %u\n", request->websocket_receive_buffer_size);
         return TRUE;
     }
     case WINHTTP_OPTION_WEB_SOCKET_SEND_BUFFER_SIZE:
@@ -1481,6 +1530,7 @@ HINTERNET WINAPI WinHttpOpenRequest( HINTERNET hconnect, const WCHAR *verb, cons
     request->hdr.context = connect->hdr.context;
     request->hdr.redirect_policy = connect->hdr.redirect_policy;
     request->hdr.decompression = connect->hdr.decompression;
+    request->hdr.logon_policy = connect->hdr.logon_policy;
     init_queue( &request->queue );
 
     addref_object( &connect->hdr );
@@ -1573,10 +1623,10 @@ static BOOL query_option( struct object_header *hdr, DWORD option, void *buffer,
         HTTP_VERSION_INFO *info = buffer;
 
         FIXME( "WINHTTP_OPTION_HTTP_VERSION\n" );
-        if (!validate_buffer( buffer, buflen, sizeof(info) )) return FALSE;
+        if (!validate_buffer( buffer, buflen, sizeof(*info) )) return FALSE;
         info->dwMajorVersion = 1;
         info->dwMinorVersion = 1;
-        *buflen = sizeof(info);
+        *buflen = sizeof(*info);
         return TRUE;
     }
     case WINHTTP_OPTION_CONNECT_RETRIES:
@@ -1585,6 +1635,14 @@ static BOOL query_option( struct object_header *hdr, DWORD option, void *buffer,
         if (!validate_buffer( buffer, buflen, sizeof(DWORD) )) return FALSE;
 
         *(DWORD *)buffer = 0;
+        *buflen = sizeof(DWORD);
+        return TRUE;
+    }
+    case WINHTTP_OPTION_AUTOLOGON_POLICY:
+    {
+        if (!validate_buffer( buffer, buflen, sizeof(DWORD) )) return FALSE;
+
+        *(DWORD *)buffer = hdr->logon_policy;
         *buflen = sizeof(DWORD);
         return TRUE;
     }
@@ -2326,9 +2384,9 @@ static BOOL run_script( char *script, DWORD size, const WCHAR *url, WINHTTP_PROX
     uc.dwSchemeLength = -1;
     uc.dwHostNameLength = -1;
 
-    if (!WinHttpCrackUrl( url, 0, 0, &uc ))
-        return FALSE;
+    if (!WinHttpCrackUrl( url, 0, 0, &uc )) return FALSE;
 
+    if (uc.dwSchemeLength > MAX_SCHEME_LENGTH) return FALSE;
     memcpy( scheme, uc.lpszScheme, uc.dwSchemeLength * sizeof(WCHAR) );
     scheme[uc.dwSchemeLength] = 0;
     wcslwr( scheme );
@@ -2336,6 +2394,7 @@ static BOOL run_script( char *script, DWORD size, const WCHAR *url, WINHTTP_PROX
 
     if (flags & WINHTTP_AUTOPROXY_HOST_LOWERCASE && !(flags & WINHTTP_AUTOPROXY_HOST_KEEPCASE))
     {
+        if (uc.dwHostNameLength > MAX_HOST_NAME_LENGTH) return FALSE;
         memcpy( buf, uc.lpszHostName, uc.dwHostNameLength * sizeof(WCHAR) );
         buf[uc.dwHostNameLength] = 0;
         wcslwr( buf );
@@ -2355,8 +2414,8 @@ static BOOL run_script( char *script, DWORD size, const WCHAR *url, WINHTTP_PROX
     urlA[len_scheme++] = '/';
     WideCharToMultiByte( CP_ACP, 0, hostname, uc.dwHostNameLength, urlA + len_scheme, len_hostname, NULL, NULL );
     hostnameA = urlA + len_scheme;
-    WideCharToMultiByte( CP_ACP, 0, uc.lpszHostName + uc.dwHostNameLength, -1,
-            urlA + len_scheme + len_hostname, len, NULL, NULL );
+    WideCharToMultiByte( CP_ACP, 0, uc.lpszHostName + uc.dwHostNameLength, -1, urlA + len_scheme + len_hostname,
+                         len, NULL, NULL );
 
     buffer.dwStructSize = sizeof(buffer);
     buffer.lpszScriptBuffer = script;
@@ -2759,7 +2818,7 @@ BOOL WINAPI WinHttpTimeFromSystemTime( const SYSTEMTIME *time, LPWSTR string )
 {
     TRACE("%p, %p\n", time, string);
 
-    if (!time || !string)
+    if (!time || !string || time->wDayOfWeek > 6 || time->wMonth < 1 || time->wMonth > 12)
     {
         SetLastError( ERROR_INVALID_PARAMETER );
         return FALSE;

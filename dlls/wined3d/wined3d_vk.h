@@ -381,6 +381,28 @@ struct wined3d_image_vk
     uint64_t command_buffer_id;
 };
 
+static inline void wined3d_init_vk_image_info(VkImageCreateInfo *desc, VkImageType type,
+        VkImageUsageFlags usage, VkFormat vk_format, unsigned int width, unsigned int height, unsigned int depth)
+{
+    desc->sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    desc->pNext = NULL;
+    desc->flags = 0;
+    desc->imageType = type;
+    desc->format = vk_format;
+    desc->extent.width = width;
+    desc->extent.height = height;
+    desc->extent.depth = depth;
+    desc->mipLevels = 1;
+    desc->arrayLayers = 1;
+    desc->samples = 1;
+    desc->tiling = VK_IMAGE_TILING_OPTIMAL;
+    desc->usage = usage;
+    desc->sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    desc->queueFamilyIndexCount = 0;
+    desc->pQueueFamilyIndices = NULL;
+    desc->initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+}
+
 struct wined3d_query_pool_vk
 {
     struct list entry;
@@ -475,6 +497,7 @@ enum wined3d_retired_object_type_vk
     WINED3D_RETIRED_VIDEO_SESSION_VK,
     WINED3D_RETIRED_VIDEO_PARAMETERS_VK,
     WINED3D_RETIRED_AUX_COMMAND_BUFFER_VK,
+    WINED3D_RETIRED_DECODER_VA_VK,
 };
 
 struct wined3d_retired_object_vk
@@ -512,6 +535,7 @@ struct wined3d_retired_object_vk
             struct wined3d_aux_command_pool_vk *pool;
             struct wined3d_aux_command_buffer_vk buffer;
         } aux_command_buffer;
+        uint64_t va_decoder;
     } u;
     uint64_t command_buffer_id;
 };
@@ -748,16 +772,16 @@ VkCommandBuffer wined3d_context_vk_apply_draw_state(struct wined3d_context_vk *c
 void wined3d_context_vk_cleanup(struct wined3d_context_vk *context_vk);
 BOOL wined3d_context_vk_create_bo(struct wined3d_context_vk *context_vk, VkDeviceSize size,
         VkBufferUsageFlags usage, VkMemoryPropertyFlags memory_type, struct wined3d_bo_vk *bo);
-BOOL wined3d_context_vk_create_image(struct wined3d_context_vk *context_vk, VkImageType vk_image_type,
-        VkImageUsageFlags usage, VkFormat vk_format, unsigned int width, unsigned int height, unsigned int depth,
-        unsigned int sample_count, unsigned int mip_levels, unsigned int layer_count, unsigned int flags,
-        const void *next, struct wined3d_image_vk *image);
+bool wined3d_context_vk_create_image(struct wined3d_context_vk *context_vk,
+        const VkImageCreateInfo *desc, struct wined3d_image_vk *image);
 void wined3d_context_vk_destroy_allocator_block(struct wined3d_context_vk *context_vk,
         struct wined3d_allocator_block *block, uint64_t command_buffer_id);
 void wined3d_context_vk_destroy_bo(struct wined3d_context_vk *context_vk,
         const struct wined3d_bo_vk *bo);
 void wined3d_context_vk_destroy_image(struct wined3d_context_vk *context_vk,
         struct wined3d_image_vk *image_vk);
+void wined3d_context_vk_destroy_va_decoder(struct wined3d_context_vk *context_vk,
+        uint64_t handle, uint64_t command_buffer_id);
 void wined3d_context_vk_destroy_vk_buffer_view(struct wined3d_context_vk *context_vk,
         VkBufferView vk_view, uint64_t command_buffer_id);
 void wined3d_context_vk_destroy_vk_framebuffer(struct wined3d_context_vk *context_vk,
@@ -792,6 +816,7 @@ void wined3d_context_vk_image_barrier(struct wined3d_context_vk *context_vk,
         VkImageLayout new_layout, VkImage image, const VkImageSubresourceRange *range);
 HRESULT wined3d_context_vk_init(struct wined3d_context_vk *context_vk,
         struct wined3d_swapchain *swapchain);
+void wined3d_context_vk_remove_graphics_pipelines(struct wined3d_context_vk *context_vk, VkShaderModule vk_module);
 void wined3d_context_vk_submit_command_buffer(struct wined3d_context_vk *context_vk,
         unsigned int wait_semaphore_count, const VkSemaphore *wait_semaphores, const VkPipelineStageFlags *wait_stages,
         unsigned int signal_semaphore_count, const VkSemaphore *signal_semaphores);
@@ -964,6 +989,7 @@ struct wined3d_texture_vk
     struct wined3d_image_vk image;
     enum VkImageLayout layout;
     uint32_t bind_mask;
+    uint64_t image_generation;
 
     VkDescriptorImageInfo default_image_info;
 };
@@ -1035,8 +1061,9 @@ struct wined3d_rendertarget_view_vk
 {
     struct wined3d_rendertarget_view v;
 
-    VkImageView vk_image_view;
+    unsigned int view_count;
     uint64_t command_buffer_id;
+    VkImageView vk_image_view[1];
 };
 
 static inline struct wined3d_rendertarget_view_vk *wined3d_rendertarget_view_vk(
@@ -1056,10 +1083,14 @@ static inline VkImageView wined3d_rendertarget_view_vk_get_image_view(struct win
 {
     struct wined3d_texture_vk *texture_vk;
 
-    if (rtv_vk->vk_image_view)
-        return rtv_vk->vk_image_view;
-
     texture_vk = wined3d_texture_vk(wined3d_texture_from_resource(rtv_vk->v.resource));
+    if (rtv_vk->vk_image_view[0])
+    {
+        if (texture_vk->t.swapchain)
+            return rtv_vk->vk_image_view[texture_vk->t.swapchain->current_buffer_index];
+        return rtv_vk->vk_image_view[0];
+    }
+
     return wined3d_texture_vk_get_default_image_info(texture_vk, context_vk)->imageView;
 }
 
@@ -1076,6 +1107,7 @@ struct wined3d_view_vk
         VkDescriptorImageInfo vk_image_info;
     } u;
     uint64_t command_buffer_id;
+    uint64_t image_generation;
 };
 
 struct wined3d_shader_resource_view_vk
@@ -1105,6 +1137,8 @@ void wined3d_shader_resource_view_vk_update_buffer(struct wined3d_shader_resourc
         struct wined3d_context_vk *context_vk);
 void wined3d_shader_resource_view_vk_update_layout(struct wined3d_shader_resource_view_vk *srv_vk,
         VkImageLayout layout);
+const VkDescriptorImageInfo *wined3d_shader_resource_view_vk_get_image_info(
+        struct wined3d_shader_resource_view_vk *srv_vk, struct wined3d_context_vk *context_vk);
 
 struct wined3d_unordered_access_view_vk
 {
@@ -1149,6 +1183,8 @@ static inline struct wined3d_decoder_output_view_vk *wined3d_decoder_output_view
 HRESULT wined3d_decoder_output_view_vk_init(struct wined3d_decoder_output_view_vk *view_vk,
         const struct wined3d_view_desc *desc, struct wined3d_texture *texture,
         void *parent, const struct wined3d_parent_ops *parent_ops);
+
+void wined3d_decoder_va_vk_destroy_va_decoder(struct wined3d_device_vk *device_vk, uint64_t handle);
 
 struct wined3d_swapchain_vk
 {

@@ -97,34 +97,41 @@ static BOOL lookup_dynamic_vars(dynamic_var_t *var, const WCHAR *name, ref_t *re
     return FALSE;
 }
 
-static BOOL lookup_global_vars(ScriptDisp *script, const WCHAR *name, ref_t *ref)
+static void ref_from_entry(scriptdisp_entry_t *member, ref_t *ref)
 {
-    dynamic_var_t *var = script_disp_find_var(script, name);
-
-    if(!var)
-        return FALSE;
-
-    ref->type = var->is_const ? REF_CONST : REF_VAR;
-    ref->u.v = &var->v;
-    return TRUE;
+    switch(member->type) {
+    case SCRIPTDISP_VAR:
+        ref->type = member->u.var->is_const ? REF_CONST : REF_VAR;
+        ref->u.v = &member->u.var->v;
+        break;
+    case SCRIPTDISP_FUNC:
+        ref->type = REF_FUNC;
+        ref->u.f = member->u.func;
+        break;
+    case SCRIPTDISP_HOSTPROP:
+    case SCRIPTDISP_BUILTIN:
+        ref->type = REF_DISP;
+        ref->u.d.disp = member->u.host.disp;
+        ref->u.d.id = member->u.host.id;
+        break;
+    }
 }
 
-static BOOL lookup_global_funcs(ScriptDisp *script, const WCHAR *name, ref_t *ref)
+/* A global name maps to a single member, so one lookup covers variables,
+   functions and host properties cached through a named item's dispatch. */
+static scriptdisp_entry_t *lookup_global_member(ScriptDisp *script, const WCHAR *name, ref_t *ref)
 {
-    function_t *func = script_disp_find_func(script, name);
+    scriptdisp_entry_t *member = script_disp_find_member(script, name);
 
-    if(func) {
-        ref->type = REF_FUNC;
-        ref->u.f = func;
-        return TRUE;
-    }
-
-    return FALSE;
+    if(member)
+        ref_from_entry(member, ref);
+    return member;
 }
 
 static HRESULT lookup_identifier(exec_ctx_t *ctx, BSTR name, vbdisp_invoke_type_t invoke_type, ref_t *ref)
 {
     ScriptDisp *script_obj = ctx->script->script_obj;
+    scriptdisp_entry_t *member;
     named_item_t *item;
     unsigned i;
     DISPID id;
@@ -202,9 +209,7 @@ static HRESULT lookup_identifier(exec_ctx_t *ctx, BSTR name, vbdisp_invoke_type_
     }
 
     if(ctx->code->named_item) {
-        if(lookup_global_vars(ctx->code->named_item->script_obj, name, ref))
-            return S_OK;
-        if(lookup_global_funcs(ctx->code->named_item->script_obj, name, ref))
+        if(lookup_global_member(ctx->code->named_item->script_obj, name, ref))
             return S_OK;
     }
 
@@ -213,6 +218,10 @@ static HRESULT lookup_identifier(exec_ctx_t *ctx, BSTR name, vbdisp_invoke_type_
     {
         hres = disp_get_id(ctx->func->code_ctx->named_item->disp, name, invoke_type, TRUE, &id);
         if(SUCCEEDED(hres)) {
+            /* Cache the host property in the item's tree; subsequent lookups
+               find it directly and never query the host dispatch again. */
+            script_disp_add_hostprop(ctx->code->named_item->script_obj, name,
+                    ctx->func->code_ctx->named_item->disp, id);
             ref->type = REF_DISP;
             ref->u.d.disp = ctx->func->code_ctx->named_item->disp;
             ref->u.d.id = id;
@@ -220,19 +229,11 @@ static HRESULT lookup_identifier(exec_ctx_t *ctx, BSTR name, vbdisp_invoke_type_
         }
     }
 
-    if(lookup_global_vars(script_obj, name, ref))
-        return S_OK;
-    if(lookup_global_funcs(script_obj, name, ref))
+    if(lookup_global_member(script_obj, name, ref))
         return S_OK;
 
-    hres = get_builtin_id(ctx->script->global_obj, name, &id);
-    if(SUCCEEDED(hres)) {
-        ref->type = REF_DISP;
-        ref->u.d.disp = &ctx->script->global_obj->IDispatch_iface;
-        ref->u.d.id = id;
-        return S_OK;
-    }
-
+    /* A visible named item shadows a builtin function of the same name (global
+       members of host objects do not), so it is resolved first. */
     item = lookup_named_item(ctx->script, name, SCRIPTITEM_ISVISIBLE);
     if(item && item->disp) {
         ref->type = REF_OBJ;
@@ -240,10 +241,30 @@ static HRESULT lookup_identifier(exec_ctx_t *ctx, BSTR name, vbdisp_invoke_type_
         return S_OK;
     }
 
+    hres = get_builtin_id(ctx->script->global_obj, name, &id);
+    if(SUCCEEDED(hres)) {
+        /* Cache the builtin in the global tree; subsequent lookups find it
+           there and skip the named item and builtin lookups entirely. */
+        script_disp_add_builtin(script_obj, name, &ctx->script->global_obj->IDispatch_iface, id);
+        ref->type = REF_DISP;
+        ref->u.d.disp = &ctx->script->global_obj->IDispatch_iface;
+        ref->u.d.id = id;
+        return S_OK;
+    }
+
     LIST_FOR_EACH_ENTRY(item, &ctx->script->named_items, named_item_t, entry) {
         if((item->flags & SCRIPTITEM_GLOBALMEMBERS)) {
+            if(item->script_obj && (member = script_disp_find_member(item->script_obj, name))
+               && member->type == SCRIPTDISP_HOSTPROP) {
+                ref->type = REF_DISP;
+                ref->u.d.disp = member->u.host.disp;
+                ref->u.d.id = member->u.host.id;
+                return S_OK;
+            }
             hres = disp_get_id(item->disp, name, invoke_type, FALSE, &id);
             if(SUCCEEDED(hres)) {
+                if(item->script_obj)
+                    script_disp_add_hostprop(item->script_obj, name, item->disp, id);
                 ref->type = REF_DISP;
                 ref->u.d.disp = item->disp;
                 ref->u.d.id = id;
@@ -296,7 +317,8 @@ static HRESULT add_dynamic_var(exec_ctx_t *ctx, const WCHAR *name,
         }
         {
             new_var->index = script_obj->global_vars_cnt;
-            rb_put(&script_obj->var_tree, new_var->name, &new_var->entry);
+            if(!script_disp_add_var(script_obj, new_var))
+                return E_OUTOFMEMORY;
         }
         script_obj->global_vars[script_obj->global_vars_cnt++] = new_var;
     }else {
@@ -316,6 +338,13 @@ void clear_ei(EXCEPINFO *ei)
     memset(ei, 0, sizeof(*ei));
 }
 
+void clear_error(script_ctx_t *ctx)
+{
+    clear_ei(&ctx->ei);
+    SysFreeString(ctx->ei_identifier);
+    ctx->ei_identifier = NULL;
+}
+
 void clear_error_loc(script_ctx_t *ctx)
 {
     if(ctx->error_loc_code) {
@@ -324,34 +353,49 @@ void clear_error_loc(script_ctx_t *ctx)
     }
 }
 
-static HRESULT throw_error(script_ctx_t *ctx, HRESULT error, const WCHAR *identifier)
+void clear_interrupt(script_ctx_t *ctx)
 {
-    BSTR desc, source;
+    EnterCriticalSection(&ctx->interrupt_cs);
+    if(ctx->interrupt == INTERRUPT_PENDING) {
+        clear_ei(&ctx->interrupt_ei);
+        InterlockedExchange(&ctx->interrupt, INTERRUPT_NONE);
+    }
+    LeaveCriticalSection(&ctx->interrupt_cs);
+}
 
-    desc = get_vbscript_string(HRESULT_CODE(error));
-    if(desc && identifier) {
-        unsigned desc_len = SysStringLen(desc);
-        unsigned ident_len = lstrlenW(identifier);
-        /* format: "Error text: 'identifier'" */
-        BSTR new_desc = SysAllocStringLen(NULL, desc_len + 3 + ident_len + 1);
-        if(new_desc) {
-            memcpy(new_desc, desc, desc_len * sizeof(WCHAR));
-            new_desc[desc_len] = ':';
-            new_desc[desc_len + 1] = ' ';
-            new_desc[desc_len + 2] = '\'';
-            memcpy(new_desc + desc_len + 3, identifier, ident_len * sizeof(WCHAR));
-            new_desc[desc_len + 3 + ident_len] = '\'';
-            SysFreeString(desc);
-            desc = new_desc;
+static HRESULT raise_interrupt(script_ctx_t *ctx)
+{
+    clear_error(ctx);
+
+    EnterCriticalSection(&ctx->interrupt_cs);
+    ctx->ei = ctx->interrupt_ei;
+    ctx->ei.bstrSource = SysAllocString(ctx->interrupt_ei.bstrSource);
+    ctx->ei.bstrDescription = SysAllocString(ctx->interrupt_ei.bstrDescription);
+    ctx->ei.bstrHelpFile = SysAllocString(ctx->interrupt_ei.bstrHelpFile);
+    LeaveCriticalSection(&ctx->interrupt_cs);
+
+    if(!ctx->ei.scode) {
+        if(ctx->ei.wCode) {
+            ctx->ei.scode = MAKE_VBSERROR(ctx->ei.wCode);
+            ctx->ei.wCode = 0;
+        }else {
+            ctx->ei.scode = E_FAIL;
         }
     }
+    return SCRIPT_E_RECORDED;
+}
 
-    source = get_vbscript_string(VBS_RUNTIME_ERROR);
-
-    clear_ei(&ctx->ei);
+/* The identifier is not part of the error description visible to scripts
+   through the Err object; report_script_error appends it to the description
+   passed to the host. */
+static HRESULT throw_error(script_ctx_t *ctx, HRESULT error, const WCHAR *identifier)
+{
+    clear_error(ctx);
     ctx->ei.scode = error;
-    ctx->ei.bstrDescription = desc;
-    ctx->ei.bstrSource = source;
+    ctx->ei.bstrDescription = get_vbscript_string(HRESULT_CODE(error));
+    ctx->ei.bstrSource = get_vbscript_string(VBS_RUNTIME_ERROR);
+    if(identifier)
+        ctx->ei_identifier = SysAllocString(identifier);
     return SCRIPT_E_RECORDED;
 }
 
@@ -892,6 +936,42 @@ static HRESULT interp_mget(exec_ctx_t *ctx)
     return stack_push(ctx, &res);
 }
 
+static HRESULT interp_local(exec_ctx_t *ctx)
+{
+    const int arg = ctx->instr->arg1.lng;
+    VARIANT *v;
+    VARIANT r;
+
+    if(arg < 0)
+        v = ctx->args - arg - 1;
+    else
+        v = ctx->vars + arg;
+
+    TRACE("%s\n", debugstr_variant(v));
+
+    if(V_VT(v) == (VT_BYREF|VT_VARIANT))
+        v = V_VARIANTREF(v);
+
+    V_VT(&r) = VT_BYREF|VT_VARIANT;
+    V_BYREF(&r) = v;
+    return stack_push(ctx, &r);
+}
+
+static HRESULT interp_local_prop(exec_ctx_t *ctx)
+{
+    const unsigned arg = ctx->instr->arg1.uint;
+    VARIANT *v;
+    VARIANT r;
+
+    v = ctx->vbthis->props + arg;
+
+    TRACE("%s\n", debugstr_variant(v));
+
+    V_VT(&r) = VT_BYREF|VT_VARIANT;
+    V_BYREF(&r) = v;
+    return stack_push(ctx, &r);
+}
+
 static HRESULT interp_ident(exec_ctx_t *ctx)
 {
     BSTR identifier = ctx->instr->arg1.bstr;
@@ -940,6 +1020,50 @@ static HRESULT assign_value(exec_ctx_t *ctx, VARIANT *dst, VARIANT *src, WORD fl
     return S_OK;
 }
 
+static HRESULT assign_local_var(exec_ctx_t *ctx, VARIANT *v, WORD flags, DISPPARAMS *dp)
+{
+    HRESULT hres;
+
+    if(V_VT(v) == (VT_VARIANT|VT_BYREF))
+        v = V_VARIANTREF(v);
+
+    if(arg_cnt(dp)) {
+        SAFEARRAY *array;
+
+        if(V_VT(v) == VT_DISPATCH)
+            return disp_propput(ctx->script, V_DISPATCH(v), DISPID_VALUE, flags, dp);
+
+        if(!(V_VT(v) & VT_ARRAY))
+            return DISP_E_TYPEMISMATCH;
+
+        switch(V_VT(v)) {
+        case VT_ARRAY|VT_BYREF|VT_VARIANT:
+            array = *V_ARRAYREF(v);
+            break;
+        case VT_ARRAY|VT_VARIANT:
+            array = V_ARRAY(v);
+            break;
+        default:
+            FIXME("Unsupported array type %x\n", V_VT(v));
+            return E_NOTIMPL;
+        }
+
+        if(!array) {
+            WARN("null array\n");
+            return MAKE_VBSERROR(VBSE_OUT_OF_BOUNDS);
+        }
+
+        hres = array_access(array, dp, &v);
+        if(FAILED(hres))
+            return hres;
+    }else if(V_VT(v) == (VT_ARRAY|VT_BYREF|VT_VARIANT)) {
+        FIXME("non-array assign\n");
+        return E_NOTIMPL;
+    }
+
+    return assign_value(ctx, v, dp->rgvarg, flags);
+}
+
 static HRESULT assign_ident(exec_ctx_t *ctx, BSTR name, WORD flags, DISPPARAMS *dp)
 {
     ref_t ref;
@@ -950,51 +1074,9 @@ static HRESULT assign_ident(exec_ctx_t *ctx, BSTR name, WORD flags, DISPPARAMS *
         return hres;
 
     switch(ref.type) {
-    case REF_VAR: {
-        VARIANT *v = ref.u.v;
-
-        if(V_VT(v) == (VT_VARIANT|VT_BYREF))
-            v = V_VARIANTREF(v);
-
-        if(arg_cnt(dp)) {
-            SAFEARRAY *array;
-
-            if(V_VT(v) == VT_DISPATCH) {
-                hres = disp_propput(ctx->script, V_DISPATCH(v), DISPID_VALUE, flags, dp);
-                break;
-            }
-
-            if(!(V_VT(v) & VT_ARRAY))
-                return DISP_E_TYPEMISMATCH;
-
-            switch(V_VT(v)) {
-            case VT_ARRAY|VT_BYREF|VT_VARIANT:
-                array = *V_ARRAYREF(v);
-                break;
-            case VT_ARRAY|VT_VARIANT:
-                array = V_ARRAY(v);
-                break;
-            default:
-                FIXME("Unsupported array type %x\n", V_VT(v));
-                return E_NOTIMPL;
-            }
-
-            if(!array) {
-                WARN("null array\n");
-                return MAKE_VBSERROR(VBSE_OUT_OF_BOUNDS);
-            }
-
-            hres = array_access(array, dp, &v);
-            if(FAILED(hres))
-                return hres;
-        }else if(V_VT(v) == (VT_ARRAY|VT_BYREF|VT_VARIANT)) {
-            FIXME("non-array assign\n");
-            return E_NOTIMPL;
-        }
-
-        hres = assign_value(ctx, v, dp->rgvarg, flags);
+    case REF_VAR:
+        hres = assign_local_var(ctx, ref.u.v, flags, dp);
         break;
-    }
     case REF_DISP:
         hres = disp_propput(ctx->script, ref.u.d.disp, ref.u.d.id, flags, dp);
         break;
@@ -1059,6 +1141,92 @@ static HRESULT interp_set_ident(exec_ctx_t *ctx)
 
     vbstack_to_dp(ctx, arg_cnt, TRUE, &dp);
     hres = assign_ident(ctx, arg, DISPATCH_PROPERTYPUTREF, &dp);
+    if(FAILED(hres))
+        return hres;
+
+    stack_popn(ctx, arg_cnt + 1);
+    return S_OK;
+}
+
+static HRESULT interp_assign_local(exec_ctx_t *ctx)
+{
+    const int ref = ctx->instr->arg1.lng;
+    const unsigned arg_cnt = ctx->instr->arg2.uint;
+    VARIANT *v;
+    DISPPARAMS dp;
+    HRESULT hres;
+
+    v = ref < 0 ? ctx->args - ref - 1 : ctx->vars + ref;
+
+    TRACE("%d\n", ref);
+
+    vbstack_to_dp(ctx, arg_cnt, TRUE, &dp);
+    hres = assign_local_var(ctx, v, DISPATCH_PROPERTYPUT, &dp);
+    if(FAILED(hres))
+        return hres;
+
+    stack_popn(ctx, arg_cnt+1);
+    return S_OK;
+}
+
+static HRESULT interp_set_local(exec_ctx_t *ctx)
+{
+    const int ref = ctx->instr->arg1.lng;
+    const unsigned arg_cnt = ctx->instr->arg2.uint;
+    VARIANT *v;
+    DISPPARAMS dp;
+    HRESULT hres;
+
+    v = ref < 0 ? ctx->args - ref - 1 : ctx->vars + ref;
+
+    TRACE("%d %u\n", ref, arg_cnt);
+
+    hres = stack_assume_disp(ctx, arg_cnt, NULL);
+    if(FAILED(hres))
+        return hres;
+
+    vbstack_to_dp(ctx, arg_cnt, TRUE, &dp);
+    hres = assign_local_var(ctx, v, DISPATCH_PROPERTYPUTREF, &dp);
+    if(FAILED(hres))
+        return hres;
+
+    stack_popn(ctx, arg_cnt + 1);
+    return S_OK;
+}
+
+static HRESULT interp_assign_local_prop(exec_ctx_t *ctx)
+{
+    const unsigned ref = ctx->instr->arg1.uint;
+    const unsigned arg_cnt = ctx->instr->arg2.uint;
+    DISPPARAMS dp;
+    HRESULT hres;
+
+    TRACE("%u\n", ref);
+
+    vbstack_to_dp(ctx, arg_cnt, TRUE, &dp);
+    hres = assign_local_var(ctx, ctx->vbthis->props + ref, DISPATCH_PROPERTYPUT, &dp);
+    if(FAILED(hres))
+        return hres;
+
+    stack_popn(ctx, arg_cnt+1);
+    return S_OK;
+}
+
+static HRESULT interp_set_local_prop(exec_ctx_t *ctx)
+{
+    const unsigned ref = ctx->instr->arg1.uint;
+    const unsigned arg_cnt = ctx->instr->arg2.uint;
+    DISPPARAMS dp;
+    HRESULT hres;
+
+    TRACE("%u %u\n", ref, arg_cnt);
+
+    hres = stack_assume_disp(ctx, arg_cnt, NULL);
+    if(FAILED(hres))
+        return hres;
+
+    vbstack_to_dp(ctx, arg_cnt, TRUE, &dp);
+    hres = assign_local_var(ctx, ctx->vbthis->props + ref, DISPATCH_PROPERTYPUTREF, &dp);
     if(FAILED(hres))
         return hres;
 
@@ -1411,6 +1579,13 @@ static HRESULT interp_dim(exec_ctx_t *ctx)
         assert(var != NULL);
         v = &var->v;
         array_ref = &var->array;
+
+        /* A separate ExecuteGlobal can re-encounter a name that was already
+         * Dim'd as an array in an earlier compile unit. Native rejects this
+         * with err 13 regardless of whether the existing array is fixed or
+         * dynamic. Re-Dim'ing an existing scalar (V_VT_EMPTY) is allowed. */
+        if(V_ISARRAY(v))
+            return MAKE_VBSERROR(VBSE_TYPE_MISMATCH);
     }else {
         ref_t ref;
 
@@ -1605,91 +1780,11 @@ static HRESULT interp_redim_preserve(exec_ctx_t *ctx)
     return hres;
 }
 
-static HRESULT interp_erase(exec_ctx_t *ctx)
+static HRESULT do_for_step(exec_ctx_t *ctx, VARIANT *loop_var)
 {
-    const BSTR identifier = ctx->instr->arg1.bstr;
-    VARIANT *v;
-    SAFEARRAY *array;
-    ref_t ref;
-    HRESULT hres;
-
-    TRACE("%s\n", debugstr_w(identifier));
-
-    hres = lookup_identifier(ctx, identifier, VBDISP_LET, &ref);
-    if(FAILED(hres))
-        return hres;
-
-    if(ref.type == REF_NONE) {
-        if(ctx->func->code_ctx->option_explicit)
-            return MAKE_VBSERROR(VBSE_VARIABLE_UNDEFINED);
-        return MAKE_VBSERROR(VBSE_TYPE_MISMATCH);
-    }
-
-    if(ref.type != REF_VAR)
-        return MAKE_VBSERROR(VBSE_TYPE_MISMATCH);
-
-
-    v = ref.u.v;
-    if(V_VT(v) == (VT_VARIANT|VT_BYREF))
-        v = V_VARIANTREF(v);
-
-    if(!(V_VT(v) & VT_ARRAY)) {
-        WARN("Erase on non-array type %d\n", V_VT(v));
-        return MAKE_VBSERROR(VBSE_TYPE_MISMATCH);
-    }
-
-    array = V_ISBYREF(v) ? *V_ARRAYREF(v) : V_ARRAY(v);
-    if(!array)
-        return S_OK;
-
-    if(array->fFeatures & FADF_FIXEDSIZE) {
-        /* Fixed-size array: reinitialize all elements to default values. */
-        unsigned i, element_cnt = 1;
-        VARIANT *data;
-
-        for(i = 0; i < array->cDims; i++)
-            element_cnt *= array->rgsabound[i].cElements;
-
-        hres = SafeArrayAccessData(array, (void**)&data);
-        if(SUCCEEDED(hres)) {
-            for(i = 0; i < element_cnt; i++)
-                VariantClear(&data[i]);
-            SafeArrayUnaccessData(array);
-        }
-    }else {
-        /* Dynamic array: deallocate it. */
-        SafeArrayDestroy(array);
-        if(V_ISBYREF(v))
-            *V_ARRAYREF(v) = NULL;
-        else
-            V_ARRAY(v) = NULL;
-    }
-
-    return hres;
-}
-
-static HRESULT interp_step(exec_ctx_t *ctx)
-{
-    const BSTR ident = ctx->instr->arg2.bstr;
     BOOL gteq_zero;
     VARIANT zero;
-    ref_t ref;
     HRESULT hres;
-
-    TRACE("%s\n", debugstr_w(ident));
-
-    /* If to and step are VT_EMPTY, the For loop was not properly initialized
-     * (expression evaluation failed during On Error Resume Next). Set error 92
-     * and exit the loop. */
-    if(V_VT(stack_top(ctx, 0)) == VT_EMPTY && V_VT(stack_top(ctx, 1)) == VT_EMPTY) {
-        WARN("For loop not initialized\n");
-        clear_ei(&ctx->script->ei);
-        ctx->script->ei.scode = MAKE_VBSERROR(VBSE_FOR_LOOP_NOT_INITIALIZED);
-        map_vbs_exception(&ctx->script->ei);
-        stack_popn(ctx, 3);
-        instr_jmp(ctx, ctx->instr->arg1.uint);
-        return S_OK;
-    }
 
     V_VT(&zero) = VT_I2;
     V_I2(&zero) = 0;
@@ -1699,16 +1794,7 @@ static HRESULT interp_step(exec_ctx_t *ctx)
 
     gteq_zero = hres == VARCMP_GT || hres == VARCMP_EQ;
 
-    hres = lookup_identifier(ctx, ident, VBDISP_ANY, &ref);
-    if(FAILED(hres))
-        return hres;
-
-    if(ref.type != REF_VAR) {
-        FIXME("%s is not REF_VAR\n", debugstr_w(ident));
-        return E_FAIL;
-    }
-
-    hres = VarCmp(ref.u.v, stack_top(ctx, 1), ctx->script->lcid, 0);
+    hres = VarCmp(loop_var, stack_top(ctx, 1), ctx->script->lcid, 0);
     if(FAILED(hres))
         goto loop_not_initialized;
 
@@ -1727,6 +1813,61 @@ loop_not_initialized:
     return hres;
 }
 
+static HRESULT interp_step(exec_ctx_t *ctx)
+{
+    const BSTR ident = ctx->instr->arg2.bstr;
+    ref_t ref;
+    HRESULT hres;
+
+    TRACE("%s\n", debugstr_w(ident));
+
+    /* If to and step are VT_EMPTY, the For loop was not properly initialized
+     * (expression evaluation failed during On Error Resume Next). Set error 92
+     * and exit the loop. */
+    if(V_VT(stack_top(ctx, 0)) == VT_EMPTY && V_VT(stack_top(ctx, 1)) == VT_EMPTY) {
+        WARN("For loop not initialized\n");
+        clear_error(ctx->script);
+        ctx->script->ei.scode = MAKE_VBSERROR(VBSE_FOR_LOOP_NOT_INITIALIZED);
+        map_vbs_exception(&ctx->script->ei);
+        stack_popn(ctx, 3);
+        instr_jmp(ctx, ctx->instr->arg1.uint);
+        return S_OK;
+    }
+
+    hres = lookup_identifier(ctx, ident, VBDISP_ANY, &ref);
+    if(FAILED(hres))
+        return hres;
+
+    if(ref.type != REF_VAR) {
+        FIXME("%s is not REF_VAR\n", debugstr_w(ident));
+        return E_FAIL;
+    }
+
+    return do_for_step(ctx, ref.u.v);
+}
+
+static HRESULT interp_step_local(exec_ctx_t *ctx)
+{
+    const int ref = ctx->instr->arg2.lng;
+    VARIANT *v;
+
+    TRACE("%d\n", ref);
+
+    v = ref < 0 ? ctx->args - ref - 1 : ctx->vars + ref;
+
+    if(V_VT(stack_top(ctx, 0)) == VT_EMPTY && V_VT(stack_top(ctx, 1)) == VT_EMPTY) {
+        WARN("For loop not initialized\n");
+        clear_error(ctx->script);
+        ctx->script->ei.scode = MAKE_VBSERROR(VBSE_FOR_LOOP_NOT_INITIALIZED);
+        map_vbs_exception(&ctx->script->ei);
+        stack_popn(ctx, 3);
+        instr_jmp(ctx, ctx->instr->arg1.uint);
+        return S_OK;
+    }
+
+    return do_for_step(ctx, v);
+}
+
 static HRESULT interp_newenum(exec_ctx_t *ctx)
 {
     variant_val_t v;
@@ -1742,11 +1883,17 @@ static HRESULT interp_newenum(exec_ctx_t *ctx)
     switch(V_VT(v.v)) {
     case VT_DISPATCH|VT_BYREF:
     case VT_DISPATCH: {
+        IDispatch *disp = V_ISBYREF(v.v) ? *V_DISPATCHREF(v.v) : V_DISPATCH(v.v);
         IEnumVARIANT *iter;
         DISPPARAMS dp = {0};
         VARIANT iterv;
 
-        hres = disp_call(ctx->script, V_ISBYREF(v.v) ? *V_DISPATCHREF(v.v) : V_DISPATCH(v.v), DISPID_NEWENUM, TRUE, &dp, &iterv);
+        if(!disp) {
+            release_val(&v);
+            return MAKE_VBSERROR(VBSE_NOT_ENUM);
+        }
+
+        hres = disp_call(ctx->script, disp, DISPID_NEWENUM, TRUE, &dp, &iterv);
         release_val(&v);
         if(FAILED(hres))
             return hres;
@@ -1905,6 +2052,15 @@ static HRESULT interp_retval(exec_ctx_t *ctx)
     return S_OK;
 }
 
+static HRESULT interp_throw(exec_ctx_t *ctx)
+{
+    const HRESULT hres = ctx->instr->arg1.uint;
+
+    TRACE("%08lx\n", hres);
+
+    return hres;
+}
+
 static HRESULT interp_stop(exec_ctx_t *ctx)
 {
     WARN("\n");
@@ -1963,7 +2119,7 @@ static HRESULT interp_errmode(exec_ctx_t *ctx)
     TRACE("%d\n", err_mode);
 
     ctx->resume_next = err_mode;
-    clear_ei(&ctx->script->ei);
+    clear_error(ctx->script);
     return S_OK;
 }
 
@@ -2090,6 +2246,31 @@ static inline void coerce_empty_to_i2(variant_val_t *val)
     val->owned = TRUE;
 }
 
+/* Native And/Or/Imp coerce a BSTR operand to a number when it parses as one,
+ * falling back to a Boolean conversion otherwise. VarXor already does this
+ * internally; VarAnd/VarOr/VarImp do not, so VBScript needs to coerce first. */
+static HRESULT coerce_str_to_num_or_bool(variant_val_t *val)
+{
+    DOUBLE d;
+    HRESULT hres;
+    VARTYPE target;
+
+    if(V_VT(val->v) != VT_BSTR)
+        return S_OK;
+
+    target = SUCCEEDED(VarR8FromStr(V_BSTR(val->v), LOCALE_USER_DEFAULT, 0, &d)) ? VT_I4 : VT_BOOL;
+    VariantInit(&val->store);
+    hres = VariantChangeType(&val->store, val->v, VARIANT_LOCALBOOL, target);
+    if(FAILED(hres))
+        return hres;
+
+    if(val->owned)
+        VariantClear(val->v);
+    val->v = &val->store;
+    val->owned = TRUE;
+    return S_OK;
+}
+
 static HRESULT interp_not(exec_ctx_t *ctx)
 {
     variant_val_t val;
@@ -2127,7 +2308,11 @@ static HRESULT interp_and(exec_ctx_t *ctx)
     if(SUCCEEDED(hres)) {
         coerce_empty_to_i4(&l);
         coerce_empty_to_i4(&r);
-        hres = VarAnd(l.v, r.v, &v);
+        hres = coerce_str_to_num_or_bool(&l);
+        if(SUCCEEDED(hres))
+            hres = coerce_str_to_num_or_bool(&r);
+        if(SUCCEEDED(hres))
+            hres = VarAnd(l.v, r.v, &v);
         release_val(&l);
     }
     release_val(&r);
@@ -2153,7 +2338,11 @@ static HRESULT interp_or(exec_ctx_t *ctx)
     if(SUCCEEDED(hres)) {
         coerce_empty_to_i4(&l);
         coerce_empty_to_i4(&r);
-        hres = VarOr(l.v, r.v, &v);
+        hres = coerce_str_to_num_or_bool(&l);
+        if(SUCCEEDED(hres))
+            hres = coerce_str_to_num_or_bool(&r);
+        if(SUCCEEDED(hres))
+            hres = VarOr(l.v, r.v, &v);
         release_val(&l);
     }
     release_val(&r);
@@ -2241,7 +2430,11 @@ static HRESULT interp_imp(exec_ctx_t *ctx)
         } else {
             coerce_empty_to_i4(&l);
             coerce_empty_to_i4(&r);
-            hres = VarImp(l.v, r.v, &v);
+            hres = coerce_str_to_num_or_bool(&l);
+            if(SUCCEEDED(hres))
+                hres = coerce_str_to_num_or_bool(&r);
+            if(SUCCEEDED(hres))
+                hres = VarImp(l.v, r.v, &v);
         }
         release_val(&l);
     }
@@ -2281,6 +2474,11 @@ static HRESULT var_cmp(exec_ctx_t *ctx, VARIANT *l, VARIANT *r, unsigned flags)
     VARTYPE rvt = V_VT(r) & VT_TYPEMASK;
 
     TRACE("%s %s\n", debugstr_variant(l), debugstr_variant(r));
+
+    /* Comparing an array raises type mismatch on native; VarCmp would instead
+     * fail with DISP_E_BADVARTYPE (the unsupported-type error 458). */
+    if((V_VT(l) & VT_ARRAY) || (V_VT(r) & VT_ARRAY))
+        return MAKE_VBSERROR(VBSE_TYPE_MISMATCH);
 
     if(is_unsupported_script_vt(lvt) || is_unsupported_script_vt(rvt))
         return MAKE_VBSERROR(VBSE_INVALID_TYPELIB_VARIABLE);
@@ -2778,10 +2976,23 @@ static HRESULT interp_neg(exec_ctx_t *ctx)
     return stack_push(ctx, &v);
 }
 
+static HRESULT do_incc(exec_ctx_t *ctx, VARIANT *v)
+{
+    VARIANT tmp;
+    HRESULT hres;
+
+    hres = VarAdd(stack_top(ctx, 0), v, &tmp);
+    if(FAILED(hres))
+        return hres;
+
+    VariantClear(v);
+    *v = tmp;
+    return S_OK;
+}
+
 static HRESULT interp_incc(exec_ctx_t *ctx)
 {
     const BSTR ident = ctx->instr->arg1.bstr;
-    VARIANT v;
     ref_t ref;
     HRESULT hres;
 
@@ -2796,13 +3007,16 @@ static HRESULT interp_incc(exec_ctx_t *ctx)
         return E_FAIL;
     }
 
-    hres = VarAdd(stack_top(ctx, 0), ref.u.v, &v);
-    if(FAILED(hres))
-        return hres;
+    return do_incc(ctx, ref.u.v);
+}
 
-    VariantClear(ref.u.v);
-    *ref.u.v = v;
-    return S_OK;
+static HRESULT interp_incc_local(exec_ctx_t *ctx)
+{
+    const int ref = ctx->instr->arg1.lng;
+
+    TRACE("%d\n", ref);
+
+    return do_incc(ctx, ref < 0 ? ctx->args - ref - 1 : ctx->vars + ref);
 }
 
 static HRESULT interp_with(exec_ctx_t *ctx)
@@ -2837,11 +3051,19 @@ OP_LIST
 #undef X
 };
 
+/* Fixed-size script arrays are marked FADF_STATIC to match native, which makes
+ * SafeArrayDestroy leave the data block alone; clear it so the data gets freed. */
+void release_safearray(SAFEARRAY *sa)
+{
+    sa->fFeatures &= ~FADF_STATIC;
+    SafeArrayDestroy(sa);
+}
+
 void release_dynamic_var(dynamic_var_t *var)
 {
     VariantClear(&var->v);
     if(var->array)
-        SafeArrayDestroy(var->array);
+        release_safearray(var->array);
 }
 
 static void release_exec(exec_ctx_t *ctx)
@@ -2870,7 +3092,7 @@ static void release_exec(exec_ctx_t *ctx)
     if(ctx->arrays) {
         for(i=0; i < ctx->func->array_cnt; i++) {
             if(ctx->arrays[i])
-                SafeArrayDestroy(ctx->arrays[i]);
+                release_safearray(ctx->arrays[i]);
         }
         free(ctx->arrays);
     }
@@ -2940,6 +3162,8 @@ HRESULT exec_script(script_ctx_t *ctx, BOOL extern_caller, function_t *func, vbd
     HRESULT hres = S_OK;
 
     exec.code = func->code_ctx;
+    exec.script = ctx;
+    exec.func = func;
     exec.caller = ctx->caller_exec;
     ctx->caller_exec = NULL;
 
@@ -3017,29 +3241,39 @@ HRESULT exec_script(script_ctx_t *ctx, BOOL extern_caller, function_t *func, vbd
     }
 
     exec.instr = exec.code->instrs + func->code_off;
-    exec.script = ctx;
-    exec.func = func;
 
     prev_named_item = ctx->current_named_item;
     ctx->current_named_item = exec.code->named_item;
 
     prev_exec = ctx->current_exec;
-    ctx->current_exec = &exec;
+    if(prev_exec) {
+        ctx->current_exec = &exec;
+    }else {
+        EnterCriticalSection(&ctx->interrupt_cs);
+        ctx->current_exec = &exec;
+        LeaveCriticalSection(&ctx->interrupt_cs);
+    }
 
     while(exec.instr) {
         op = exec.instr->op;
-        hres = op_funcs[op](&exec);
+        /* An interrupt is not raised at the end of a statement or of the global code,
+         * so that the error is located at the statement that would have run next. */
+        if(ReadNoFence(&ctx->interrupt) == INTERRUPT_PENDING && op != OP_catch
+           && (op != OP_ret || func->type != FUNC_GLOBAL))
+            hres = raise_interrupt(ctx);
+        else
+            hres = op_funcs[op](&exec);
         if(FAILED(hres)) {
             if(hres != SCRIPT_E_RECORDED) {
                 /* SCRIPT_E_RECORDED means ctx->ei is already populated */
-                clear_ei(&ctx->ei);
+                clear_error(ctx);
                 ctx->ei.scode = hres;
             }
 
             if(!ctx->ei.bstrDescription)
                 map_vbs_exception(&ctx->ei);
 
-            if(exec.resume_next) {
+            if(exec.resume_next && ReadNoFence(&ctx->interrupt) != INTERRUPT_PENDING) {
                 unsigned stack_off;
 
                 WARN("Failed %08lx in resume next mode\n", ctx->ei.scode);
@@ -3086,7 +3320,16 @@ HRESULT exec_script(script_ctx_t *ctx, BOOL extern_caller, function_t *func, vbd
         exec.instr += op_move[op];
     }
 
-    ctx->current_exec = prev_exec;
+    if(prev_exec) {
+        ctx->current_exec = prev_exec;
+    }else {
+        EnterCriticalSection(&ctx->interrupt_cs);
+        ctx->current_exec = NULL;
+        /* Once the script is left, the interrupt stays pending without its error info. */
+        if(ctx->interrupt == INTERRUPT_PENDING)
+            clear_ei(&ctx->interrupt_ei);
+        LeaveCriticalSection(&ctx->interrupt_cs);
+    }
 
     assert(!exec.top);
 

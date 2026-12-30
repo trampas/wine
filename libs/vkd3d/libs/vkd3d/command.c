@@ -1024,7 +1024,9 @@ static ULONG STDMETHODCALLTYPE d3d12_fence_Release(ID3D12Fence1 *iface)
 
 static void d3d12_fence_decref(struct d3d12_fence *fence)
 {
+    struct vkd3d_waiting_event *e;
     struct d3d12_device *device;
+    size_t i;
 
     if (vkd3d_atomic_decrement_u32(&fence->internal_refcount))
         return;
@@ -1035,6 +1037,12 @@ static void d3d12_fence_decref(struct d3d12_fence *fence)
 
     d3d12_fence_destroy_vk_objects(fence);
 
+    for (i = 0; i < fence->event_count; ++i)
+    {
+        e = &fence->events[i];
+        if (e->cleanup)
+            e->cleanup(e->event);
+    }
     vkd3d_free(fence->events);
     vkd3d_free(fence->semaphores);
     vkd3d_mutex_destroy(&fence->mutex);
@@ -1106,8 +1114,8 @@ static UINT64 STDMETHODCALLTYPE d3d12_fence_GetCompletedValue(ID3D12Fence1 *ifac
     return completed_value;
 }
 
-bool d3d12_fence_add_waiting_event(struct d3d12_fence *fence,
-        HANDLE event, PFN_vkd3d_signal_event signal, uint64_t value)
+bool d3d12_fence_add_waiting_event(struct d3d12_fence *fence, HANDLE event,
+        PFN_vkd3d_waiting_event_cleanup cleanup, PFN_vkd3d_signal_event signal, uint64_t value)
 {
     struct vkd3d_waiting_event *e;
 
@@ -1117,6 +1125,7 @@ bool d3d12_fence_add_waiting_event(struct d3d12_fence *fence,
 
     e = &fence->events[fence->event_count++];
     e->event = event;
+    e->cleanup = cleanup;
     e->signal = signal;
     e->value = value;
 
@@ -1163,7 +1172,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_fence_SetEventOnCompletion(ID3D12Fence1 *
         signal = vkd3d_signal_null_event;
     }
 
-    if (!d3d12_fence_add_waiting_event(fence, event, signal, value))
+    if (!d3d12_fence_add_waiting_event(fence, event, NULL, signal, value))
     {
         WARN("Failed to add event.\n");
         vkd3d_mutex_unlock(&fence->mutex);
@@ -4158,6 +4167,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(ID3D12GraphicsComm
     struct d3d12_resource *dst_resource, *src_resource;
     const struct vkd3d_format *dst_format, *src_format;
     const struct vkd3d_vk_device_procs *vk_procs;
+    VkImageAspectFlags vk_aspect_mask;
     VkBufferCopy vk_buffer_copy;
     VkImageCopy vk_image_copy;
     unsigned int layer_count;
@@ -4197,7 +4207,11 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(ID3D12GraphicsComm
         VKD3D_ASSERT(dst_resource->desc.MipLevels == src_resource->desc.MipLevels);
         VKD3D_ASSERT(layer_count == d3d12_resource_desc_get_layer_count(&src_resource->desc));
 
-        if (src_format->vk_aspect_mask != dst_format->vk_aspect_mask)
+        /* E.g., for D32_FLOAT_S8X24_UINT -> X32_TYPELESS_G8X24_UINT we just
+         * need to copy the STENCIL aspect. For D32_FLOAT -> R32_FLOAT we need
+         * to do a DEPTH -> COLOR copy. */
+        vk_aspect_mask = src_format->vk_aspect_mask & dst_format->vk_aspect_mask;
+        if (vk_aspect_mask != dst_format->vk_aspect_mask)
         {
             for (i = 0; i < dst_resource->desc.MipLevels; ++i)
             {
@@ -4212,8 +4226,10 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(ID3D12GraphicsComm
         {
             vk_image_copy_from_d3d12(&vk_image_copy, i, i, &src_resource->desc, &dst_resource->desc,
                     src_format, dst_format, NULL, 0, 0, 0);
-            vk_image_copy.dstSubresource.layerCount = layer_count;
+            vk_image_copy.srcSubresource.aspectMask = vk_aspect_mask;
             vk_image_copy.srcSubresource.layerCount = layer_count;
+            vk_image_copy.dstSubresource.aspectMask = vk_aspect_mask;
+            vk_image_copy.dstSubresource.layerCount = layer_count;
             VK_CALL(vkCmdCopyImage(list->vk_command_buffer, src_resource->u.vk_image,
                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_resource->u.vk_image,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &vk_image_copy));

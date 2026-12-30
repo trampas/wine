@@ -41,9 +41,7 @@
 #include <sys/resource.h>
 #endif
 #ifdef __APPLE__
-#include <mach/mach_init.h>
 #include <mach/mach_time.h>
-#include <mach/mach_port.h>
 #include <mach/thread_act.h>
 #endif
 
@@ -94,34 +92,18 @@ struct thread_apc
     union apc_result    result;   /* call results once executed */
 };
 
-static void dump_thread_apc( struct object *obj, int verbose );
+static void thread_apc_dump( struct object *obj, int verbose );
 static struct object *thread_apc_get_sync( struct object *obj );
 static void thread_apc_destroy( struct object *obj );
 static void clear_apc_queue( struct list *queue );
 
 static const struct object_ops thread_apc_ops =
 {
-    sizeof(struct thread_apc),  /* size */
-    &no_type,                   /* type */
-    dump_thread_apc,            /* dump */
-    NULL,                       /* add_queue */
-    NULL,                       /* remove_queue */
-    NULL,                       /* signaled */
-    NULL,                       /* satisfied */
-    no_signal,                  /* signal */
-    no_get_fd,                  /* get_fd */
-    thread_apc_get_sync,        /* get_sync */
-    default_map_access,         /* map_access */
-    default_get_sd,             /* get_sd */
-    default_set_sd,             /* set_sd */
-    no_get_full_name,           /* get_full_name */
-    no_lookup_name,             /* lookup_name */
-    no_link_name,               /* link_name */
-    NULL,                       /* unlink_name */
-    no_open_file,               /* open_file */
-    no_kernel_obj_list,         /* get_kernel_obj_list */
-    no_close_handle,            /* close_handle */
-    thread_apc_destroy          /* destroy */
+    .size     = sizeof(struct thread_apc),
+    .type     = &no_type,
+    .dump     = thread_apc_dump,
+    .get_sync = thread_apc_get_sync,
+    .destroy  = thread_apc_destroy,
 };
 
 
@@ -141,33 +123,17 @@ struct context
 /* flags for registers that always need to be set from the server side */
 static const unsigned int system_flags = SERVER_CTX_DEBUG_REGISTERS;
 
-static void dump_context( struct object *obj, int verbose );
+static void context_dump( struct object *obj, int verbose );
 static struct object *context_get_sync( struct object *obj );
 static void context_destroy( struct object *obj );
 
 static const struct object_ops context_ops =
 {
-    sizeof(struct context),     /* size */
-    &no_type,                   /* type */
-    dump_context,               /* dump */
-    NULL,                       /* add_queue */
-    NULL,                       /* remove_queue */
-    NULL,                       /* signaled */
-    NULL,                       /* satisfied */
-    no_signal,                  /* signal */
-    no_get_fd,                  /* get_fd */
-    context_get_sync,           /* get_sync */
-    default_map_access,         /* map_access */
-    default_get_sd,             /* get_sd */
-    default_set_sd,             /* set_sd */
-    no_get_full_name,           /* get_full_name */
-    no_lookup_name,             /* lookup_name */
-    no_link_name,               /* link_name */
-    NULL,                       /* unlink_name */
-    no_open_file,               /* open_file */
-    no_kernel_obj_list,         /* get_kernel_obj_list */
-    no_close_handle,            /* close_handle */
-    context_destroy,            /* destroy */
+    .size     = sizeof(struct context),
+    .type     = &no_type,
+    .dump     = context_dump,
+    .get_sync = context_get_sync,
+    .destroy  = context_destroy,
 };
 
 
@@ -188,47 +154,27 @@ struct type_descr thread_type =
     },
 };
 
-static void dump_thread( struct object *obj, int verbose );
+static void thread_dump( struct object *obj, int verbose );
 static struct object *thread_get_sync( struct object *obj );
 static unsigned int thread_map_access( struct object *obj, unsigned int access );
 static void thread_poll_event( struct fd *fd, int event );
 static struct list *thread_get_kernel_obj_list( struct object *obj );
-static void destroy_thread( struct object *obj );
+static void thread_destroy( struct object *obj );
 
 static const struct object_ops thread_ops =
 {
-    sizeof(struct thread),      /* size */
-    &thread_type,               /* type */
-    dump_thread,                /* dump */
-    NULL,                       /* add_queue */
-    NULL,                       /* remove_queue */
-    NULL,                       /* signaled */
-    NULL,                       /* satisfied */
-    no_signal,                  /* signal */
-    no_get_fd,                  /* get_fd */
-    thread_get_sync,            /* get_sync */
-    thread_map_access,          /* map_access */
-    default_get_sd,             /* get_sd */
-    default_set_sd,             /* set_sd */
-    no_get_full_name,           /* get_full_name */
-    no_lookup_name,             /* lookup_name */
-    no_link_name,               /* link_name */
-    NULL,                       /* unlink_name */
-    no_open_file,               /* open_file */
-    thread_get_kernel_obj_list, /* get_kernel_obj_list */
-    no_close_handle,            /* close_handle */
-    destroy_thread              /* destroy */
+    .size                = sizeof(struct thread),
+    .type                = &thread_type,
+    .dump                = thread_dump,
+    .get_sync            = thread_get_sync,
+    .map_access          = thread_map_access,
+    .get_kernel_obj_list = thread_get_kernel_obj_list,
+    .destroy             = thread_destroy,
 };
 
 static const struct fd_ops thread_fd_ops =
 {
-    NULL,                       /* get_poll_events */
-    thread_poll_event,          /* poll_event */
-    NULL,                       /* flush */
-    NULL,                       /* get_fd_type */
-    NULL,                       /* ioctl */
-    NULL,                       /* queue_async */
-    NULL                        /* reselect_async */
+    .poll_event = thread_poll_event,
 };
 
 static struct list thread_list = LIST_INIT(thread_list);
@@ -299,7 +245,7 @@ static void apply_thread_priority( struct thread *thread )
     int throughput_qos, latency_qos;
     struct thread_extended_policy thread_extended_policy;
     struct thread_precedence_policy thread_precedence_policy;
-    mach_port_t thread_port, process_port = thread->process->trace_data;
+    mach_port_t thread_port, process_port = thread->process->process_port;
     int effective_priority = get_effective_thread_priority( thread );
 
     if (!process_port) return;
@@ -442,6 +388,7 @@ static inline void init_thread_structure( struct thread *thread )
 
     for (i = 0; i < MAX_INFLIGHT_FDS; i++)
         thread->inflight[i].server = thread->inflight[i].client = -1;
+    memset( thread->inflight_ports, 0, sizeof(thread->inflight_ports) );
 }
 
 static inline int is_thread_suspended( struct thread *thread )
@@ -459,7 +406,7 @@ static inline int is_valid_address( client_ptr_t addr )
 
 
 /* dump a context on stdout for debugging purposes */
-static void dump_context( struct object *obj, int verbose )
+static void context_dump( struct object *obj, int verbose )
 {
     struct context *context = (struct context *)obj;
     assert( obj->ops == &context_ops );
@@ -639,6 +586,7 @@ static void cleanup_thread( struct thread *thread )
             thread->inflight[i].client = thread->inflight[i].server = -1;
         }
     }
+    thread_clear_mach_ports( thread );
     free( thread->desc );
     thread->req_data = NULL;
     thread->reply_data = NULL;
@@ -651,7 +599,7 @@ static void cleanup_thread( struct thread *thread )
 }
 
 /* destroy a thread when its refcount is 0 */
-static void destroy_thread( struct object *obj )
+static void thread_destroy( struct object *obj )
 {
     struct thread *thread = (struct thread *)obj;
     assert( obj->ops == &thread_ops );
@@ -666,7 +614,7 @@ static void destroy_thread( struct object *obj )
 }
 
 /* dump a thread on stdout for debugging purposes */
-static void dump_thread( struct object *obj, int verbose )
+static void thread_dump( struct object *obj, int verbose )
 {
     struct thread *thread = (struct thread *)obj;
     assert( obj->ops == &thread_ops );
@@ -690,7 +638,7 @@ static unsigned int thread_map_access( struct object *obj, unsigned int access )
     return access;
 }
 
-static void dump_thread_apc( struct object *obj, int verbose )
+static void thread_apc_dump( struct object *obj, int verbose )
 {
     struct thread_apc *apc = (struct thread_apc *)obj;
     assert( obj->ops == &thread_apc_ops );
@@ -914,12 +862,27 @@ static void set_thread_info( struct thread *thread,
     }
     if (req->mask & SET_THREAD_INFO_AFFINITY)
     {
-        if ((req->affinity & thread->process->affinity) != req->affinity)
+        affinity_t affinity = req->affinity & req->system_affinity;
+        if (!affinity || (affinity & thread->process->affinity) != affinity)
             set_error( STATUS_INVALID_PARAMETER );
         else if (thread->state == TERMINATED)
             set_error( STATUS_THREAD_IS_TERMINATING );
-        else if (set_thread_affinity( thread, req->affinity ))
+        else if (set_thread_affinity( thread, affinity ))
             file_set_error();
+    }
+    else if (req->mask & SET_THREAD_INFO_GROUP_AFFINITY)
+    {
+        affinity_t affinity = req->affinity;
+        if (!affinity) affinity = thread->process->affinity & req->system_affinity;
+        if (affinity & ~req->system_affinity)
+            set_error( STATUS_INVALID_PARAMETER );
+        else if (thread->state == TERMINATED)
+            set_error( STATUS_THREAD_IS_TERMINATING );
+        else
+        {
+            if (affinity & ~thread->process->affinity) thread->process->affinity = ~0;
+            if (set_thread_affinity( thread, affinity )) file_set_error();
+        }
     }
     if (req->mask & SET_THREAD_INFO_TOKEN)
         security_set_thread_token( thread, req->token );
@@ -1028,7 +991,7 @@ void set_wait_status( struct wait_queue_entry *entry, int status )
 static void object_sync_satisfied( struct object *obj, struct wait_queue_entry *entry )
 {
     struct object *sync = get_obj_sync( obj );
-    sync->ops->satisfied( sync, entry );
+    if (sync->ops->satisfied) sync->ops->satisfied( sync, entry );
     release_object( sync );
 }
 
@@ -1042,7 +1005,10 @@ static void object_sync_remove_queue( struct object *obj, struct wait_queue_entr
 static int object_sync_add_queue( struct object *obj, struct wait_queue_entry *entry )
 {
     struct object *sync = get_obj_sync( obj );
-    int ret = sync->ops->add_queue( sync, entry );
+    int ret = 0;
+
+    if (sync->ops->add_queue) ret = sync->ops->add_queue( sync, entry );
+    else set_error( STATUS_OBJECT_TYPE_MISMATCH );
     release_object( sync );
     return ret;
 }
@@ -1307,7 +1273,8 @@ static int signal_object( obj_handle_t handle )
     obj = get_handle_obj( current->process, handle, 0, NULL );
     if (obj)
     {
-        ret = obj->ops->signal( obj, get_handle_access( current->process, handle ), -1 );
+        if (obj->ops->signal) ret = obj->ops->signal( obj, get_handle_access( current->process, handle ), -1 );
+        else set_error( STATUS_OBJECT_TYPE_MISMATCH );
         release_object( obj );
     }
     return ret;
@@ -1605,6 +1572,7 @@ int thread_get_inflight_fd( struct thread *thread, int client )
             {
                 ret = thread->inflight[i].server;
                 thread->inflight[i].server = thread->inflight[i].client = -1;
+                clear_error();
                 return ret;
             }
         }
@@ -1648,8 +1616,9 @@ static void copy_context( struct context_data *to, const struct context_data *fr
     if (flags & SERVER_CTX_FLOATING_POINT) to->fp = from->fp;
     if (flags & SERVER_CTX_DEBUG_REGISTERS) to->debug = from->debug;
     if (flags & SERVER_CTX_EXTENDED_REGISTERS) to->ext = from->ext;
-    if (flags & SERVER_CTX_YMM_REGISTERS) to->ymm = from->ymm;
+    if (flags & SERVER_CTX_VECTOR_REGISTERS) to->vector = from->vector;
     if (flags & SERVER_CTX_EXEC_SPACE) to->exec_space = from->exec_space;
+    if (flags & SERVER_CTX_TLS) to->tls = from->tls;
 }
 
 /* gets the current impersonation token */
@@ -1666,9 +1635,7 @@ DECL_HANDLER(new_thread)
 {
     struct thread *thread;
     struct process *process;
-    struct unicode_str name;
-    const struct security_descriptor *sd;
-    const struct object_attributes *objattr = get_req_object_attributes( &sd, &name, NULL );
+    struct object_params params;
     int request_fd = thread_get_inflight_fd( current, req->request_fd );
 
     if (!(process = get_process_from_handle( req->process, 0 )))
@@ -1704,7 +1671,14 @@ DECL_HANDLER(new_thread)
         goto done;
     }
 
-    if ((thread = create_thread( request_fd, process, sd )))
+    if (!get_req_object_attributes( &params ))
+    {
+        close( request_fd );
+        goto done;
+    }
+    if (params.root) release_object( params.root );  /* unused */
+
+    if ((thread = create_thread( request_fd, process, params.sd )))
     {
         thread->system_regs = current->system_regs;
         if (req->flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) thread->suspend++;
@@ -1714,7 +1688,7 @@ DECL_HANDLER(new_thread)
         add_process_thread( process, thread );
         reply->tid = get_thread_id( thread );
         if ((reply->handle = alloc_handle_no_access_check( current->process, thread,
-                                                           req->access, objattr->attributes )))
+                                                           req->access, params.attr )))
         {
             /* thread object will be released when the thread gets killed */
             goto done;

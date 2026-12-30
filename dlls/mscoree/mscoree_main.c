@@ -421,7 +421,7 @@ HRESULT WINAPI GetRequestedRuntimeInfo(LPCWSTR pExe, LPCWSTR pwszVersion, LPCWST
 
         if (SUCCEEDED(ret))
         {
-            if(pwszVersion)
+            if(pwszVersion && pVersion)
                 pVersion[0] = pwszVersion[0];
 
             *dwDirectoryLength = dwDirectory;
@@ -712,6 +712,8 @@ HRESULT WINAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv)
         return E_INVALIDARG;
 
     This = malloc(sizeof(mscorecf));
+    if (!This)
+        return E_OUTOFMEMORY;
 
     This->IClassFactory_iface.lpVtbl = &mscorecf_vtbl;
     This->pfnCreateInstance = create_monodata;

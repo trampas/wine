@@ -87,6 +87,69 @@ Call ok(&h0& = 0, "&h0& <> 0")
 Call ok(&h00 = 0, "&h00 <> 0")
 Call ok(&h000000000 = 0, "&h000000000 <> 0")
 
+' Octal literals (&O...)
+Call ok(&O0 = 0, "&O0 <> 0")
+Call ok(&O17 = 15, "&O17 <> 15")
+Call ok(&o17 = 15, "&o17 (lowercase) <> 15")
+Call ok(&O77 = 63, "&O77 <> 63")
+Call ok(&O777 = 511, "&O777 <> 511")
+Call ok(&O177777 = -1, "&O177777 <> -1")
+Call ok(&O200000 = 65536, "&O200000 <> 65536")
+Call ok(&O17777777777 = 2147483647, "&O17777777777 <> 2147483647")
+Call ok(&O37777777777 = -1, "&O37777777777 <> -1")
+Call ok(&O17& = 15, "&O17& <> 15")
+Call ok(&O177777& = 65535, "&O177777& <> 65535")
+Call ok(getVT(&O77) = "VT_I2", "getVT(&O77) is not VT_I2")
+Call ok(getVT(&O200000) = "VT_I4", "getVT(&O200000) is not VT_I4")
+Call ok(getVT(&O177777&) = "VT_I4", "getVT(&O177777&) is not VT_I4")
+
+' Bare '&' followed by octal digits (no 'o'/'O') is octal too
+Call ok(&100 = 64, "&100 <> 64")
+Call ok(&777 = 511, "&777 <> 511")
+Call ok(&10000000 = 2097152, "&10000000 <> 2097152")
+Call ok(&010 = 8, "&010 <> 8")
+Call ok(&32 = 26, "&32 <> 26")
+Call ok(&17& = 15, "&17& <> 15")
+
+sub testOctalLiteralErrors()
+    Dim oct
+    on error resume next
+    Err.Clear : oct = Eval("&O8") : call ok(Err.number = 1002, "&O8 should be syntax error, got err=" & Err.number)
+    Err.Clear : oct = Eval("&19") : call ok(Err.number = 1002, "&19 should be syntax error, got err=" & Err.number)
+end sub
+call testOctalLiteralErrors()
+
+Call ok(&HFFFFFFFF = -1, "&HFFFFFFFF <> -1")
+Call ok(&O37777777777 = -1, "&O37777777777 <> -1")
+
+sub testLiteralOverflowErrors()
+    on error resume next
+    Err.Clear : call Eval("&H100000000") : call ok(Err.number = 1002, "&H100000000 should be syntax error, got err=" & Err.number)
+    Err.Clear : call Eval("&O40000000000") : call ok(Err.number = 1002, "&O40000000000 should be syntax error, got err=" & Err.number)
+    Err.Clear : call Eval("&40000000000") : call ok(Err.number = 1002, "&40000000000 should be syntax error, got err=" & Err.number)
+end sub
+call testLiteralOverflowErrors()
+
+sub testBOM()
+    Dim bom, swapped, x
+    bom = ChrW(&HFEFF)
+    swapped = ChrW(&HFFFE)
+    on error resume next
+    Err.Clear : x = Eval(bom & "1+1") : call ok(Err.number = 0 and x = 2, "leading BOM in Eval: err=" & Err.number & " x=" & x)
+    Err.Clear : Execute bom & "x = 3" : call ok(Err.number = 0 and x = 3, "leading BOM in Execute: err=" & Err.number & " x=" & x)
+    Err.Clear : ExecuteGlobal bom & "bomGlobal = 4" : call ok(Err.number = 0 and bomGlobal = 4, "leading BOM in ExecuteGlobal: err=" & Err.number)
+    Err.Clear : x = Eval(swapped & "1+2") : call ok(Err.number = 0 and x = 3, "leading swapped BOM in Eval: err=" & Err.number & " x=" & x)
+    Err.Clear : Execute swapped & swapped & "x = 1" : call ok(Err.number = 1032, "two leading swapped BOMs: err=" & Err.number)
+    Err.Clear : Execute "x = 1" & vbCrLf & swapped & "x = 2" : call ok(Err.number = 1032, "swapped BOM at line start: err=" & Err.number)
+    Err.Clear : Execute "x = """ & bom & swapped & """" : call ok(Err.number = 0 and x = bom & swapped, "BOMs in a string literal: err=" & Err.number)
+    Err.Clear : Execute "x = 5 ' " & bom : call ok(Err.number = 0 and x = 5, "BOM in a comment: err=" & Err.number)
+    Err.Clear : Execute bom & bom & "x = 1" : call ok(Err.number = 1032, "two leading BOMs: err=" & Err.number)
+    Err.Clear : Execute " " & bom & "x = 1" : call ok(Err.number = 1032, "BOM after space: err=" & Err.number)
+    Err.Clear : Execute "x = 1" & vbCrLf & bom & "x = 2" : call ok(Err.number = 1032, "BOM at line start: err=" & Err.number)
+    Err.Clear : Execute "x = 1 " & bom & "+ 2" : call ok(Err.number = 1032, "BOM between tokens: err=" & Err.number)
+end sub
+call testBOM()
+
 ' Test concat when no space and var begins with h
 hi = "y"
 x = "x" &hi
@@ -206,6 +269,26 @@ Call ok(err.number = 13, """"" > 0 err.number = " & err.number)
 err.clear
 x = (5 > "abc")
 Call ok(err.number = 13, "5 > ""abc"" err.number = " & err.number)
+' Comparing an array raises type mismatch (error 13), not the unsupported-type
+' error 458. Holds for every comparison operator and every other operand type,
+' including Empty and Null (the array type mismatch wins over Null propagation).
+Dim arrcmp, arrcmp2, arrmd(2,2)
+arrcmp = Array(1,2,3)
+arrcmp2 = Array(1,2,3)
+err.clear : x = (arrcmp <> "")     : Call ok(err.number = 13, "array <> empty string err=" & err.number)
+err.clear : x = (arrcmp = "")      : Call ok(err.number = 13, "array = empty string err=" & err.number)
+err.clear : x = ("" <> arrcmp)     : Call ok(err.number = 13, "empty string <> array err=" & err.number)
+err.clear : x = (arrcmp <> 0)      : Call ok(err.number = 13, "array <> 0 err=" & err.number)
+err.clear : x = (arrcmp < 5)       : Call ok(err.number = 13, "array < 5 err=" & err.number)
+err.clear : x = (arrcmp > 5)       : Call ok(err.number = 13, "array > 5 err=" & err.number)
+err.clear : x = (arrcmp >= 5)      : Call ok(err.number = 13, "array >= 5 err=" & err.number)
+err.clear : x = (arrcmp <= 5)      : Call ok(err.number = 13, "array <= 5 err=" & err.number)
+err.clear : x = (arrcmp = arrcmp2) : Call ok(err.number = 13, "array = array err=" & err.number)
+err.clear : x = (arrcmp = arrcmp)  : Call ok(err.number = 13, "array = same array err=" & err.number)
+err.clear : x = (arrcmp = Empty)   : Call ok(err.number = 13, "array = Empty err=" & err.number)
+err.clear : x = (arrcmp = Null)    : Call ok(err.number = 13, "array = Null err=" & err.number)
+err.clear : x = (arrcmp <> Null)   : Call ok(err.number = 13, "array <> Null err=" & err.number)
+err.clear : x = (arrmd = "")       : Call ok(err.number = 13, "multidim array = empty string err=" & err.number)
 on error goto 0
 
 ' BSTR coerces to numeric for comparison even when it carries VT_BYREF
@@ -439,6 +522,36 @@ Call ok(getVT(# 1/1/2011 #) = "VT_DATE", "getVT(# 1/1/2011 #) is not VT_DATE")
 Call ok(getVT(1e2) = "VT_R8", "getVT(1e2) is not VT_R8")
 Call ok(getVT(1e0) = "VT_R8", "getVT(1e0) is not VT_R8")
 Call ok(getVT(0.1e2) = "VT_R8", "getVT(0.1e2) is not VT_R8")
+' Subnormal doubles: literals smaller than DBL_MIN (~1e-308) parse as positive
+' subnormals down to ~5e-324; anything smaller rounds to zero.
+Call ok(1e-309 > 0, "1e-309 should be subnormal positive, got " & 1e-309)
+Call ok(1e-320 > 0, "1e-320 should be subnormal positive, got " & 1e-320)
+Call ok(5e-324 > 0, "5e-324 should be subnormal positive, got " & 5e-324)
+Call ok(-1e-309 < 0, "-1e-309 should be subnormal negative, got " & -1e-309)
+Call ok(getVT(1e-309) = "VT_R8", "getVT(1e-309) = " & getVT(1e-309))
+Call ok(1e-400 = 0, "1e-400 should round to 0, got " & 1e-400)
+' Boundary at DBL_MAX: the parser must not collapse e308 to infinity.
+Call ok(1e308 > 0, "1e308 should be finite positive, got " & 1e308)
+Call ok(1.7976931348623157e308 > 1e307, "DBL_MAX should be larger than 1e307")
+Call ok(getVT(1.7976931348623157e308) = "VT_R8", "getVT(DBL_MAX) is not VT_R8")
+Call ok(1.00000000000000000000000000000000000000000000000000000000000000000000000000000000 = 1, "long 1.0 literal should equal 1")
+Call ok(0.00000000000000000000000000000000000000000000000000000000000000000000000000000001 > 0, "long fractional literal should be positive subnormal/small")
+Call ok(00000000000000000000000000000000000000000000000000000000000000000000000000000001 = 1, "long leading-zero integer literal should equal 1")
+Call ok(getVT(00000000000000000000000000000000000000000000000000000000000000000000000000000001) = "VT_I2", "long leading-zero integer literal should stay VT_I2")
+Call ok(00000000000000000000000000000000000000000000000000000000000000000000000000000000.5 = 0.5, "long leading-zero decimal literal should equal 0.5")
+
+' Above DBL_MAX must raise err 1031 (Invalid number) at compile time, not
+' silently overflow to infinity.
+Sub TestNumericOverflow
+    On Error Resume Next
+    Err.Clear : Execute "Dim r : r = 1e309"
+    Call ok(Err.Number = 1031, "1e309 should err 1031, got " & Err.Number)
+    Err.Clear : Execute "Dim r : r = -1e309"
+    Call ok(Err.Number = 1031, "-1e309 should err 1031, got " & Err.Number)
+    Err.Clear : Execute "Dim r : r = 1.8e308"
+    Call ok(Err.Number = 1031, "1.8e308 should err 1031, got " & Err.Number)
+End Sub
+Call TestNumericOverflow
 Call ok(getVT(1 & 100000) = "VT_BSTR", "getVT(1 & 100000) is not VT_BSTR")
 Call ok(getVT(-empty) = "VT_I2", "getVT(-empty) = " & getVT(-empty))
 Call ok(getVT(-null) = "VT_NULL", "getVT(-null) = " & getVT(-null))
@@ -463,10 +576,8 @@ Call ok("ab " & empty = "ab ", """ab"" & empty = " & ("ab " & empty))
 Call ok(1 & 100000 = "1100000", "1 & 100000 = " & (1 & 100000))
 Call ok("ab" & x = "abxx", """ab"" & x = " & ("ab"&x))
 
-if(isEnglishLang) then
-    Call ok("" & true = "True", """"" & true = " & true)
-    Call ok(true & false = "TrueFalse", "true & false = " & (true & false))
-end if
+Call ok("" & true = "True", """"" & true = " & true)
+Call ok(true & false = "TrueFalse", "true & false = " & (true & false))
 
 call ok(true and true, "true and true is not true")
 call ok(true and not false, "true and not false is not true")
@@ -562,6 +673,34 @@ Call ok(getVT(Empty Imp Null) = "VT_I4",     "getVT(Empty Imp Null) = " & getVT(
 
 Call ok((Not Empty) = -1,                    "Not Empty is not -1")
 Call ok(getVT(Not Empty) = "VT_I4",          "getVT(Not Empty) = " & getVT(Not Empty))
+
+' Logical/bitwise ops with BSTR operands coerce the string to a number when
+' parseable (matching VarXor), giving a Long result instead of treating the
+' string as a Boolean.
+Call ok(("1" And "2") = 0,                   """1"" And ""2"" is not 0")
+Call ok(("5" And "3") = 1,                   """5"" And ""3"" is not 1")
+Call ok(getVT("1" And "2") = "VT_I4",        "getVT(""1"" And ""2"") = " & getVT("1" And "2"))
+Call ok(("1" Or "2") = 3,                    """1"" Or ""2"" is not 3")
+Call ok(("5" Or "3") = 7,                    """5"" Or ""3"" is not 7")
+Call ok(getVT("1" Or "2") = "VT_I4",         "getVT(""1"" Or ""2"") = " & getVT("1" Or "2"))
+Call ok(("1" Imp "2") = -2,                  """1"" Imp ""2"" is not -2")
+Call ok(getVT("1" Imp "2") = "VT_I4",        "getVT(""1"" Imp ""2"") = " & getVT("1" Imp "2"))
+
+' Mixed BSTR + numeric stays Long.
+Call ok((5 And "3") = 1,                     "5 And ""3"" is not 1")
+Call ok(("5" And 3) = 1,                     """5"" And 3 is not 1")
+Call ok(getVT(5 And "3") = "VT_I4",          "getVT(5 And ""3"") = " & getVT(5 And "3"))
+
+' BSTR with non-numeric content falls back to Boolean conversion, which
+' fails with type mismatch for arbitrary text.
+Sub testLogicalBstrErr
+    Dim r
+    on error resume next
+    Err.Clear : r = "abc" And "2" : call ok(Err.Number = 13, """abc"" And ""2"" err=" & Err.Number)
+    Err.Clear : r = "abc" Or  "2" : call ok(Err.Number = 13, """abc"" Or ""2"" err=" & Err.Number)
+    Err.Clear : r = "abc" Imp "2" : call ok(Err.Number = 13, """abc"" Imp ""2"" err=" & Err.Number)
+End Sub
+Call testLogicalBstrErr
 
 ' Arithmetic binary ops coerce Empty to VT_I2 0 — narrower than the logical
 ' family — so the widening picks up whichever side has the larger numeric
@@ -1615,6 +1754,34 @@ x = false
 Call testsub_one_line
 Call ok(x, "x is false, testsub_one_line not called?")
 
+x = false
+Sub testsub_header_stmt() x = 1
+    x = x + 1
+End Sub
+Call ok(x = false, "testsub_header_stmt body executed at definition? x = " & x)
+Call testsub_header_stmt
+Call ok(x = 2, "testsub_header_stmt: x = " & x)
+
+Sub testsub_header_nospace()x = 3:x = x + 1
+    x = x + 1
+End Sub
+Call testsub_header_nospace
+Call ok(x = 5, "testsub_header_nospace: x = " & x)
+
+Sub testsub_header_set() Set x = Nothing : End Sub
+Call testsub_header_set
+Call ok(x Is Nothing, "testsub_header_set: TypeName(x) = " & TypeName(x))
+
+Sub testsub_header_colon_end() x = 6 : x = x + 1: End Sub
+Call testsub_header_colon_end
+Call ok(x = 7, "testsub_header_colon_end: x = " & x)
+
+Function testfunc_header_stmt() x = 8
+    x = x + 1
+End Function
+Call testfunc_header_stmt
+Call ok(x = 9, "testfunc_header_stmt: x = " & x)
+
 Sub SubSetTrue(v)
     Call ok(not v, "v is not true")
     v = true
@@ -1825,6 +1992,123 @@ Dim npObj
 Set npObj = New NpCls
 CheckNpS "npObj.Check(10)+5",        15
 CheckNpS "npObj.Check(10)*3",        30
+
+' A dot immediately followed by a digit is a numeric literal, not member access.
+CheckNpS "NpS.5",                    0.5
+CheckNpS "NpS.0",                    0
+CheckNpS "NpS.5E1",                  5
+CheckNpS "npObj.Check.5",            0.5
+CheckNpS "npObj.Check.0",            0
+CheckNpS "With npObj : .Check.5 : End With", 0.5
+CheckNpS "With npObj : ._" & vbLf & "Check 7 : End With", 7
+CheckNpS "With npObj : . _" & vbLf & "  Check 8 : End With", 8
+CheckNpS "npObj. Check 9",            9
+CheckNpT "NpT.5,.25",                0.5,    0.25
+NpS.5
+Call ok(getVT(npArg) = "VT_R8*", "NpS.5: getVT(npArg) = " & getVT(npArg))
+
+Sub CheckParseErr(src, expected)
+    On Error Resume Next
+    Err.Clear
+    Execute src
+    Dim e : e = Err.Number
+    On Error GoTo 0
+    Call ok(e = expected, "parse error for " & src & ": err = " & e & " expected " & expected)
+End Sub
+
+CheckParseErr "npArg = npObj.Check.5",      1025
+CheckParseErr "NpS.5.5",                    1025
+CheckParseErr "npArg = (1).5",              1025
+CheckParseErr "npArg = 1.5.5",              1025
+CheckParseErr "npArg = 1 2",                1025
+CheckParseErr "NpS 1 2",                    1025
+CheckParseErr "npArg = 1 ""x""",            1025
+CheckParseErr "npObj.Check. 5",             1010
+CheckParseErr "npObj.Check .",              1010
+CheckParseErr "npArg = npObj.",             1010
+CheckParseErr "npArg = .",                  1010
+CheckParseErr "With npObj : . : End With",  1010
+CheckParseErr "With npObj : . Check 1 : End With", 1002
+CheckParseErr "With npObj : ." & vbTab & "Check 1 : End With", 1002
+CheckParseErr "With npObj : . [Check] 1 : End With", 1002
+CheckParseErr "With npObj : . End = 1 : End With", 1002
+CheckParseErr "With npObj : . 5 : End With", 1010
+CheckParseErr "Sub 5 : End Sub",            1010
+CheckParseErr "Function 5 : End Function",  1010
+CheckParseErr "Class 5 : End Class",        1010
+CheckParseErr "Const 5 = 1",                1010
+CheckParseErr "For 5 = 1 To 2 : Next",      1010
+CheckParseErr "For Each 5 In npArg : Next", 1010
+CheckParseErr "ReDim 5",                    1010
+CheckParseErr "Dim 5",                      1010
+CheckParseErr "Dim 1.5",                    1010
+
+Class ReservedMembersCls
+    Public [type]
+    Public [event]
+End Class
+Dim reservedObj, reservedWord
+Set reservedObj = New ReservedMembersCls
+reservedObj.type = 1
+reservedObj.event = 2
+Call ok(reservedObj.type = 1, "reservedObj.type = " & reservedObj.type)
+Call ok(reservedObj.event = 2, "reservedObj.event = " & reservedObj.event)
+
+For Each reservedWord In Array("as", "boolean", "byte", "currency", "double", "endif", "enum", "event", _
+        "implements", "integer", "like", "long", "lset", "optional", "paramarray", "raiseevent", "rset", _
+        "shared", "single", "static", "type", "typeof", "variant")
+    CheckParseErr "Dim " & reservedWord, 1010
+    CheckParseErr "Sub " & reservedWord & "() : End Sub", 1010
+    CheckParseErr "npArg = " & reservedWord, 1002
+    CheckParseErr reservedWord & " = 1", 1024
+Next
+
+Sub TestLiteralMemberAccess
+    Dim x
+    On Error Resume Next
+    Err.Clear : x = "s".p : Call ok(Err.Number = 424, "x = ""s"".p: Err.Number = " & Err.Number)
+    Err.Clear : x = "s". p : Call ok(Err.Number = 424, "x = ""s"". p: Err.Number = " & Err.Number)
+    Err.Clear : x = "s".p(1) : Call ok(Err.Number = 424, "x = ""s"".p(1): Err.Number = " & Err.Number)
+    Err.Clear : x = "s".p.q : Call ok(Err.Number = 424, "x = ""s"".p.q: Err.Number = " & Err.Number)
+    Err.Clear : x = "s".end : Call ok(Err.Number = 424, "x = ""s"".end: Err.Number = " & Err.Number)
+    Err.Clear : x = 1.5.p : Call ok(Err.Number = 424, "x = 1.5.p: Err.Number = " & Err.Number)
+    Err.Clear : x = &H10.p : Call ok(Err.Number = 424, "x = &H10.p: Err.Number = " & Err.Number)
+    Err.Clear : x = True.p : Call ok(Err.Number = 424, "x = True.p: Err.Number = " & Err.Number)
+    Err.Clear : x = False.p : Call ok(Err.Number = 424, "x = False.p: Err.Number = " & Err.Number)
+    Err.Clear : x = Nothing.p : Call ok(Err.Number = 424, "x = Nothing.p: Err.Number = " & Err.Number)
+    Err.Clear : x = Empty.p : Call ok(Err.Number = 424, "x = Empty.p: Err.Number = " & Err.Number)
+    Err.Clear : x = Null.p : Call ok(Err.Number = 424, "x = Null.p: Err.Number = " & Err.Number)
+    Err.Clear : x = #1/1/2020#.p : Call ok(Err.Number = 424, "x = #1/1/2020#.p: Err.Number = " & Err.Number)
+    Err.Clear : x = "a" & "s".p : Call ok(Err.Number = 424, "x = ""a"" & ""s"".p: Err.Number = " & Err.Number)
+    Err.Clear : x = -1.5.p : Call ok(Err.Number = 424, "x = -1.5.p: Err.Number = " & Err.Number)
+    Err.Clear : Call "s".p : Call ok(Err.Number = 424, "Call ""s"".p: Err.Number = " & Err.Number)
+    Err.Clear : Call "s".p(1) : Call ok(Err.Number = 424, "Call ""s"".p(1): Err.Number = " & Err.Number)
+End Sub
+Call TestLiteralMemberAccess
+
+Sub TestNewMemberAccess
+    Dim x, matches
+    x = New RegExp.Global
+    Call ok(x = False, "New RegExp.Global = " & x)
+    Call ok(getVT(New RegExp.Pattern) = "VT_BSTR", "getVT(New RegExp.Pattern) = " & getVT(New RegExp.Pattern))
+    Set matches = New RegExp.Execute("abc")
+    Call ok(matches.Count = 1, "New RegExp.Execute(""abc"").Count = " & matches.Count)
+    Call ok(New RegExp.Execute("abc").Count = 1, "New RegExp.Execute(""abc"").Count is not 1")
+
+    On Error Resume Next
+    Err.Clear
+    x = New RegExp.nosuchmember
+    Call ok(Err.Number = 438, "New RegExp.nosuchmember: Err.Number = " & Err.Number)
+End Sub
+Call TestNewMemberAccess
+
+CheckParseErr """s"".p = 1",                 1024
+CheckParseErr """s"".p",                     1024
+CheckParseErr """s"".p 1",                   1024
+CheckParseErr "1.5.p = 1",                   1024
+CheckParseErr "Nothing.p = 1",               1024
+CheckParseErr "New RegExp.Pattern = ""a""",  1024
+CheckParseErr "New RegExp.Execute ""a""",    1024
 
 Function ParenId(a)
     ParenId = a
@@ -2799,6 +3083,147 @@ sub TestRedimInputArg
 end sub
 Call TestRedimInputArg
 
+sub TestExecuteGlobalRedim
+    on error resume next
+
+    ' Dim arr() already declared as a dynamic array in a prior compile unit.
+    err.clear : ExecuteGlobal "Dim egDynArr()"
+    call ok(err.number = 0, "first Dim egDynArr() err=" & err.number)
+
+    err.clear : ExecuteGlobal "Dim egDynArr()"
+    call ok(err.number = 13, "second Dim egDynArr() err=" & err.number)
+
+    err.clear : ExecuteGlobal "Dim egDynArr() : ReDim egDynArr(5)"
+    call ok(err.number = 13, "Dim+ReDim egDynArr() err=" & err.number)
+
+    ' Dim arr(N) already declared as a fixed array in a prior compile unit.
+    err.clear : ExecuteGlobal "Dim egFixArr(2)"
+    call ok(err.number = 0, "first Dim egFixArr(2) err=" & err.number)
+
+    err.clear : ExecuteGlobal "Dim egFixArr(2)"
+    call ok(err.number = 13, "second Dim egFixArr(2) err=" & err.number)
+
+    err.clear : ExecuteGlobal "Dim egFixArr()"
+    call ok(err.number = 13, "second Dim egFixArr() err=" & err.number)
+
+    ' Re-Dim'ing a previously scalar Dim is allowed.
+    err.clear : ExecuteGlobal "Dim egScalar"
+    call ok(err.number = 0, "first Dim egScalar err=" & err.number)
+
+    err.clear : ExecuteGlobal "Dim egScalar"
+    call ok(err.number = 0, "second Dim egScalar (scalar) err=" & err.number)
+
+    err.clear : ExecuteGlobal "Dim egScalar()"
+    call ok(err.number = 0, "second Dim egScalar() (array) err=" & err.number)
+end sub
+Call TestExecuteGlobalRedim
+
+' A Dim in a later compile unit may shadow a global Const from a prior one:
+' it creates a fresh variable that later compile units resolve to, while the
+' defining compile unit keeps the inlined const value.
+Dim egCrossVal
+Const egConst = 26
+ExecuteGlobal "Dim egConst"
+ExecuteGlobal "egCrossVal = IsEmpty(egConst) & "" "" & TypeName(egConst)"
+Call ok(egCrossVal = "True Empty", "dimmed-over-const fresh read: " & egCrossVal)
+ExecuteGlobal "egConst = 5"
+ExecuteGlobal "egCrossVal = egConst"
+Call ok(egCrossVal = 5, "dimmed-over-const after assign = " & egCrossVal)
+Call ok(egConst = 26, "egConst in defining compile unit = " & egConst)
+Call ok(Eval("egConst") = 5, "Eval from defining compile unit = " & Eval("egConst"))
+Execute "egCrossVal = egConst"
+Call ok(egCrossVal = 5, "Execute read from defining compile unit = " & egCrossVal)
+
+Const egConst2 = 7
+ExecuteGlobal "Dim egConst2 : egConst2 = 8 : egCrossVal = egConst2"
+Call ok(egCrossVal = 8, "dim+assign+read in one compile unit = " & egCrossVal)
+Call ok(egConst2 = 7, "egConst2 in defining compile unit = " & egConst2)
+
+Const egConstArr = 2
+ExecuteGlobal "Dim egConstArr(3)"
+ExecuteGlobal "egConstArr(0) = 11 : egCrossVal = egConstArr(0)"
+Call ok(egCrossVal = 11, "array dimmed over const element = " & egCrossVal)
+Call ok(egConstArr = 2, "egConstArr in defining compile unit = " & egConstArr)
+
+Sub TestDimOverConstErrors
+    on error resume next
+
+    err.clear : ExecuteGlobal "Const egConst = 27"
+    call ok(err.number = 1041, "Const over dimmed-over-const err=" & err.number)
+
+    err.clear : ExecuteGlobal "Const egCrossVal = 1"
+    call ok(err.number = 1041, "Const over prior Dim err=" & err.number)
+
+    err.clear : ExecuteGlobal "Const egSameParse = 1 : Dim egSameParse"
+    call ok(err.number = 1041, "same-unit Const+Dim err=" & err.number)
+
+    err.clear : ExecuteGlobal "Dim egSameParse2 : Const egSameParse2 = 1"
+    call ok(err.number = 1041, "same-unit Dim+Const err=" & err.number)
+end sub
+Call TestDimOverConstErrors
+
+Class FixedClassArr
+    Private mArr(2)
+    Public LastErr
+    Public Sub Resize(n)
+        On Error Resume Next
+        Err.Clear : ReDim mArr(n) : LastErr = Err.Number
+    End Sub
+    Public Sub ResizePreserve(n)
+        On Error Resume Next
+        Err.Clear : ReDim Preserve mArr(n) : LastErr = Err.Number
+    End Sub
+End Class
+
+Class FixedClassArr2D
+    Private mArr(2, 3)
+    Public LastErr
+    Public Sub Resize(a, b)
+        On Error Resume Next
+        Err.Clear : ReDim mArr(a, b) : LastErr = Err.Number
+    End Sub
+End Class
+
+Class DynamicClassArr
+    Private mArr()
+    Public LastErr
+    Public Function UB : UB = UBound(mArr) : End Function
+    Public Sub Resize(n)
+        On Error Resume Next
+        Err.Clear : ReDim mArr(n) : LastErr = Err.Number
+    End Sub
+End Class
+
+Class ScalarClassMember
+    Private mArr
+    Public LastErr
+    Public Function UB : UB = UBound(mArr) : End Function
+    Public Sub Resize(n)
+        On Error Resume Next
+        Err.Clear : ReDim mArr(n) : LastErr = Err.Number
+    End Sub
+End Class
+
+dim cFix : Set cFix = New FixedClassArr
+cFix.Resize 5
+call ok(cFix.LastErr = 10, "ReDim fixed class member err = " & cFix.LastErr)
+cFix.ResizePreserve 5
+call ok(cFix.LastErr = 10, "ReDim Preserve fixed class member err = " & cFix.LastErr)
+
+dim cFix2D : Set cFix2D = New FixedClassArr2D
+cFix2D.Resize 5, 7
+call ok(cFix2D.LastErr = 10, "ReDim fixed 2D class member err = " & cFix2D.LastErr)
+
+dim cDyn : Set cDyn = New DynamicClassArr
+cDyn.Resize 5
+call ok(cDyn.LastErr = 0, "ReDim dynamic class member err = " & cDyn.LastErr)
+call ok(cDyn.UB = 5, "ReDim dynamic class member UB = " & cDyn.UB)
+
+dim cScalar : Set cScalar = New ScalarClassMember
+cScalar.Resize 5
+call ok(cScalar.LastErr = 0, "ReDim scalar->array class member err = " & cScalar.LastErr)
+call ok(cScalar.UB = 5, "ReDim scalar->array class member UB = " & cScalar.UB)
+
 sub TestReDimList
     dim x, y
 
@@ -3036,6 +3461,57 @@ dim eraseByValArr(2)
 eraseByValArr(0) = "world"
 call TestEraseByVal(eraseByValArr)
 ok eraseByValArr(0) = "world", "eraseByValArr(0) after ByVal Erase = " & eraseByValArr(0)
+
+dim eraseCall(2)
+eraseCall(0) = "x"
+Call Erase(eraseCall)
+ok eraseCall(0) = empty, "eraseCall(0) after Call Erase = " & eraseCall(0)
+
+dim eraseNested(1)
+eraseNested(0) = Array(1, 2)
+eraseNested(1) = "kept"
+Erase eraseNested(0)
+ok getVT(eraseNested(0)) = "VT_ARRAY|VT_VARIANT*", "getVT(eraseNested(0)) after Erase = " & getVT(eraseNested(0))
+ok eraseNested(1) = "kept", "eraseNested(1) after Erase eraseNested(0) = " & eraseNested(1)
+on error resume next
+err.clear
+y = eraseNested(0)(0)
+e = err.number
+on error goto 0
+ok e = 9, "access after Erase of nested array: err.number = " & e
+
+dim eraseParen(2)
+eraseParen(0) = "x"
+on error resume next
+err.clear
+Erase(eraseParen)
+e = err.number
+on error goto 0
+ok e = 13, "Erase(eraseParen): err.number = " & e
+ok eraseParen(0) = "x", "eraseParen(0) after Erase(eraseParen) = " & eraseParen(0)
+
+on error resume next
+err.clear
+y = Erase(eraseParen)
+e = err.number
+on error goto 0
+ok e = 13, "y = Erase(eraseParen): err.number = " & e
+ok eraseParen(0) = "x", "eraseParen(0) after y = Erase(eraseParen) = " & eraseParen(0)
+
+on error resume next
+err.clear
+Erase eraseCall, eraseParen
+e = err.number
+on error goto 0
+ok e = 450, "Erase with two arguments: err.number = " & e
+ok eraseParen(0) = "x", "eraseParen(0) after Erase with two arguments = " & eraseParen(0)
+
+on error resume next
+err.clear
+Erase 5
+e = err.number
+on error goto 0
+ok e = 13, "Erase 5: err.number = " & e
 
 Class ArrClass
     Dim classarr(3)
@@ -3301,8 +3777,67 @@ sub test_identifiers
     Dim property
     property = "xx"
     Call ok(property = "xx", "property = " & property & " expected ""xx""")
+
+    Dim erase
+    erase = "xx"
+    Call ok(erase = "xx", "erase = " & erase & " expected ""xx""")
 end sub
 call test_identifiers()
+
+sub test_redim_identifiers
+    Dim default, error, explicit, property, step
+
+    ReDim default(3)
+    ReDim Preserve default(4)
+    Call ok(UBound(default) = 4, "UBound(default) = " & UBound(default))
+
+    ReDim error(3)
+    ReDim Preserve error(4)
+    Call ok(UBound(error) = 4, "UBound(error) = " & UBound(error))
+
+    ReDim explicit(3)
+    ReDim Preserve explicit(4)
+    Call ok(UBound(explicit) = 4, "UBound(explicit) = " & UBound(explicit))
+
+    ReDim property(3)
+    ReDim Preserve property(4)
+    Call ok(UBound(property) = 4, "UBound(property) = " & UBound(property))
+
+    ReDim step(3)
+    ReDim Preserve step(4)
+    Call ok(UBound(step) = 4, "UBound(step) = " & UBound(step))
+end sub
+call test_redim_identifiers()
+
+sub test_identifiers_as_array
+    Dim default(2), error(2), explicit(2), property(2), step(2)
+
+    default(1) = "xx"
+    Call ok(default(1) = "xx", "default(1) = " & default(1))
+    default (2) = "yy"
+    Call ok(default(2) = "yy", "default(2) = " & default(2))
+
+    error(1) = "xx"
+    Call ok(error(1) = "xx", "error(1) = " & error(1))
+    error (2) = "yy"
+    Call ok(error(2) = "yy", "error(2) = " & error(2))
+
+    explicit(1) = "xx"
+    Call ok(explicit(1) = "xx", "explicit(1) = " & explicit(1))
+    explicit (2) = "yy"
+    Call ok(explicit(2) = "yy", "explicit(2) = " & explicit(2))
+
+    property(1) = "xx"
+    Call ok(property(1) = "xx", "property(1) = " & property(1))
+    property (2) = "yy"
+    Call ok(property(2) = "yy", "property(2) = " & property(2))
+
+    step(1) = "xx"
+    Call ok(step(1) = "xx", "step(1) = " & step(1))
+    step (2) = "yy"
+    Call ok(step(2) = "yy", "step(2) = " & step(2))
+end sub
+call test_identifiers_as_array()
 
 Class class_test_identifiers_as_function_name
     Sub Property ( par )
@@ -3320,7 +3855,115 @@ Class class_test_identifiers_as_function_name
 
     Sub Step ( default )
     End Sub
+
+    Function Erase ( par )
+        Erase = par
+    End Function
+
+    Sub Explicit2 ( erase )
+    End Sub
 End Class
+
+Class class_test_identifiers_as_member_var
+    Public default
+    Private property
+
+    Public Sub SetProperty(val)
+        property = val
+    End Sub
+
+    Public Function GetProperty()
+        GetProperty = property
+    End Function
+End Class
+
+Class class_test_identifiers_as_member_var2
+    Private default, error
+    Public step, property
+    Public explicit(2), second, property2
+
+    Public Default Function DefFunc()
+        default = "dd"
+        DefFunc = default
+    End Function
+
+    Public Property Get Prop()
+        Prop = "pp"
+    End Property
+End Class
+
+Class class_test_identifiers_as_member_array
+    Public property(2)
+    Public default(2)
+End Class
+
+Class class_test_identifiers_as_private_member_array
+    Private default(2), property(2)
+End Class
+
+Class class_test_declaration_line_continuation
+    Public _
+        default, _
+        property
+    Private ret
+
+    Public _
+    Default _
+    Function DefFunc()
+        DefFunc = "df"
+    End Function
+
+    Public Property _
+    Get Prop()
+        Prop = "pp"
+    End Property
+
+    Private _
+    Sub PrivSub()
+        ret = "ps"
+    End Sub
+
+    Public Function CallPrivSub()
+        PrivSub
+        CallPrivSub = ret
+    End Function
+End Class
+
+sub test_identifiers_as_member_var
+    Dim obj
+
+    Set obj = New class_test_identifiers_as_member_var
+    obj.default = "xx"
+    Call ok(obj.default = "xx", "obj.default = " & obj.default)
+    obj.SetProperty "yy"
+    Call ok(obj.GetProperty() = "yy", "obj.GetProperty() = " & obj.GetProperty())
+
+    Set obj = New class_test_identifiers_as_member_var2
+    obj.property = "zz"
+    obj.step = 3
+    Call ok(obj.property = "zz", "obj.property = " & obj.property)
+    Call ok(obj.step = 3, "obj.step = " & obj.step)
+    Call ok(obj = "dd", "default function returned " & obj)
+    Call ok(obj.Prop = "pp", "obj.Prop = " & obj.Prop)
+
+    Set obj = New class_test_identifiers_as_member_array
+    obj.property(1) = "pa"
+    Call ok(obj.property(1) = "pa", "obj.property(1) = " & obj.property(1))
+    obj.default(1) = "da"
+    Call ok(obj.default(1) = "da", "obj.default(1) = " & obj.default(1))
+
+    Set obj = New class_test_identifiers_as_private_member_array
+
+    Set obj = New class_test_declaration_line_continuation
+    Call ok(obj = "df", "default function returned " & obj)
+    Call ok(obj.Prop = "pp", "obj.Prop = " & obj.Prop)
+    Call ok(obj.CallPrivSub() = "ps", "obj.CallPrivSub() = " & obj.CallPrivSub())
+    obj.default = "dd"
+    obj.property = "pv"
+    Call ok(obj.default = "dd", "obj.default = " & obj.default)
+    Call ok(obj.property = "pv", "obj.property = " & obj.property)
+end sub
+call test_identifiers_as_member_var()
 
 Class class_test_identifiers_as_property_name
     Public Property Get Property()
@@ -3364,6 +4007,65 @@ End Function
 Dim objShadow : Set objShadow = New TestLocalDimShadowsGlobalFunc
 objShadow.TestShadow
 objShadow.TestPrivate
+
+Class class_test_assign_me
+    Public evaluated
+
+    Function Value()
+        evaluated = True
+        Value = 1
+    End Function
+
+    Sub Test()
+        On Error Resume Next
+        Err.Clear
+        Me = Value()
+        Call ok(Err.Number = 501, "Me = Value(): Err.Number = " & Err.Number)
+        Call ok(evaluated, "Me = Value(): right side was not evaluated")
+        Err.Clear
+        Me = Nothing
+        Call ok(Err.Number = 501, "Me = Nothing: Err.Number = " & Err.Number)
+    End Sub
+End Class
+
+sub test_assign_me
+    Dim obj
+    Set obj = New class_test_assign_me
+    obj.Test
+
+    On Error Resume Next
+    Err.Clear
+    Me = 1
+    Call ok(Err.Number = 501, "Me = 1 outside of a class: Err.Number = " & Err.Number)
+
+    Err.Clear
+    Set (1) = Nothing
+    Call ok(Err.Number = 501, "Set (1) = Nothing: Err.Number = " & Err.Number)
+    On Error GoTo 0
+
+    Set ((obj)) = Nothing
+    Call ok(obj Is Nothing, "Set ((obj)) = Nothing did not change obj")
+end sub
+call test_assign_me()
+
+Sub LocalNamedLikeSub
+    Dim LocalNamedLikeSub
+    LocalNamedLikeSub = 5
+    Call ok(LocalNamedLikeSub = 5, "LocalNamedLikeSub = " & LocalNamedLikeSub)
+End Sub
+Call LocalNamedLikeSub
+
+Sub ParamNamedLikeOtherSub(test_dotIdentifiers)
+    Call ok(test_dotIdentifiers = 3, "test_dotIdentifiers = " & test_dotIdentifiers)
+End Sub
+Call ParamNamedLikeOtherSub(3)
+
+Class ParamNamedLikeClass
+    Public Function Test(ParamNamedLikeClass)
+        Test = ParamNamedLikeClass
+    End Function
+End Class
+Call ok((New ParamNamedLikeClass).Test(4) = 4, "parameter named like its class failed")
 
 sub test_dotIdentifiers
     ' test keywords that can also be an identifier after a dot
@@ -3648,6 +4350,55 @@ funcCalled = ""
 'obj()
 'call ok(funcCalled = "init","funcCalled=" & funcCalled)
 
+class PropReplacesMethodTest
+    public sub a(x)
+        call ok(false, "sub a called")
+    end sub
+    public property get a
+        a = "get a"
+    end property
+
+    public function f
+        call ok(false, "function f called")
+    end function
+    private property get f
+        f = "get f"
+    end property
+
+    public sub l
+        call ok(false, "sub l called")
+    end sub
+    public property let l(v)
+        funcCalled = "let l" & v
+    end property
+
+    public default sub d
+        call ok(false, "sub d called")
+    end sub
+    public property get d
+        d = "get d"
+    end property
+end class
+
+set obj = new PropReplacesMethodTest
+call ok(obj.a = "get a", "obj.a = " & obj.a)
+call ok(obj.d = "get d", "obj.d = " & obj.d)
+call ok(obj() = "get d", "obj() = " & obj())
+funcCalled = ""
+obj.l = 1
+call ok(funcCalled = "let l1", "funcCalled=" & funcCalled)
+on error resume next
+err.clear
+obj.a 1
+call ok(err.number = 450, "obj.a 1 err.number = " & err.number)
+err.clear
+obj.f
+call ok(err.number = 438, "obj.f err.number = " & err.number)
+err.clear
+obj.l
+call ok(err.number = 438, "obj.l err.number = " & err.number)
+on error goto 0
+
 with nothing
 end with
 
@@ -3657,6 +4408,22 @@ with x
      ok .prop = 1, ".prop = "&.prop
 end with
 ok x.prop = 1, "x.prop = " & x.prop
+
+with x
+     if true then.prop = 2
+     ok .prop = 2, "then.prop = " & .prop
+     if false then .prop = 3 else.prop = 4
+     ok .prop = 4, "else.prop = " & .prop
+end with
+
+on error resume next
+err.clear
+if true then.prop = 5
+Call ok(err.number = 505, "then.prop outside with err.number = " & err.number)
+err.clear
+if true then y = .prop
+Call ok(err.number = 505, ".prop outside with err.number = " & err.number)
+on error goto 0
 
 with new TestPropSyntax
      .prop = 1
@@ -4284,7 +5051,30 @@ Call ok(Err.Number = 11, "division by zero: err.number = " & Err.Number)
 Err.Clear
 Dim nullResult
 nullResult = CLng(Null)
-todo_wine_ok Err.Number = 94, "CLng(Null): err.number = " & Err.Number
+call ok(Err.Number = 94, "CLng(Null): err.number = " & Err.Number)
+
+' Each Cxxx coercion raises err 94 on Null and err 91 on Nothing.
+Sub testCoerceNullNothing
+    Dim nothingObj : Set nothingObj = Nothing
+    on error resume next
+
+    Err.Clear : call CInt(Null)        : call ok(Err.Number = 94, "CInt(Null) err=" & Err.Number)
+    Err.Clear : call CInt(nothingObj)  : call ok(Err.Number = 91, "CInt(Nothing) err=" & Err.Number)
+    Err.Clear : call CLng(nothingObj)  : call ok(Err.Number = 91, "CLng(Nothing) err=" & Err.Number)
+    Err.Clear : call CBool(Null)       : call ok(Err.Number = 94, "CBool(Null) err=" & Err.Number)
+    Err.Clear : call CBool(nothingObj) : call ok(Err.Number = 91, "CBool(Nothing) err=" & Err.Number)
+    Err.Clear : call CByte(Null)       : call ok(Err.Number = 94, "CByte(Null) err=" & Err.Number)
+    Err.Clear : call CByte(nothingObj) : call ok(Err.Number = 91, "CByte(Nothing) err=" & Err.Number)
+    Err.Clear : call CDbl(Null)        : call ok(Err.Number = 94, "CDbl(Null) err=" & Err.Number)
+    Err.Clear : call CDbl(nothingObj)  : call ok(Err.Number = 91, "CDbl(Nothing) err=" & Err.Number)
+    Err.Clear : call CSng(Null)        : call ok(Err.Number = 94, "CSng(Null) err=" & Err.Number)
+    Err.Clear : call CSng(nothingObj)  : call ok(Err.Number = 91, "CSng(Nothing) err=" & Err.Number)
+    Err.Clear : call CCur(Null)        : call ok(Err.Number = 94, "CCur(Null) err=" & Err.Number)
+    Err.Clear : call CCur(nothingObj)  : call ok(Err.Number = 91, "CCur(Nothing) err=" & Err.Number)
+    Err.Clear : call CDate(nothingObj) : call ok(Err.Number = 91, "CDate(Nothing) err=" & Err.Number)
+    Err.Clear : call CStr(nothingObj)  : call ok(Err.Number = 91, "CStr(Nothing) err=" & Err.Number)
+End Sub
+Call testCoerceNullNothing
 
 ' Error 429: ActiveX component can't create object
 Err.Clear

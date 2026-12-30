@@ -60,17 +60,18 @@ static NTSTATUS  (WINAPI *pNtClose)(HANDLE);
 static NTSTATUS  (WINAPI *pNtSuspendProcess)(HANDLE process);
 static NTSTATUS  (WINAPI *pNtResumeProcess)(HANDLE process);
 static BOOL      (WINAPI *pWaitForDebugEventEx)(DEBUG_EVENT *, DWORD);
-#if defined(__x86_64__) || defined(__i386__)
+static NTSTATUS  (WINAPI *pRtlWow64GetProcessMachines)(HANDLE, WORD*, WORD*);
 static ULONG64   (WINAPI *pRtlGetEnabledExtendedFeatures)(ULONG64);
-static NTSTATUS  (WINAPI *pRtlGetExtendedContextLength)(ULONG context_flags, ULONG *length);
-static NTSTATUS  (WINAPI *pRtlGetExtendedContextLength2)(ULONG context_flags, ULONG *length, ULONG64 compaction_mask);
-static NTSTATUS  (WINAPI *pRtlInitializeExtendedContext)(void *context, ULONG context_flags, CONTEXT_EX **context_ex);
-static NTSTATUS  (WINAPI *pRtlInitializeExtendedContext2)(void *context, ULONG context_flags, CONTEXT_EX **context_ex,
-        ULONG64 compaction_mask);
 static NTSTATUS  (WINAPI *pRtlCopyContext)(CONTEXT *dst, DWORD context_flags, CONTEXT *src);
 static NTSTATUS  (WINAPI *pRtlCopyExtendedContext)(CONTEXT_EX *dst, ULONG context_flags, CONTEXT_EX *src);
-static void *    (WINAPI *pRtlLocateExtendedFeature)(CONTEXT_EX *context_ex, ULONG feature_id, ULONG *length);
+static NTSTATUS  (WINAPI *pRtlInitializeExtendedContext)(void *context, ULONG context_flags, CONTEXT_EX **context_ex);
 static void *    (WINAPI *pRtlLocateLegacyContext)(CONTEXT_EX *context_ex, ULONG *length);
+#if defined(__x86_64__) || defined(__i386__)
+static NTSTATUS  (WINAPI *pRtlGetExtendedContextLength)(ULONG context_flags, ULONG *length);
+static NTSTATUS  (WINAPI *pRtlGetExtendedContextLength2)(ULONG context_flags, ULONG *length, ULONG64 compaction_mask);
+static NTSTATUS  (WINAPI *pRtlInitializeExtendedContext2)(void *context, ULONG context_flags, CONTEXT_EX **context_ex,
+        ULONG64 compaction_mask);
+static void *    (WINAPI *pRtlLocateExtendedFeature)(CONTEXT_EX *context_ex, ULONG feature_id, ULONG *length);
 static void      (WINAPI *pRtlSetExtendedFeaturesMask)(CONTEXT_EX *context_ex, ULONG64 feature_mask);
 static ULONG64   (WINAPI *pRtlGetExtendedFeaturesMask)(CONTEXT_EX *context_ex);
 static NTSTATUS  (WINAPI *pNtSetInformationProcess)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG);
@@ -99,12 +100,15 @@ static NTSTATUS  (WINAPI *pNtRaiseException)(EXCEPTION_RECORD *rec, CONTEXT *con
 static NTSTATUS  (WINAPI *pRtlGetNativeSystemInformation)(SYSTEM_INFORMATION_CLASS,void*,ULONG,ULONG*);
 #endif
 #if defined(__x86_64__) || defined(__aarch64__)
+static EXCEPTION_DISPOSITION (WINAPI *p__C_specific_handler)(EXCEPTION_RECORD*, ULONG64, CONTEXT*, DISPATCHER_CONTEXT*);
 static NTSTATUS  (WINAPI *pNtContinueEx)(CONTEXT*,KCONTINUE_ARGUMENT*);
 #endif
 
 static void *pKiUserApcDispatcher;
 static void *pKiUserCallbackDispatcher;
 static void *pKiUserExceptionDispatcher;
+
+#define CONTEXT_NATIVE (CONTEXT_INTEGER & CONTEXT_CONTROL)
 
 #define RTL_UNLOAD_EVENT_TRACE_NUMBER 64
 
@@ -153,7 +157,6 @@ typedef struct _UNWIND_INFO
  */
 } UNWIND_INFO;
 
-static EXCEPTION_DISPOSITION (WINAPI *p__C_specific_handler)(EXCEPTION_RECORD*, ULONG64, CONTEXT*, DISPATCHER_CONTEXT*);
 static NTSTATUS  (WINAPI *pRtlWow64GetThreadContext)(HANDLE, WOW64_CONTEXT *);
 static NTSTATUS  (WINAPI *pRtlWow64SetThreadContext)(HANDLE, const WOW64_CONTEXT *);
 static NTSTATUS  (WINAPI *pRtlWow64GetCpuAreaInfo)(WOW64_CPURESERVED*,ULONG,WOW64_CPU_AREA_INFO*);
@@ -185,6 +188,7 @@ static int      my_argc;
 static char**   my_argv;
 static BOOL     is_wow64;
 static BOOL old_wow64;  /* Wine old-style wow64 */
+static BOOL is_arm64_native_machine;
 static UINT apc_count;
 static enum debugger_stages test_stage;
 static QUEUE_USER_APC_FLAGS apc_flags;
@@ -279,16 +283,21 @@ static void test_debugger_xstate(HANDLE thread, CONTEXT *ctx, enum debugger_stag
     ok(!status, "NtSetContextThread failed with 0x%lx\n", status);
 }
 
-#define check_context_exception_request( a, b ) check_context_exception_request_( a, b, __LINE__ )
-static void check_context_exception_request_( DWORD flags, BOOL hardware_exception, unsigned int line )
+#define check_context_exception_request( a, b ) check_context_exception_request_( a, b, FALSE, __LINE__ )
+#define check_context_exception_request_broken( a, b ) check_context_exception_request_( a, b, TRUE, __LINE__ )
+static void check_context_exception_request_( DWORD flags, BOOL hardware_exception, BOOL type_broken, unsigned int line )
 {
     static const DWORD exception_reporting_flags = CONTEXT_EXCEPTION_REQUEST | CONTEXT_EXCEPTION_REPORTING
                                                    | CONTEXT_EXCEPTION_ACTIVE | CONTEXT_SERVICE_ACTIVE;
     DWORD expected_flags = CONTEXT_EXCEPTION_REQUEST | CONTEXT_EXCEPTION_REPORTING;
+    DWORD expected_broken = expected_flags;
 
     if (!(flags & CONTEXT_EXCEPTION_REPORTING)) return;
     expected_flags |= hardware_exception ? CONTEXT_EXCEPTION_ACTIVE : CONTEXT_SERVICE_ACTIVE;
-    ok_(__FILE__, line)( (flags & exception_reporting_flags) == expected_flags, "got %#lx, expected %#lx.\n",
+    expected_broken |= !hardware_exception ? CONTEXT_EXCEPTION_ACTIVE : CONTEXT_SERVICE_ACTIVE;
+    ok_(__FILE__, line)( (flags & exception_reporting_flags) == expected_flags ||
+                         broken(type_broken && (flags & exception_reporting_flags) == expected_broken),
+                         "got %#lx, expected %#lx.\n",
                          flags, expected_flags );
 }
 
@@ -1382,7 +1391,7 @@ static void test_debugger(DWORD cont_status, BOOL with_WaitForDebugEventEx)
                     ctx.Eax = 0xf00f00f1;
                     /* let the debuggee handle the exception */
                     continuestatus = DBG_EXCEPTION_NOT_HANDLED;
-                    check_context_exception_request( ctx.ContextFlags, !is_wow64 );
+                    check_context_exception_request_broken( ctx.ContextFlags, TRUE );
                 }
                 else if (stage == STAGE_RTLRAISE_HANDLE_LAST_CHANCE)
                 {
@@ -1419,7 +1428,7 @@ static void test_debugger(DWORD cont_status, BOOL with_WaitForDebugEventEx)
                                ctx.Eip, (char *)code_mem_address + 0xb);
                         /* here we handle exception */
                     }
-                    check_context_exception_request( ctx.ContextFlags, !is_wow64 );
+                    check_context_exception_request_broken( ctx.ContextFlags, TRUE );
                 }
                 else if (stage == STAGE_SERVICE_CONTINUE || stage == STAGE_SERVICE_NOT_HANDLED)
                 {
@@ -1450,7 +1459,7 @@ static void test_debugger(DWORD cont_status, BOOL with_WaitForDebugEventEx)
                        "unexpected number of parameters %ld, expected 0\n", de.u.Exception.ExceptionRecord.NumberParameters);
 
                     if (stage == STAGE_EXCEPTION_INVHANDLE_NOT_HANDLED) continuestatus = DBG_EXCEPTION_NOT_HANDLED;
-                    check_context_exception_request( ctx.ContextFlags, !is_wow64 );
+                    check_context_exception_request_broken( ctx.ContextFlags, TRUE );
                 }
                 else if (stage == STAGE_NO_EXCEPTION_INVHANDLE_NOT_HANDLED)
                 {
@@ -1563,34 +1572,43 @@ static DWORD simd_fault_handler( EXCEPTION_RECORD *rec, EXCEPTION_REGISTRATION_R
                                  CONTEXT *context, EXCEPTION_REGISTRATION_RECORD **dispatcher )
 {
     int *stage = *(int **)(frame + 1);
+    DWORD expected;
 
     got_exception++;
 
-    if( *stage == 1) {
-        /* fault while executing sse instruction */
-        context->Eip += 3; /* skip addps */
+    switch(*stage)
+    {
+        case 1: /* fault while executing sse instruction */
+            context->Eip += 3; /* skip addps */
+            return ExceptionContinueExecution;
+        case 2: /* divide by zero */
+        case 3: /* invalid operation */
+            expected = STATUS_FLOAT_MULTIPLE_TRAPS;
+            context->Eip += 3; /* skip instruction */
+            break;
+        case 4: /* overflow */
+            expected = STATUS_FLOAT_MULTIPLE_FAULTS;
+            context->Eip += 3; /* skip instruction */
+            break;
+        default:
+            ok(FALSE, "unexpected stage %d\n", *stage);
+            return ExceptionContinueExecution;
+    }
+
+    if (rec->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION)
+    {
+        skip("system doesn't support SIMD exceptions\n");
         return ExceptionContinueExecution;
     }
-    else if ( *stage == 2 || *stage == 3 ) {
-        /* stage 2 - divide by zero fault */
-        /* stage 3 - invalid operation fault */
-        if( rec->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION)
-            skip("system doesn't support SIMD exceptions\n");
-        else {
-            ok( rec->ExceptionCode ==  STATUS_FLOAT_MULTIPLE_TRAPS,
-                "exception code: %#lx, should be %#lx\n",
-                rec->ExceptionCode,  STATUS_FLOAT_MULTIPLE_TRAPS);
-            ok( rec->NumberParameters == is_wow64 ? 2 : 1, "# of params: %li\n", rec->NumberParameters);
-            ok( rec->ExceptionInformation[0] == 0, "param #1: %Ix, should be 0\n", rec->ExceptionInformation[0]);
-            if (rec->NumberParameters == 2)
-                ok( rec->ExceptionInformation[1] == ((XSAVE_FORMAT *)context->ExtendedRegisters)->MxCsr,
-                    "param #1: %Ix / %lx\n", rec->ExceptionInformation[1],
-                    ((XSAVE_FORMAT *)context->ExtendedRegisters)->MxCsr);
-        }
-        context->Eip += 3; /* skip divps */
-    }
-    else
-        ok(FALSE, "unexpected stage %x\n", *stage);
+
+    ok( rec->ExceptionCode == expected, "exception code: %#lx, should be %#lx\n",
+        rec->ExceptionCode, expected);
+    ok( rec->NumberParameters == (is_wow64 ? 2 : 1), "# of params: %li\n", rec->NumberParameters);
+    ok( rec->ExceptionInformation[0] == 0, "param #0: %Ix\n", rec->ExceptionInformation[0]);
+    if (rec->NumberParameters == 2)
+        ok( rec->ExceptionInformation[1] == ((XSAVE_FORMAT *)context->ExtendedRegisters)->MxCsr,
+            "param #1: %Ix / %lx\n", rec->ExceptionInformation[1],
+            ((XSAVE_FORMAT *)context->ExtendedRegisters)->MxCsr);
 
     return ExceptionContinueExecution;
 }
@@ -1630,6 +1648,25 @@ static const BYTE simd_exception_test2[] = {
     0xc3,                                /* ret */
 };
 
+static const BYTE simd_exception_test3[] = {
+    0x83, 0xec, 0x04,                    /* sub    $4,%esp        */
+    0x0f, 0xae, 0x1c, 0x24,              /* stmxcsr (%esp)        */
+    0x8b, 0x04, 0x24,                    /* mov    (%esp),%eax    * store mxcsr */
+    0x66, 0x81, 0x24, 0x24, 0xff, 0xfb,  /* andw   $0xfbff,(%esp) * enable overflow */
+    0x0f, 0xae, 0x14, 0x24,              /* ldmxcsr (%esp)        * operation exceptions */
+    0x68, 0xff, 0xff, 0x7f, 0x7f,        /* push   0x7f7fffff     * load large float values */
+    0x68, 0xff, 0xff, 0x7f, 0x7f,
+    0x68, 0xff, 0xff, 0x7f, 0x7f,
+    0x68, 0xff, 0xff, 0x7f, 0x7f,
+    0x0f, 0x10, 0x0c, 0x24,              /* movups (%esp),%xmm1   */
+    0x0f, 0x59, 0xc9,                    /* mulps  %xmm1,%xmm1    * generate overflow fault */
+    0x83, 0xc4, 0x10,                    /* add    $16,%esp       * pop float value */
+    0x89, 0x04, 0x24,                    /* mov    %eax,(%esp)    * restore to old mxcsr */
+    0x0f, 0xae, 0x14, 0x24,              /* ldmxcsr (%esp)        */
+    0x83, 0xc4, 0x04,                    /* add    $4,%esp        */
+    0xc3                                 /* ret                   */
+};
+
 static const BYTE sse_check[] = {
     0x0f, 0x58, 0xc8,                    /* addps  %xmm0,%xmm1 */
     0xc3,                                /* ret */
@@ -1660,6 +1697,13 @@ static void test_simd_exceptions(void)
     got_exception = 0;
     run_exception_test(simd_fault_handler, &stage, simd_exception_test2,
                        sizeof(simd_exception_test2), 0);
+    ok(got_exception == 1, "got exception: %i, should be 1\n", got_exception);
+
+    /* generate a SIMD overflow exception */
+    stage = 4;
+    got_exception = 0;
+    run_exception_test(simd_fault_handler, &stage, simd_exception_test3,
+                       sizeof(simd_exception_test3), 0);
     ok(got_exception == 1, "got exception: %i, should be 1\n", got_exception);
 }
 
@@ -2655,11 +2699,11 @@ static void test_restore_context(void)
 }
 
 static int termination_handler_called;
-static void WINAPI termination_handler(ULONG flags, ULONG64 frame)
+static void WINAPI termination_handler(BOOLEAN abnormal, ULONG64 frame)
 {
     termination_handler_called++;
 
-    ok(flags == 1 || broken(flags == 0x401), "flags = %lx\n", flags);
+    ok(abnormal == TRUE, "abnormal = %x\n", abnormal);
     ok(frame == 0x1234, "frame = %p\n", (void*)frame);
 }
 
@@ -2698,6 +2742,8 @@ static char call_invoke_c_handler_code[] = {
 static void test___C_specific_handler(void)
 {
     void (*test_exception_code)(void *ctx) = code_mem;
+    char table_buf[FIELD_OFFSET(SCOPE_TABLE, ScopeRecord[2])];
+    SCOPE_TABLE *scope_table = (SCOPE_TABLE *)table_buf;
     IMAGE_AMD64_RUNTIME_FUNCTION_ENTRY rt_func;
     struct exception_code_context ctx;
     DISPATCHER_CONTEXT dispatch;
@@ -2705,7 +2751,6 @@ static void test___C_specific_handler(void)
     CONTEXT context;
     ULONG64 frame;
     EXCEPTION_DISPOSITION ret;
-    SCOPE_TABLE scope_table;
     BOOLEAN res;
 
     if (!p__C_specific_handler)
@@ -2720,13 +2765,13 @@ static void test___C_specific_handler(void)
     memset(&dispatch, 0, sizeof(dispatch));
     dispatch.ImageBase = (ULONG_PTR)GetModuleHandleA(NULL);
     dispatch.ControlPc = dispatch.ImageBase + 0x200;
-    dispatch.HandlerData = &scope_table;
+    dispatch.HandlerData = scope_table;
     dispatch.ContextRecord = &context;
-    scope_table.Count = 1;
-    scope_table.ScopeRecord[0].BeginAddress = 0x200;
-    scope_table.ScopeRecord[0].EndAddress = 0x400;
-    scope_table.ScopeRecord[0].HandlerAddress = (ULONG_PTR)termination_handler-dispatch.ImageBase;
-    scope_table.ScopeRecord[0].JumpTarget = 0;
+    scope_table->Count = 1;
+    scope_table->ScopeRecord[0].BeginAddress = 0x200;
+    scope_table->ScopeRecord[0].EndAddress = 0x400;
+    scope_table->ScopeRecord[0].HandlerAddress = (ULONG_PTR)termination_handler-dispatch.ImageBase;
+    scope_table->ScopeRecord[0].JumpTarget = 0;
     memset(&context, 0, sizeof(context));
 
     termination_handler_called = 0;
@@ -2742,6 +2787,48 @@ static void test___C_specific_handler(void)
             termination_handler_called);
     ok(dispatch.ScopeIndex == 1, "dispatch.ScopeIndex = %ld\n", dispatch.ScopeIndex);
 
+    memset(&rec, 0, sizeof(rec));
+    rec.ExceptionFlags = EXCEPTION_UNWINDING;
+    frame = 0x1234;
+    memset(&dispatch, 0, sizeof(dispatch));
+    dispatch.ImageBase = (ULONG_PTR)GetModuleHandleA(NULL);
+    dispatch.ControlPc = dispatch.ImageBase + 0x202;
+    dispatch.TargetIp = dispatch.ImageBase + 0x200;
+    dispatch.HandlerData = scope_table;
+    dispatch.ContextRecord = &context;
+    scope_table->Count = 2;
+    scope_table->ScopeRecord[0].BeginAddress = 0x200;
+    scope_table->ScopeRecord[0].EndAddress = 0x400;
+    scope_table->ScopeRecord[0].HandlerAddress = (ULONG_PTR)termination_handler-dispatch.ImageBase;
+    scope_table->ScopeRecord[0].JumpTarget = 0x201;
+    scope_table->ScopeRecord[1].BeginAddress = 0x200;
+    scope_table->ScopeRecord[1].EndAddress = 0x400;
+    scope_table->ScopeRecord[1].HandlerAddress = (ULONG_PTR)termination_handler-dispatch.ImageBase;
+    scope_table->ScopeRecord[1].JumpTarget = 0;
+    memset(&context, 0, sizeof(context));
+
+    termination_handler_called = 0;
+    ret = p__C_specific_handler(&rec, frame, &context, &dispatch);
+    ok(ret == ExceptionContinueSearch, "__C_specific_handler returned %x\n", ret);
+    ok(termination_handler_called == 1, "termination_handler_called = %d\n",
+            termination_handler_called);
+    ok(dispatch.ScopeIndex == 2, "dispatch.ScopeIndex = %ld\n", dispatch.ScopeIndex);
+
+    memset(&dispatch, 0, sizeof(dispatch));
+    dispatch.ImageBase = (ULONG_PTR)GetModuleHandleA(NULL);
+    dispatch.ControlPc = dispatch.ImageBase + 0x202;
+    dispatch.TargetIp = dispatch.ImageBase + 0x200;
+    dispatch.HandlerData = scope_table;
+    dispatch.ContextRecord = &context;
+    scope_table->ScopeRecord[0].JumpTarget = 0x200;
+
+    termination_handler_called = 0;
+    ret = p__C_specific_handler(&rec, frame, &context, &dispatch);
+    ok(ret == ExceptionContinueSearch, "__C_specific_handler returned %x\n", ret);
+    ok(termination_handler_called == 0, "termination_handler_called = %d\n",
+            termination_handler_called);
+    ok(dispatch.ScopeIndex == 0, "dispatch.ScopeIndex = %ld\n", dispatch.ScopeIndex);
+
     *(void **)&call_invoke_c_handler_code[9] = invoke_c_handler;
     *(void **)&call_invoke_c_handler_code[25] = check_exception_code;
     test_exception_code = (void *)((char *)code_mem + 0x1000);
@@ -2754,13 +2841,13 @@ static void test___C_specific_handler(void)
     rec.ExceptionCode = 0x123;
     dispatch.ImageBase = (ULONG_PTR)code_mem;
     dispatch.ControlPc = (ULONG_PTR)test_exception_code + 7;
-    dispatch.HandlerData = &scope_table;
+    dispatch.HandlerData = scope_table;
     dispatch.ContextRecord = &context;
-    scope_table.Count = 1;
-    scope_table.ScopeRecord[0].BeginAddress = 0x1000;
-    scope_table.ScopeRecord[0].EndAddress = 0x1013;
-    scope_table.ScopeRecord[0].HandlerAddress = EXCEPTION_EXECUTE_HANDLER;
-    scope_table.ScopeRecord[0].JumpTarget = 0x1014;
+    scope_table->Count = 1;
+    scope_table->ScopeRecord[0].BeginAddress = 0x1000;
+    scope_table->ScopeRecord[0].EndAddress = 0x1013;
+    scope_table->ScopeRecord[0].HandlerAddress = EXCEPTION_EXECUTE_HANDLER;
+    scope_table->ScopeRecord[0].JumpTarget = 0x1014;
 
     ((char *)code_mem)[0x2000] = 1;
     rt_func.BeginAddress = 0x1000;
@@ -3442,35 +3529,44 @@ static DWORD WINAPI simd_fault_handler( EXCEPTION_RECORD *rec, ULONG64 frame,
                                         CONTEXT *context, DISPATCHER_CONTEXT *dispatcher )
 {
     int *stage = *(int **)dispatcher->HandlerData;
+    DWORD expected;
 
     got_exception++;
 
-    if (*stage == 1)
+    switch(*stage)
     {
-        /* fault while executing sse instruction */
-        context->Rip += 3; /* skip addps */
+        case 1: /* fault while executing sse instruction */
+            context->Rip += 3; /* skip addps */
+            return ExceptionContinueExecution;
+        case 2: /* divide by zero */
+            expected = STATUS_FLOAT_DIVIDE_BY_ZERO;
+            context->Rip += 3; /* skip instruction */
+            break;
+        case 3: /* invalid operation */
+            expected = STATUS_FLOAT_INVALID_OPERATION;
+            context->Rip += 3; /* skip instruction */
+            break;
+        case 4: /* overflow */
+            expected = STATUS_FLOAT_OVERFLOW;
+            context->Rip += 3; /* skip instruction */
+            break;
+        default:
+            ok(FALSE, "unexpected stage %d\n", *stage);
+            return ExceptionContinueExecution;
+    }
+
+    if (rec->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION)
+    {
+        skip("system doesn't support SIMD exceptions\n");
         return ExceptionContinueExecution;
     }
-    else if (*stage == 2 || *stage == 3 )
-    {
-        /* stage 2 - divide by zero fault */
-        /* stage 3 - invalid operation fault */
-        if( rec->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION)
-            skip("system doesn't support SIMD exceptions\n");
-        else
-        {
-            ULONG expect = *stage == 2 ? EXCEPTION_FLT_DIVIDE_BY_ZERO : EXCEPTION_FLT_INVALID_OPERATION;
-            ok( rec->ExceptionCode == expect, "exception code: %#lx, should be %#lx\n",
-                rec->ExceptionCode, expect );
-            ok( rec->NumberParameters == 2, "# of params: %li, should be 2\n", rec->NumberParameters);
-            ok( rec->ExceptionInformation[0] == 0, "param #0: %Ix\n", rec->ExceptionInformation[0]);
-            ok( rec->ExceptionInformation[1] == context->MxCsr, "param #1: %Ix / %lx\n",
-                rec->ExceptionInformation[1], context->MxCsr);
-        }
-        context->Rip += 3; /* skip divps */
-    }
-    else
-        ok(FALSE, "unexpected stage %x\n", *stage);
+
+    ok( rec->ExceptionCode == expected, "exception code: %#lx, should be %#lx\n",
+        rec->ExceptionCode, expected);
+    ok( rec->NumberParameters == 2, "# of params: %li, should be 2\n", rec->NumberParameters);
+    ok( rec->ExceptionInformation[0] == 0, "param #0: %Ix\n", rec->ExceptionInformation[0]);
+    ok( rec->ExceptionInformation[1] == context->MxCsr, "param #1: %Ix / %lx\n",
+        rec->ExceptionInformation[1], context->MxCsr);
 
     return ExceptionContinueExecution;
 }
@@ -3508,6 +3604,23 @@ static const BYTE simd_exception_test2[] =
     0xc3,                                /* ret */
 };
 
+static const BYTE simd_exception_test3[] =
+{
+    0x48, 0x83, 0xec, 0x08,              /* sub    $0x8,%rsp      */
+    0x0f, 0xae, 0x1c, 0x24,              /* stmxcsr (%rsp)        */
+    0x8b, 0x04, 0x24,                    /* mov    (%rsp),%eax    * store mxcsr */
+    0x66, 0x81, 0x24, 0x24, 0xff, 0xfb,  /* andw   $0xfbff,(%rsp) * unmask overflow exception */
+    0x0f, 0xae, 0x14, 0x24,              /* ldmxcsr (%rsp)        * zero exceptions  */
+    0xb9, 0xff, 0xff, 0x7f, 0x7f,        /* mov  $0x7f7fffff,%ecx * load large number */
+    0x66, 0x0f, 0x6e, 0xc9,              /* movd   %ecx,%xmm1     * transfer to sse register */
+    0x0f, 0xc6, 0xc9, 0x00,              /* shufps $0,%xmm1,%xmm1 * replicate to all 4 lanes */
+    0x0f, 0x59, 0xc9,                    /* mulps  %xmm1,%xmm1    * generate overflow fault */
+    0x89, 0x04, 0x24,                    /* mov    %eax,(%rsp)    * restore to old mxcsr */
+    0x0f, 0xae, 0x14, 0x24,              /* ldmxcsr (%rsp)        */
+    0x48, 0x83, 0xc4, 0x08,              /* add    $0x8,%rsp      */
+    0xc3,                                /* ret */
+};
+
 static const BYTE sse_check[] =
 {
     0x0f, 0x58, 0xc8,                    /* addps  %xmm0,%xmm1 */
@@ -3539,6 +3652,13 @@ static void test_simd_exceptions(void)
     got_exception = 0;
     run_exception_test(simd_fault_handler, &stage, simd_exception_test2,
                        sizeof(simd_exception_test2), 0);
+    ok(got_exception == 1, "got exception: %i, should be 1\n", got_exception);
+
+    /* generate a SIMD overflow exception */
+    stage = 4;
+    got_exception = 0;
+    run_exception_test(simd_fault_handler, &stage, simd_exception_test3,
+                       sizeof(simd_exception_test3), 0);
     ok(got_exception == 1, "got exception: %i, should be 1\n", got_exception);
 }
 
@@ -3648,18 +3768,16 @@ static void rtlraiseexception_handler_( EXCEPTION_RECORD *rec, void *frame, CONT
     trace( "exception: %08lx flags:%lx addr:%p context: Rip:%p\n",
            rec->ExceptionCode, rec->ExceptionFlags, rec->ExceptionAddress, (void *)context->Rip );
 
-    if (is_arm64ec) /* addr points to RtlRaiseException entry thunk */
+    ok( addr == (char *)code_mem + 0x0c || broken( addr == code_mem || !addr ) /* 2008 */,
+        "ExceptionAddress at %p instead of %p\n", addr, (char *)code_mem + 0x0c );
+    if (is_arm64ec)
     {
-        ok( ((ULONG *)addr)[-1] == 0xd63f0120 /* blr x9 */,
-            "ExceptionAddress not in entry thunk %p (ntdll+%Ix)\n",
-            addr, (char *)addr - (char *)hntdll );
-        ok( context->ContextFlags == (CONTEXT_FULL | CONTEXT_UNWOUND_TO_CALL),
+        todo_wine
+        ok( context->ContextFlags == (CONTEXT_FULL | CONTEXT_XSTATE | CONTEXT_UNWOUND_TO_CALL),
             "wrong context flags %lx\n", context->ContextFlags );
     }
     else
     {
-        ok( addr == (char *)code_mem + 0x0c || broken( addr == code_mem || !addr ) /* 2008 */,
-            "ExceptionAddress at %p instead of %p\n", addr, (char *)code_mem + 0x0c );
         ok( context->ContextFlags == CONTEXT_ALL || context->ContextFlags == (CONTEXT_ALL | CONTEXT_XSTATE)
             || context->ContextFlags == (CONTEXT_FULL | CONTEXT_SEGMENTS)
             || context->ContextFlags == (CONTEXT_FULL | CONTEXT_SEGMENTS | CONTEXT_XSTATE),
@@ -3669,7 +3787,7 @@ static void rtlraiseexception_handler_( EXCEPTION_RECORD *rec, void *frame, CONT
     /* check that pc is fixed up only for EXCEPTION_BREAKPOINT
      * even if raised by RtlRaiseException
      */
-    if (rec->ExceptionCode == EXCEPTION_BREAKPOINT && test_stage && !is_arm64ec)
+    if (rec->ExceptionCode == EXCEPTION_BREAKPOINT && test_stage)
         ok( context->Rip == (UINT_PTR)addr - 1,
             "%d: Rip at %Ix instead of %Ix\n", test_stage, context->Rip, (UINT_PTR)addr - 1 );
     else
@@ -3750,18 +3868,13 @@ static LONG CALLBACK rtlraiseexception_vectored_handler(EXCEPTION_POINTERS *Exce
     PEXCEPTION_RECORD rec = ExceptionInfo->ExceptionRecord;
     void *addr = rec->ExceptionAddress;
 
-    if (is_arm64ec) /* addr points to RtlRaiseException entry thunk */
-        ok( ((ULONG *)addr)[-1] == 0xd63f0120 /* blr x9 */,
-            "ExceptionAddress not in entry thunk %p (ntdll+%Ix)\n",
-            addr, (char *)addr - (char *)hntdll );
-    else
-        ok( addr == (char *)code_mem + 0xc || broken(addr == code_mem || !addr ) /* 2008 */,
-            "ExceptionAddress at %p instead of %p\n", addr, (char *)code_mem + 0xc );
+    ok( addr == (char *)code_mem + 0xc || broken(addr == code_mem || !addr ) /* 2008 */,
+        "ExceptionAddress at %p instead of %p\n", addr, (char *)code_mem + 0xc );
 
     /* check that Rip is fixed up only for EXCEPTION_BREAKPOINT
      * even if raised by RtlRaiseException
      */
-    if (rec->ExceptionCode == EXCEPTION_BREAKPOINT && test_stage && !is_arm64ec)
+    if (rec->ExceptionCode == EXCEPTION_BREAKPOINT && test_stage)
         ok( context->Rip == (UINT_PTR)addr - 1,
             "%d: Rip at %Ix instead of %Ix\n", test_stage, context->Rip, (UINT_PTR)addr - 1 );
     else
@@ -3832,13 +3945,8 @@ static void run_rtlraiseexception_test(DWORD exceptioncode)
     rtlraiseexception_teb_handler_called = 0;
     rtlraiseexception_unhandled_handler_called = 0;
     func(pRtlRaiseException, &record);
-    if (is_arm64ec) /* addr points to RtlRaiseException entry thunk */
-        ok( ((ULONG *)record.ExceptionAddress)[-1] == 0xd63f0120 /* blr x9 */,
-            "ExceptionAddress not in entry thunk %p (ntdll+%Ix)\n",
-            record.ExceptionAddress, (char *)record.ExceptionAddress - (char *)hntdll );
-    else
-        ok( record.ExceptionAddress == (char *)code_mem + 0x0c,
-            "address set to %p instead of %p\n", record.ExceptionAddress, (char *)code_mem + 0x0c );
+    ok( record.ExceptionAddress == (char *)code_mem + 0x0c,
+        "address set to %p instead of %p\n", record.ExceptionAddress, (char *)code_mem + 0x0c );
 
     todo_wine
     ok( !rtlraiseexception_teb_handler_called, "Frame TEB handler called\n" );
@@ -3967,33 +4075,22 @@ static void test_debugger(DWORD cont_status, BOOL with_WaitForDebugEventEx)
             {
                 if (stage == STAGE_RTLRAISE_NOT_HANDLED)
                 {
-                    if (is_arm64ec) /* addr points to RtlRaiseException entry thunk */
-                        ok( ((ULONG *)ctx.Rip)[-1] == 0xd63f0120 /* blr x9 */,
-                            "Rip not in entry thunk %p (ntdll+%Ix)\n",
-                            (char *)ctx.Rip, (char *)ctx.Rip - (char *)hntdll );
-                    else
-                        ok((char *)ctx.Rip == (char *)code_mem_address + 0x0c, "Rip at %p instead of %p\n",
-                           (char *)ctx.Rip, (char *)code_mem_address + 0x0c);
+                    ok((char *)ctx.Rip == (char *)code_mem_address + 0x0c, "Rip at %p instead of %p\n",
+                       (char *)ctx.Rip, (char *)code_mem_address + 0x0c);
                     /* setting the context from debugger does not affect the context that the
                      * exception handler gets, except on w2008 */
                     ctx.Rip = (UINT_PTR)code_mem_address + 0x0e;
                     ctx.Rax = 0xf00f00f1;
                     /* let the debuggee handle the exception */
                     continuestatus = DBG_EXCEPTION_NOT_HANDLED;
-                    check_context_exception_request( ctx.ContextFlags, FALSE );
+                    check_context_exception_request_broken( ctx.ContextFlags, TRUE );
                 }
                 else if (stage == STAGE_RTLRAISE_HANDLE_LAST_CHANCE)
                 {
                     if (de.u.Exception.dwFirstChance)
                     {
-                        if (is_arm64ec)
-                            ok( ((ULONG *)ctx.Rip)[-1] == 0xd63f0120 /* blr x9 */,
-                                "Rip not in entry thunk %p (ntdll+%Ix)\n",
-                                (char *)ctx.Rip, (char *)ctx.Rip - (char *)hntdll );
-                        else
-                            ok((char *)ctx.Rip == (char *)code_mem_address + 0x0c,
-                               "Rip at %p instead of %p\n",
-                               (char *)ctx.Rip, (char *)code_mem_address + 0x0c);
+                        ok((char *)ctx.Rip == (char *)code_mem_address + 0x0c, "Rip at %p instead of %p\n",
+                           (char *)ctx.Rip, (char *)code_mem_address + 0x0c);
                         /* setting the context from debugger does not affect the context that the
                          * exception handler gets, except on w2008 */
                         ctx.Rip = (UINT_PTR)code_mem_address + 0x0e;
@@ -4005,11 +4102,7 @@ static void test_debugger(DWORD cont_status, BOOL with_WaitForDebugEventEx)
                     else
                     {
                         /* debugger gets context after exception handler has played with it */
-                        if (is_arm64ec)
-                            ok( ((ULONG *)ctx.Rip)[-1] == 0xd63f0120 /* blr x9 */,
-                                "Rip not in entry thunk %p (ntdll+%Ix)\n",
-                                (char *)ctx.Rip, (char *)ctx.Rip - (char *)hntdll );
-                        else if (de.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT)
+                        if (de.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT && !is_arm64ec)
                         {
                             ok((char *)ctx.Rip == (char *)code_mem_address + 0xb, "Rip at %p instead of %p\n",
                                (char *)ctx.Rip, (char *)code_mem_address + 0xb);
@@ -4019,7 +4112,7 @@ static void test_debugger(DWORD cont_status, BOOL with_WaitForDebugEventEx)
                                 ctx.Rip, (char *)code_mem_address + 0x0c);
                         /* here we handle exception */
                     }
-                    check_context_exception_request( ctx.ContextFlags, FALSE );
+                    check_context_exception_request_broken( ctx.ContextFlags, TRUE );
                 }
                 else if (stage == STAGE_SERVICE_CONTINUE || stage == STAGE_SERVICE_NOT_HANDLED)
                 {
@@ -4048,7 +4141,7 @@ static void test_debugger(DWORD cont_status, BOOL with_WaitForDebugEventEx)
                        "unexpected number of parameters %ld, expected 0\n", de.u.Exception.ExceptionRecord.NumberParameters);
 
                     if (stage == STAGE_EXCEPTION_INVHANDLE_NOT_HANDLED) continuestatus = DBG_EXCEPTION_NOT_HANDLED;
-                    check_context_exception_request( ctx.ContextFlags, FALSE );
+                    check_context_exception_request_broken( ctx.ContextFlags, TRUE );
                 }
                 else if (stage == STAGE_NO_EXCEPTION_INVHANDLE_NOT_HANDLED)
                 {
@@ -4643,7 +4736,8 @@ static void test_wow64_context(void)
         }
         ctx_ptr = (WOW64_CONTEXT *)cpu_info.Context;
         ok(!*(void **)cpu_info.ContextEx, "got context_ex %p\n", *(void **)cpu_info.ContextEx);
-        ok(ctx_ptr->ContextFlags == WOW64_CONTEXT_ALL, "got context flags %#lx\n", ctx_ptr->ContextFlags);
+        ok(ctx_ptr->ContextFlags == (WOW64_CONTEXT_ALL | WOW64_CONTEXT_XSTATE)
+           || ctx_ptr->ContextFlags == WOW64_CONTEXT_ALL, "got context flags %#lx\n", ctx_ptr->ContextFlags);
         ok(ctx_ptr->Eax == ctx.Eax, "got eax %08lx / %08lx\n", ctx_ptr->Eax, ctx.Eax);
         ok(ctx_ptr->Ebx == ctx.Ebx, "got ebx %08lx / %08lx\n", ctx_ptr->Ebx, ctx.Ebx);
         ok(ctx_ptr->Ecx == ctx.Ecx, "got ecx %08lx / %08lx\n", ctx_ptr->Ecx, ctx.Ecx);
@@ -4681,7 +4775,7 @@ static void test_wow64_context(void)
     context.ContextFlags = CONTEXT_ALL;
     ret = pNtGetContextThread( pi.hThread, &context );
     ok(ret == STATUS_SUCCESS, "got %#lx\n", ret);
-    ok( context.ContextFlags == is_arm64ec ? CONTEXT_FULL : CONTEXT_ALL,
+    ok( context.ContextFlags == (is_arm64ec ? CONTEXT_FULL : CONTEXT_ALL),
         "got context flags %#lx\n", context.ContextFlags );
     ok( !context.Rsi, "rsi is not zero %Ix\n", context.Rsi );
     ok( !context.Rdi, "rdi is not zero %Ix\n", context.Rdi );
@@ -4795,7 +4889,8 @@ static void test_wow64_context(void)
                 if (!ReadProcessMemory( pi.hProcess, teb.TlsSlots[WOW64_TLS_CPURESERVED],
                                         cpu, cpu_size, &res )) res = 0;
                 ok( res == cpu_size, "wrong len %Ix\n", res );
-                ok(ctx_ptr->ContextFlags == WOW64_CONTEXT_ALL,
+                ok(ctx_ptr->ContextFlags == (WOW64_CONTEXT_ALL | WOW64_CONTEXT_XSTATE) ||
+                   ctx_ptr->ContextFlags == WOW64_CONTEXT_ALL,
                    "cs32: got context flags %#lx\n", ctx_ptr->ContextFlags);
 
                 /* changing either context changes the actual cpu context */
@@ -4864,7 +4959,8 @@ static void test_wow64_context(void)
                 if (!ReadProcessMemory( pi.hProcess, teb.TlsSlots[WOW64_TLS_CPURESERVED],
                                         cpu, cpu_size, &res )) res = 0;
                 ok( res == cpu_size, "wrong len %Ix\n", res );
-                ok(ctx_ptr->ContextFlags == WOW64_CONTEXT_ALL,
+                ok(ctx_ptr->ContextFlags == (WOW64_CONTEXT_ALL | WOW64_CONTEXT_XSTATE) ||
+                   ctx_ptr->ContextFlags == WOW64_CONTEXT_ALL,
                    "cs64: got context flags %#lx\n", ctx_ptr->ContextFlags);
                 ok(ctx_ptr->Eip == ctx.Eip, "cs64: got eip %08lx / %08lx\n", ctx_ptr->Eip, ctx.Eip);
                 ok(ctx_ptr->Eax == ctx.Eax, "cs64: got eax %08lx / %08lx\n", ctx_ptr->Eax, ctx.Eax);
@@ -5734,8 +5830,8 @@ static void test_syscall_clobbered_regs(void)
     };
     static const BYTE code[] =
     {
-        0x48, 0x8d, 0x05, 0x00, 0x10, 0x00, 0x00,
-                                    /* leaq 0x1000(%rip),%rax */
+        0x48, 0x8d, 0x05, 0x00, 0x00, 0x01, 0x00,
+                                    /* leaq 0x10000(%rip),%rax */
         0x48, 0x25, 0x00, 0xf0, 0xff, 0xff,
                                     /* andq $~0xfff,%rax */
         0x48, 0x83, 0xe8, 0x08,     /* subq $8,%rax */
@@ -5821,105 +5917,6 @@ static void test_syscall_clobbered_regs(void)
             "Got unexpected rcx %s, pNtSetContextThread %p.\n", wine_dbgstr_longlong(regs.rcx), pNtSetContextThread);
     ok(regs.r11 == regs.eflags, "Expected r11 (%#I64x) to equal EFLAGS (%#x).\n", regs.r11, regs.eflags);
     ok(regs.r10 != regs.rcx, "got %#I64x.\n", regs.r10);
-}
-
-static CONTEXT test_raiseexception_regs_context;
-static LONG CALLBACK test_raiseexception_regs_handle(EXCEPTION_POINTERS *exception_info)
-{
-    EXCEPTION_RECORD *rec = exception_info->ExceptionRecord;
-    unsigned int i;
-
-    test_raiseexception_regs_context = *exception_info->ContextRecord;
-    ok(rec->NumberParameters == EXCEPTION_MAXIMUM_PARAMETERS, "got %lu.\n", rec->NumberParameters);
-    ok(rec->ExceptionCode == 0xdeadbeaf, "got %#lx.\n", rec->ExceptionCode);
-    ok(!rec->ExceptionRecord, "got %p.\n", rec->ExceptionRecord);
-    ok(!rec->ExceptionFlags || rec->ExceptionFlags == EXCEPTION_SOFTWARE_ORIGINATE, "got %#lx.\n", rec->ExceptionFlags);
-    for (i = 0; i < rec->NumberParameters; ++i)
-        ok(rec->ExceptionInformation[i] == i, "got %Iu, i %u.\n", rec->ExceptionInformation[i], i);
-    return EXCEPTION_CONTINUE_EXECUTION;
-}
-
-static void test_raiseexception_regs(void)
-{
-    static const BYTE code[] =
-    {
-        0xb8, 0x00, 0xb0, 0xad, 0xde,       /* mov $0xdeadb000,%eax */
-        0x53,                               /* push %rbx */
-        0x48, 0x89, 0xc3,                   /* mov %rax,%rbx */
-        0x56,                               /* push %rsi */
-        0x48, 0xff, 0xc0,                   /* inc %rax */
-        0x48, 0x89, 0xc6,                   /* mov %rax,%rsi */
-        0x57,                               /* push %rdi */
-        0x48, 0xff, 0xc0,                   /* inc %rax */
-        0x48, 0x89, 0xc7,                   /* mov %rax,%rdi */
-        0x55,                               /* push %rbp */
-        0x48, 0xff, 0xc0,                   /* inc %rax */
-        0x48, 0x89, 0xc5,                   /* mov %rax,%rbp */
-        0x41, 0x54,                         /* push %r12 */
-        0x48, 0xff, 0xc0,                   /* inc %rax */
-        0x49, 0x89, 0xc4,                   /* mov %rax,%r12 */
-        0x41, 0x55,                         /* push %r13 */
-        0x48, 0xff, 0xc0,                   /* inc %rax */
-        0x49, 0x89, 0xc5,                   /* mov %rax,%r13 */
-        0x41, 0x56,                         /* push %r14 */
-        0x48, 0xff, 0xc0,                   /* inc %rax */
-        0x49, 0x89, 0xc6,                   /* mov %rax,%r14 */
-        0x41, 0x57,                         /* push %r15 */
-        0x48, 0xff, 0xc0,                   /* inc %rax */
-        0x49, 0x89, 0xc7,                   /* mov %rax,%r15 */
-
-        0x50,                               /* push %rax */ /* align stack */
-        0x48, 0x89, 0xc8,                   /* mov %rcx,%rax */
-        0xb9, 0xaf, 0xbe, 0xad, 0xde,       /* mov $0xdeadbeaf,%ecx */
-        0xff, 0xd0,                         /* call *%rax */
-        0x58,                               /* pop %rax */
-
-        0x41, 0x5f,                         /* pop %r15 */
-        0x41, 0x5e,                         /* pop %r14 */
-        0x41, 0x5d,                         /* pop %r13 */
-        0x41, 0x5c,                         /* pop %r12 */
-        0x5d,                               /* pop %rbp */
-        0x5f,                               /* pop %rdi */
-        0x5e,                               /* pop %rsi */
-        0x5b,                               /* pop %rbx */
-        0xc3,                               /* ret */
-    };
-    void (WINAPI *pRaiseException)( DWORD code, DWORD flags, DWORD count, const ULONG_PTR *args ) = RaiseException;
-    void (WINAPI *func)(void *raise_exception, DWORD flags, DWORD count, const ULONG_PTR *args);
-    void *vectored_handler;
-    ULONG_PTR args[20];
-    ULONG64 expected;
-    unsigned int i;
-
-    vectored_handler = AddVectoredExceptionHandler(TRUE, test_raiseexception_regs_handle);
-    ok(!!vectored_handler, "failed.\n");
-
-    memcpy(code_mem, code, sizeof(code));
-    func = code_mem;
-
-    for (i = 0; i < ARRAY_SIZE(args); ++i)
-        args[i] = i;
-
-    func(pRaiseException, 0, ARRAY_SIZE(args), args);
-    expected = 0xdeadb000;
-    ok(test_raiseexception_regs_context.Rbx == expected, "got %#I64x.\n", test_raiseexception_regs_context.Rbx);
-    ++expected;
-    ok(test_raiseexception_regs_context.Rsi == expected, "got %#I64x.\n", test_raiseexception_regs_context.Rsi);
-    ++expected;
-    ok(test_raiseexception_regs_context.Rdi == expected, "got %#I64x.\n", test_raiseexception_regs_context.Rdi);
-    ++expected;
-    ok(test_raiseexception_regs_context.Rbp == expected || is_arm64ec /* x29 modified by entry thunk */,
-       "got %#I64x.\n", test_raiseexception_regs_context.Rbp);
-    ++expected;
-    ok(test_raiseexception_regs_context.R12 == expected, "got %#I64x.\n", test_raiseexception_regs_context.R12);
-    ++expected;
-    ok(test_raiseexception_regs_context.R13 == expected, "got %#I64x.\n", test_raiseexception_regs_context.R13);
-    ++expected;
-    ok(test_raiseexception_regs_context.R14 == expected, "got %#I64x.\n", test_raiseexception_regs_context.R14);
-    ++expected;
-    ok(test_raiseexception_regs_context.R15 == expected, "got %#I64x.\n", test_raiseexception_regs_context.R15);
-
-    RemoveVectoredExceptionHandler(vectored_handler);
 }
 
 static LONG CALLBACK test_instrumentation_callback_handler( EXCEPTION_POINTERS *exception_info )
@@ -7720,9 +7717,15 @@ static void test_restore_context(void)
 
 #elif defined(__aarch64__)
 
+static DWORD WINAPI dummy_thread( void *dummy )
+{
+    return 0;
+}
+
 static void test_thread_context(void)
 {
-    CONTEXT context;
+    CONTEXT context, orig_context;
+    HANDLE thread;
     NTSTATUS status;
     struct expected
     {
@@ -7731,6 +7734,8 @@ static void test_thread_context(void)
         ULONG Cpsr, Fpcr, Fpsr;
     } expect;
     NTSTATUS (*func_ptr)( void *arg1, void *arg2, struct expected *res, void *func ) = code_mem;
+
+    static const ULONG64 fill = 0xccccccccccccccccllu;
 
     static const DWORD call_func[] =
     {
@@ -7882,6 +7887,155 @@ static void test_thread_context(void)
         (char *)context.Pc <= (char *)pNtGetContextThread + 32,
         "wrong Pc %p/%p\n", (void *)context.Pc, pNtGetContextThread );
 #undef COMPARE
+
+    memset( &context, 0xcc, sizeof(context) );
+    context.ContextFlags = CONTEXT_ARM64_FULL;
+    status = pNtGetContextThread( GetCurrentThread(), &context );
+    ok( !status, "NtGetContextThread failed %08lx\n", status );
+    ok( context.X[18] == fill, "unexpected x18 = %Ix\n", context.X[18] );
+
+    memset( &context, 0xcc, sizeof(context) );
+    context.ContextFlags = CONTEXT_ARM64_X18;
+    status = pNtGetContextThread( GetCurrentThread(), &context );
+    ok( !status, "NtGetContextThread failed %08lx\n", status );
+    ok( context.X[18] == (DWORD_PTR)NtCurrentTeb(), "unexpected x18 = %Ix\n", context.X[18] );
+
+    thread = CreateThread( NULL, 0, dummy_thread, NULL, CREATE_SUSPENDED, NULL );
+    ok( thread != INVALID_HANDLE_VALUE, "CreateThread failed with %ld\n", GetLastError() );
+
+    memset( &orig_context, 0xcc, sizeof(orig_context) );
+    orig_context.ContextFlags = CONTEXT_ARM64_ALL;
+    status = pNtGetContextThread( thread, &orig_context );
+    ok( !status, "NtGetContextThread failed %08lx\n", status );
+    ok( orig_context.X[0] && orig_context.X[0] != fill, "unexpected x0 = %Ix\n", orig_context.X[0] );
+    ok( orig_context.X[18] && orig_context.X[18] != fill, "unexpected x18 = %Ix\n", orig_context.X[18] );
+
+    context = orig_context;
+    context.ContextFlags = CONTEXT_ARM64_CONTROL;
+    context.Cpsr = ~orig_context.Cpsr;
+    status = pNtSetContextThread( thread, &context );
+    ok( !status, "NtSetContextThread failed %08lx\n", status );
+
+    memset( &context, 0xcc, sizeof(context) );
+    context.ContextFlags = CONTEXT_CONTROL;
+    status = pNtGetContextThread( thread, &context );
+    ok( !status, "NtGetContextThread failed %08lx\n", status );
+    ok( (orig_context.Cpsr ^ context.Cpsr) == 0xf0200000 || broken((orig_context.Cpsr ^ context.Cpsr) == 0xf620fc30),
+        "unexpected cpsr modification = %lx\n", orig_context.Cpsr ^ context.Cpsr );
+
+    status = pNtSetContextThread( thread, &orig_context );
+    ok( !status, "NtSetContextThread failed %08lx\n", status );
+
+    memset( &context, 0xcc, sizeof(context) );
+    context.ContextFlags = CONTEXT_ARM64_FULL;
+    status = pNtGetContextThread( thread, &context );
+    ok( !status, "NtGetContextThread failed %08lx\n", status );
+    ok( context.X[0] == orig_context.X[0], "unexpected x0 = %Ix\n", context.X[0] );
+    ok( context.X[18] == fill, "unexpected x18 = %Ix\n", context.X[18] );
+
+    memset( &context, 0xcc, sizeof(context) );
+    context.ContextFlags = CONTEXT_ARM64_X18;
+    status = pNtGetContextThread( thread, &context );
+    ok( !status, "NtGetContextThread failed %08lx\n", status );
+    ok( context.X[0] == fill, "unexpected x0 = %Ix\n", context.X[0] );
+    ok( context.X[18] == orig_context.X[18], "unexpected x18 = %Ix\n", context.X[18] );
+
+    memset( &context, 0xcc, sizeof(context) );
+    context.ContextFlags = CONTEXT_ARM64_X18;
+    context.X[18] = 1;
+    status = pNtSetContextThread( thread, &context );
+    ok( !status, "NtSetContextThread failed %08lx\n", status );
+
+    memset( &context, 0xcc, sizeof(context) );
+    context.ContextFlags = CONTEXT_ARM64_ALL;
+    status = pNtGetContextThread( thread, &context );
+    ok( !status, "NtGetContextThread failed %08lx\n", status );
+    ok( context.X[0] == orig_context.X[0], "unexpected x0 = %Ix\n", context.X[0] );
+    ok( context.X[18] == 1, "unexpected x18 = %Ix\n", context.X[18] );
+
+    memset( &context, 0xcc, sizeof(context) );
+    context.ContextFlags = CONTEXT_ARM64_FULL;
+    status = pNtSetContextThread( thread, &context );
+    ok( !status, "NtSetContextThread failed %08lx\n", status );
+
+    memset( &context, 0xcc, sizeof(context) );
+    context.ContextFlags = CONTEXT_ARM64_ALL;
+    status = pNtGetContextThread( thread, &context );
+    ok( !status, "NtGetContextThread failed %08lx\n", status );
+    ok( context.X[0] == fill, "unexpected x0 = %Ix\n", context.X[0] );
+    ok( context.X[18] == 1, "unexpected x18 = %Ix\n", context.X[18] );
+
+    memset( &context, 0xcc, sizeof(context) );
+    context.ContextFlags = CONTEXT_ARM64_ALL;
+    status = pNtSetContextThread( thread, &context );
+    ok( !status, "NtSetContextThread failed %08lx\n", status );
+
+    memset( &context, 0xcc, sizeof(context) );
+    context.ContextFlags = CONTEXT_ARM64_ALL;
+    status = pNtGetContextThread( thread, &context );
+    ok( !status, "NtGetContextThread failed %08lx\n", status );
+    ok( context.X[0] == fill, "unexpected x0 = %Ix\n", context.X[0] );
+    ok( context.X[18] == fill, "unexpected x18 = %Ix\n", context.X[18] );
+
+    context.ContextFlags = CONTEXT_ARM64_FLOATING_POINT;
+    context.V[0].Low = 1;
+    context.V[16].Low = 2;
+    status = pNtSetContextThread( thread, &context );
+    ok( !status, "NtSetContextThread failed %08lx\n", status );
+
+    memset( &context, 0xcc, sizeof(context) );
+    context.ContextFlags = CONTEXT_ARM64_FLOATING_POINT;
+    status = pNtGetContextThread( thread, &context );
+    ok( !status, "NtGetContextThread failed %08lx\n", status );
+    ok( context.V[0].Low == 1, "unexpected v0 = %Ix\n", context.V[0].Low );
+    ok( context.V[16].Low == 2, "unexpected v16 = %Ix\n", context.V[16].Low );
+
+    memset( &context, 0xcc, sizeof(context) );
+    context.ContextFlags = CONTEXT_ARM64_FLOATING_POINT_LOW;
+    status = pNtGetContextThread( thread, &context );
+    ok( !status, "NtGetContextThread failed %08lx\n", status );
+    ok( context.V[0].Low == 1, "unexpected v0 = %Ix\n", context.V[0].Low );
+    ok( context.V[16].Low == fill, "unexpected v16 = %Ix\n", context.V[16].Low );
+
+    memset( &context, 0xcc, sizeof(context) );
+    context.ContextFlags = CONTEXT_ARM64_FLOATING_POINT_HIGH;
+    status = pNtGetContextThread( thread, &context );
+    ok( !status, "NtGetContextThread failed %08lx\n", status );
+    ok( context.V[0].Low == fill, "unexpected v0 = %Ix\n", context.V[0].Low );
+    ok( context.V[16].Low == 2, "unexpected v16 = %Ix\n", context.V[16].Low );
+
+    context.ContextFlags = CONTEXT_ARM64_FLOATING_POINT_LOW;
+    context.V[0].Low = 3;
+    context.V[16].Low = 4;
+    status = pNtSetContextThread( thread, &context );
+    ok( !status, "NtSetContextThread failed %08lx\n", status );
+
+    memset( &context, 0xcc, sizeof(context) );
+    context.ContextFlags = CONTEXT_ARM64_FLOATING_POINT;
+    status = pNtGetContextThread( thread, &context );
+    ok( !status, "NtGetContextThread failed %08lx\n", status );
+    ok( context.V[0].Low == 3, "unexpected v0 = %Ix\n", context.V[0].Low );
+    ok( context.V[16].Low == 2, "unexpected v16 = %Ix\n", context.V[16].Low );
+
+    context.ContextFlags = CONTEXT_ARM64_FLOATING_POINT_HIGH;
+    context.V[0].Low = 5;
+    context.V[16].Low = 6;
+    status = pNtSetContextThread( thread, &context );
+    ok( !status, "NtSetContextThread failed %08lx\n", status );
+
+    memset( &context, 0xcc, sizeof(context) );
+    context.ContextFlags = CONTEXT_ARM64_FLOATING_POINT;
+    status = pNtGetContextThread( thread, &context );
+    ok( !status, "NtGetContextThread failed %08lx\n", status );
+    ok( context.V[0].Low == 3, "unexpected v0 = %Ix\n", context.V[0].Low );
+    ok( context.V[16].Low == 6, "unexpected v16 = %Ix\n", context.V[16].Low );
+
+    status = pNtSetContextThread( thread, &orig_context );
+    ok( !status, "NtSetContextThread failed %08lx\n", status );
+
+    ResumeThread( thread );
+    WaitForSingleObject( thread, INFINITE );
+    CloseHandle( thread );
 }
 
 static void test_debugger(DWORD cont_status, BOOL with_WaitForDebugEventEx)
@@ -8724,14 +8878,22 @@ static void rtlraiseexception_handler_( EXCEPTION_RECORD *rec, void *frame, CONT
                                         void *dispatcher, BOOL unhandled_handler )
 {
     void *addr = rec->ExceptionAddress;
+    ULONG context_flags;
 
     trace( "exception: %08lx flags:%lx addr:%p context: Pc:%p\n",
            rec->ExceptionCode, rec->ExceptionFlags, rec->ExceptionAddress, (void *)context->Pc );
 
     ok( addr == (char *)code_mem + 0x0c,
         "ExceptionAddress at %p instead of %p\n", addr, (char *)code_mem + 0x0c );
-    ok( context->ContextFlags == (CONTEXT_FULL | CONTEXT_UNWOUND_TO_CALL) ||
-        context->ContextFlags == (CONTEXT_FULL | CONTEXT_DEBUG_REGISTERS),
+    context_flags = context->ContextFlags;
+    if (RtlGetEnabledExtendedFeatures( ~0ul ))
+        todo_wine
+        ok( (context_flags & CONTEXT_XSTATE) == CONTEXT_XSTATE, "missing CONTEXT_XSTATE flag\n" );
+    else
+        ok( (context_flags & CONTEXT_XSTATE) == CONTEXT_ARM64, "CONTEXT_XSTATE flag present\n" );
+    context_flags &= ~CONTEXT_XSTATE | CONTEXT_ARM64;
+    ok( context_flags == (CONTEXT_FULL | CONTEXT_UNWOUND_TO_CALL) ||
+        context_flags == (CONTEXT_FULL | CONTEXT_DEBUG_REGISTERS),
         "wrong context flags %lx\n", context->ContextFlags );
     ok( context->Pc == (UINT_PTR)addr,
         "%d: Pc at %Ix instead of %Ix\n", test_stage, context->Pc, (UINT_PTR)addr );
@@ -9102,6 +9264,97 @@ static void test_restore_context(void)
         ok(consolidate_dummy_called == 2, "test_consolidate_dummy not called\n");
     else
         ok(0, "unexpected pass %ld\n", pass);
+}
+
+static int termination_handler_called;
+static void WINAPI termination_handler(BOOLEAN abnormal, ULONG64 frame)
+{
+    termination_handler_called++;
+
+    ok(abnormal == TRUE, "abnormal = %x\n", abnormal);
+    ok(frame == 0x1234, "frame = %p\n", (void*)frame);
+}
+
+static void test___C_specific_handler(void)
+{
+    char table_buf[FIELD_OFFSET(SCOPE_TABLE, ScopeRecord[2])];
+    SCOPE_TABLE *scope_table = (SCOPE_TABLE *)table_buf;
+    ULONG64 nonvol_regs[20] = { [10] = 0x1234 };
+    DISPATCHER_CONTEXT dispatch;
+    EXCEPTION_RECORD rec;
+    CONTEXT context;
+    EXCEPTION_DISPOSITION ret;
+
+    memset(&rec, 0, sizeof(rec));
+    rec.ExceptionFlags = EXCEPTION_UNWINDING;
+    memset(&dispatch, 0, sizeof(dispatch));
+    dispatch.ImageBase = (ULONG_PTR)GetModuleHandleA(NULL);
+    dispatch.ControlPc = dispatch.ImageBase + 0x200;
+    dispatch.HandlerData = scope_table;
+    dispatch.ContextRecord = &context;
+    dispatch.NonVolatileRegisters = (BYTE *)nonvol_regs;
+    scope_table->Count = 1;
+    scope_table->ScopeRecord[0].BeginAddress = 0x200;
+    scope_table->ScopeRecord[0].EndAddress = 0x400;
+    scope_table->ScopeRecord[0].HandlerAddress = (ULONG_PTR)termination_handler-dispatch.ImageBase;
+    scope_table->ScopeRecord[0].JumpTarget = 0;
+    memset(&context, 0, sizeof(context));
+
+    termination_handler_called = 0;
+    ret = p__C_specific_handler(&rec, 0xcccc, &context, &dispatch);
+    ok(ret == ExceptionContinueSearch, "__C_specific_handler returned %x\n", ret);
+    ok(termination_handler_called == 1, "termination_handler_called = %d\n",
+            termination_handler_called);
+    ok(dispatch.ScopeIndex == 1, "dispatch.ScopeIndex = %ld\n", dispatch.ScopeIndex);
+
+    ret = p__C_specific_handler(&rec, 0xcccc, &context, &dispatch);
+    ok(ret == ExceptionContinueSearch, "__C_specific_handler returned %x\n", ret);
+    ok(termination_handler_called == 1, "termination_handler_called = %d\n",
+            termination_handler_called);
+    ok(dispatch.ScopeIndex == 1, "dispatch.ScopeIndex = %ld\n", dispatch.ScopeIndex);
+
+    memset(&rec, 0, sizeof(rec));
+    rec.ExceptionFlags = EXCEPTION_UNWINDING;
+    memset(&dispatch, 0, sizeof(dispatch));
+    dispatch.ImageBase = (ULONG_PTR)GetModuleHandleA(NULL);
+    dispatch.ControlPc = dispatch.ImageBase + 0x202;
+    dispatch.TargetPc = dispatch.ImageBase + 0x200;
+    dispatch.HandlerData = scope_table;
+    dispatch.ContextRecord = &context;
+    dispatch.NonVolatileRegisters = (BYTE *)nonvol_regs;
+    scope_table->Count = 2;
+    scope_table->ScopeRecord[0].BeginAddress = 0x200;
+    scope_table->ScopeRecord[0].EndAddress = 0x400;
+    scope_table->ScopeRecord[0].HandlerAddress = (ULONG_PTR)termination_handler-dispatch.ImageBase;
+    scope_table->ScopeRecord[0].JumpTarget = 0x201;
+    scope_table->ScopeRecord[1].BeginAddress = 0x200;
+    scope_table->ScopeRecord[1].EndAddress = 0x400;
+    scope_table->ScopeRecord[1].HandlerAddress = (ULONG_PTR)termination_handler-dispatch.ImageBase;
+    scope_table->ScopeRecord[1].JumpTarget = 0;
+    memset(&context, 0, sizeof(context));
+
+    termination_handler_called = 0;
+    ret = p__C_specific_handler(&rec, 0xcccc, &context, &dispatch);
+    ok(ret == ExceptionContinueSearch, "__C_specific_handler returned %x\n", ret);
+    ok(termination_handler_called == 1, "termination_handler_called = %d\n",
+            termination_handler_called);
+    ok(dispatch.ScopeIndex == 2, "dispatch.ScopeIndex = %ld\n", dispatch.ScopeIndex);
+
+    memset(&dispatch, 0, sizeof(dispatch));
+    dispatch.ImageBase = (ULONG_PTR)GetModuleHandleA(NULL);
+    dispatch.ControlPc = dispatch.ImageBase + 0x202;
+    dispatch.TargetPc = dispatch.ImageBase + 0x200;
+    dispatch.HandlerData = scope_table;
+    dispatch.ContextRecord = &context;
+    dispatch.NonVolatileRegisters = (BYTE *)nonvol_regs;
+    scope_table->ScopeRecord[0].JumpTarget = 0x200;
+
+    termination_handler_called = 0;
+    ret = p__C_specific_handler(&rec, 0xcccc, &context, &dispatch);
+    ok(ret == ExceptionContinueSearch, "__C_specific_handler returned %x\n", ret);
+    ok(termination_handler_called == 0, "termination_handler_called = %d\n",
+            termination_handler_called);
+    ok(dispatch.ScopeIndex == 0, "dispatch.ScopeIndex = %ld\n", dispatch.ScopeIndex);
 }
 
 static void test_mrs_currentel(void)
@@ -10745,8 +10998,12 @@ static DWORD WINAPI test_extended_context_thread(void *arg)
 
     for (i = 0; i < 4; ++i)
         ok(!data[i], "Got unexpected data %#x, i %u.\n", data[i], i);
-    for (; i < 8; ++i)
-        ok(data[i] == 0x48484848, "Got unexpected data %#x, i %u.\n", data[i], i);
+    if (sizeof(void *) == 8)
+    {
+        /* Ymm8-Ymm15 are inconsistent on 32 bit. */
+        for (; i < 8; ++i)
+            ok(data[i] == 0x48484848, "Got unexpected data %#x, i %u.\n", data[i], i);
+    }
     memset(data, 0x68, sizeof(data));
 
     memcpy(code_mem, call_func_code_set_ymm0, sizeof(call_func_code_set_ymm0));
@@ -10754,6 +11011,12 @@ static DWORD WINAPI test_extended_context_thread(void *arg)
     *(void **)((BYTE *)code_mem + call_func_offsets.func_param1) = (void *)GetCurrentThread();
     *(void **)((BYTE *)code_mem + call_func_offsets.func_param2) = NULL;
     *(void **)((BYTE *)code_mem + call_func_offsets.ymm0_save) = data;
+    if (is_wow64)
+    {
+        /* For some reason on certain Win11 versions the context is not updated for other thread on wow64 without
+         * a syscall between suspends. */
+        NtGetCurrentProcessorNumber();
+    }
     func();
 
     memcpy(code_mem, call_func_code_reset_ymm_state, sizeof(call_func_code_reset_ymm_state));
@@ -10761,6 +11024,9 @@ static DWORD WINAPI test_extended_context_thread(void *arg)
     *(void **)((BYTE *)code_mem + call_func_offsets.func_param1) = (void *)GetCurrentThread();
     *(void **)((BYTE *)code_mem + call_func_offsets.func_param2) = NULL;
     *(void **)((BYTE *)code_mem + call_func_offsets.ymm0_save) = data;
+
+    if (is_wow64)
+        NtGetCurrentProcessorNumber();
     func();
     return 0;
 }
@@ -10782,8 +11048,6 @@ static void wait_for_thread_next_suspend(HANDLE thread)
     result = ResumeThread(thread);
     ok(result == 2, "Got unexpected suspend count %lu.\n", result);
 }
-
-#define CONTEXT_NATIVE (CONTEXT_XSTATE & CONTEXT_CONTROL)
 
 struct context_parameters
 {
@@ -10893,7 +11157,7 @@ static void test_extended_context(void)
     HANDLE thread;
     ULONG64 mask;
     XSTATE *xs;
-    BOOL bret;
+    BOOL bret, fails_other_arch_context;
     void *p;
 
     address_offset = sizeof(void *) == 8 ? 2 : 1;
@@ -11043,31 +11307,29 @@ static void test_extended_context(void)
 
             mask = 0xdeadbeef;
             bret = pGetXStateFeaturesMask(context, &mask);
-            SetLastError(0xdeadbeef);
-            if (flags & CONTEXT_NATIVE)
-                ok(bret && mask == ((flags & flags_fpx) == flags_fpx ? 0x3 : 0),
-                        "Got unexpected bret %#x, mask %s, flags %#lx.\n", bret, wine_dbgstr_longlong(mask), flags);
-            else
-                ok(!bret && mask == 0xdeadbeef && GetLastError() == 0xdeadbeef,
-                        "Got unexpected bret %#x, mask %s, GetLastError() %#lx, flags %#lx.\n",
-                        bret, wine_dbgstr_longlong(mask), GetLastError(), flags);
+            ok(bret || (!(flags & CONTEXT_NATIVE) && !bret),
+               "Got unexpected bret %#x, mask %s, flags %#lx.\n", bret, wine_dbgstr_longlong(mask), flags);
+            fails_other_arch_context = !bret;
 
-            bret = pSetXStateFeaturesMask(context, 0);
-            ok(bret == !!(flags & CONTEXT_NATIVE), "Got unexpected bret %#x, flags %#lx.\n", bret, flags);
-            context_flags = *(DWORD *)(context_buffer + context_arch[test].flags_offset);
-            ok(context_flags == flags, "Got unexpected ContextFlags %#lx, flags %#lx.\n", context_flags, flags);
+            if (!fails_other_arch_context)
+            {
+                bret = pSetXStateFeaturesMask(context, 0);
+                ok(bret, "Got unexpected bret %#x, flags %#lx.\n", bret, flags);
+                context_flags = *(DWORD *)(context_buffer + context_arch[test].flags_offset);
+                ok(context_flags == flags, "Got unexpected ContextFlags %#lx, flags %#lx.\n", context_flags, flags);
 
-            bret = pSetXStateFeaturesMask(context, 1);
-            ok(bret == !!(flags & CONTEXT_NATIVE), "Got unexpected bret %#x, flags %#lx.\n", bret, flags);
-            context_flags = *(DWORD *)(context_buffer + context_arch[test].flags_offset);
-            ok(context_flags == (bret ? flags_fpx : flags),
-                    "Got unexpected ContextFlags %#lx, flags %#lx.\n", context_flags, flags);
+                bret = pSetXStateFeaturesMask(context, 1);
+                ok(bret, "Got unexpected bret %#x, flags %#lx.\n", bret, flags);
+                context_flags = *(DWORD *)(context_buffer + context_arch[test].flags_offset);
+                ok(context_flags == (!(flags & CONTEXT_NATIVE) ? flags : flags_fpx),
+                        "Got unexpected ContextFlags %#lx, flags %#lx, %#lx.\n", context_flags, flags, flags_fpx);
 
-            bret = pSetXStateFeaturesMask(context, 2);
-            ok(bret == !!(flags & CONTEXT_NATIVE), "Got unexpected bret %#x, flags %#lx.\n", bret, flags);
-            context_flags = *(DWORD *)(context_buffer + context_arch[test].flags_offset);
-            ok(context_flags == (bret ? flags_fpx : flags),
-                    "Got unexpected ContextFlags %#lx, flags %#lx.\n", context_flags, flags);
+                bret = pSetXStateFeaturesMask(context, 2);
+                ok(bret, "Got unexpected bret %#x, flags %#lx.\n", bret, flags);
+                context_flags = *(DWORD *)(context_buffer + context_arch[test].flags_offset);
+                ok(context_flags == (!(flags & CONTEXT_NATIVE) ? flags : flags_fpx),
+                        "Got unexpected ContextFlags %#lx, flags %#lx, %#lx.\n", context_flags, flags, flags_fpx);
+            }
 
             bret = pSetXStateFeaturesMask(context, 4);
             ok(!bret, "Got unexpected bret %#x.\n", bret);
@@ -11351,13 +11613,9 @@ static void test_extended_context(void)
 
         mask = 0xdeadbeef;
         bret = pGetXStateFeaturesMask(context, &mask);
-        if (flags & CONTEXT_NATIVE)
-            ok(bret && !mask,
-                    "Got unexpected bret %#x, mask %s, flags %#lx.\n", bret, wine_dbgstr_longlong(mask), flags);
-        else
-            ok(!bret && mask == 0xdeadbeef,
-                    "Got unexpected bret %#x, mask %s, flags %#lx.\n", bret, wine_dbgstr_longlong(mask), flags);
-
+        ok((bret && !mask) || (!(flags & CONTEXT_NATIVE) && !bret),
+                "Got unexpected bret %#x, mask %s, flags %#lx.\n", bret, wine_dbgstr_longlong(mask), flags);
+        fails_other_arch_context = !bret;
         expected_compaction = compaction_enabled ? ((ULONG64)1 << 63) | enabled_features : 0;
         ok(!xs->Mask, "Got unexpected Mask %s.\n", wine_dbgstr_longlong(xs->Mask));
         mask = pRtlGetExtendedFeaturesMask(context_ex);
@@ -11397,16 +11655,16 @@ static void test_extended_context(void)
         ok(xs->Mask == bret ? 4 : 0xdeadbeef, "Got unexpected Mask %s.\n", wine_dbgstr_longlong(xs->Mask));
         mask = pRtlGetExtendedFeaturesMask(context_ex);
         ok(mask == (xs->Mask & ~(ULONG64)3), "Got unexpected mask %s.\n", wine_dbgstr_longlong(mask));
-        ok(xs->CompactionMask == bret ? expected_compaction : 0xdeadbeef, "Got unexpected CompactionMask %s.\n",
+        ok(xs->CompactionMask == 0xdeadbeef, "Got unexpected CompactionMask %s.\n",
                 wine_dbgstr_longlong(xs->CompactionMask));
 
         mask = 0xdeadbeef;
         bret = pGetXStateFeaturesMask(context, &mask);
         if (flags & CONTEXT_NATIVE)
-            ok(bret && mask == xstate_supported_features,
+            ok((bret && mask == xstate_supported_features),
                     "Got unexpected bret %#x, mask %s, flags %#lx (enabled_features & supported_features %#I64x).\n", bret, wine_dbgstr_longlong(mask), flags, xstate_supported_features);
         else
-            ok(!bret && mask == 0xdeadbeef,
+            ok((bret && !mask) || (fails_other_arch_context && !bret),
                     "Got unexpected bret %#x, mask %s, flags %#lx.\n", bret, wine_dbgstr_longlong(mask), flags);
 
         if (pRtlGetExtendedContextLength2)
@@ -11439,7 +11697,8 @@ static void test_extended_context(void)
 
             length2 = 0xdeadbeef;
             p = pLocateXStateFeature(context, 2, &length2);
-            ok(!p && length2 == (flags & CONTEXT_NATIVE) ? sizeof(YMMCONTEXT) : 0xdeadbeef,
+            ok((!p && length2 == ((flags & CONTEXT_NATIVE) ? sizeof(YMMCONTEXT) : 0xdeadbeef))
+               || broken(p && length2 == sizeof(YMMCONTEXT)) /* some win10 versions */,
                     "Got unexpected p %p, length %#lx, flags %#lx.\n", p, length2, flags);
 
             context_flags = *(DWORD *)(context_buffer + context_arch[test].flags_offset);
@@ -11537,7 +11796,8 @@ static void test_extended_context(void)
 #ifdef __i386__
     expected_flags |= CONTEXT_EXTENDED_REGISTERS;
 #endif
-    pSetXStateFeaturesMask(context, ~(ULONG64)0);
+    bret = pSetXStateFeaturesMask(context, ~(ULONG64)0);
+    ok(bret, "got error %lu.\n", GetLastError());
     ok(context->ContextFlags == expected_flags, "Got unexpected ContextFlags %#lx.\n",
             context->ContextFlags);
     *(void **)(call_func_code_set_ymm0 + call_func_offsets.func_addr) = GetThreadContext;
@@ -11545,7 +11805,7 @@ static void test_extended_context(void)
     *(void **)(call_func_code_set_ymm0 + call_func_offsets.func_param2) = context;
     *(void **)(call_func_code_set_ymm0 + call_func_offsets.ymm0_save) = data;
     memcpy(code_mem, call_func_code_set_ymm0, sizeof(call_func_code_set_ymm0));
-    xs->CompactionMask = 2;
+    xs->CompactionMask = compaction_enabled ? ((ULONG64)1 << 63) | 2 : 0;
     xs->Mask = compaction_enabled ? 2 : 0;
     context_ex->XState.Length = sizeof(XSTATE);
 
@@ -11554,12 +11814,12 @@ static void test_extended_context(void)
 
     ok(context->ContextFlags == expected_flags, "Got unexpected ContextFlags %#lx.\n",
             context->ContextFlags);
-    expected_compaction = compaction_enabled ? (ULONG64)1 << 63 : 0;
+    expected_compaction = compaction_enabled ? ((ULONG64)1 << 63) : 0;
 
     ok(!xs->Mask || broken(xs->Mask == 4) /* win10pro */,
             "Got unexpected Mask %s.\n", wine_dbgstr_longlong(xs->Mask));
-    ok(xs->CompactionMask == expected_compaction, "Got unexpected CompactionMask %s.\n",
-            wine_dbgstr_longlong(xs->CompactionMask));
+    ok(xs->CompactionMask == expected_compaction || xs->CompactionMask == (expected_compaction | 2),
+            "Got unexpected CompactionMask %s.\n", wine_dbgstr_longlong(xs->CompactionMask));
 
     for (i = 4; i < 8; ++i)
         ok(data[i] == test_extended_context_data[i], "Got unexpected data %#x, i %u.\n", data[i], i);
@@ -11586,7 +11846,7 @@ static void test_extended_context(void)
                 || broken(((ULONG *)&xs->YmmContext)[i] == test_extended_context_data[i + 4]) /* win10pro */,
                 "Got unexpected data %#lx, i %u.\n", ((ULONG *)&xs->YmmContext)[i], i);
 
-    xs->CompactionMask = 4;
+    xs->CompactionMask = ((ULONG64)1 << 63) | 4;
     xs->Mask = compaction_enabled ? 0 : 4;
     context_ex->XState.Length = offsetof(XSTATE, YmmContext);
     bret = func();
@@ -11603,7 +11863,7 @@ static void test_extended_context(void)
                 "Got unexpected data %#lx, i %u.\n", ((ULONG *)&xs->YmmContext)[i], i);
 
     context_ex->XState.Length = sizeof(XSTATE);
-    xs->CompactionMask = 4;
+    xs->CompactionMask = ((ULONG64)1 << 63) | 4;
     xs->Mask = compaction_enabled ? 0 : 4;
     bret = func();
     ok(bret, "Got unexpected bret %#x, GetLastError() %lu.\n", bret, GetLastError());
@@ -11654,12 +11914,15 @@ static void test_extended_context(void)
     ok(context->ContextFlags == expected_flags, "Got unexpected ContextFlags %#lx.\n",
             context->ContextFlags);
 
-    expected_compaction = compaction_enabled ? ((ULONG64)1 << 63) | (xstate_supported_features & ~(UINT64)3) : 0;
+    expected_compaction = compaction_enabled ? ((ULONG64)1 << 63) | xstate_supported_features : 0;
 
     xs = (XSTATE *)((BYTE *)context_ex + context_ex->XState.Offset);
     ok((xs->Mask & supported_features) == (xsaveopt_enabled ? 0 : 4), "Got unexpected Mask %#I64x.\n", xs->Mask);
-    ok((xs->CompactionMask & (supported_features | ((ULONG64)1 << 63))) == expected_compaction,
+    ok((xs->CompactionMask & (supported_features | ((ULONG64)1 << 63))) == expected_compaction
+        || (xs->CompactionMask & (supported_features | ((ULONG64)1 << 63))) == (expected_compaction & ~(UINT64)3),
             "Got unexpected CompactionMask %s (expected %#I64x).\n", wine_dbgstr_longlong(xs->CompactionMask), expected_compaction);
+    if ((xs->CompactionMask & (supported_features | ((ULONG64)1 << 63))) == (expected_compaction & ~(UINT64)3))
+        expected_compaction &= ~(UINT64)3;
 
     for (i = 4; i < 8; ++i)
         ok(!data[i], "Got unexpected data %#x, i %u.\n", data[i], i);
@@ -11778,7 +12041,8 @@ static void test_extended_context(void)
 
     bret = GetThreadContext(thread, context);
     ok(bret, "Got unexpected bret %#x, GetLastError() %lu.\n", bret, GetLastError());
-    pSetXStateFeaturesMask(context, 4);
+    bret = pSetXStateFeaturesMask(context, 4);
+    ok(bret, "Got unexpected bret %#x, GetLastError() %lu.\n", bret, GetLastError());
     memset(&xs->YmmContext, 0x48, sizeof(xs->YmmContext));
     bret = SetThreadContext(thread, context);
     ok(bret, "Got unexpected bret %#x, GetLastError() %lu.\n", bret, GetLastError());
@@ -11794,13 +12058,18 @@ static void test_extended_context(void)
         ok(((ULONG *)&xs->YmmContext)[i] == 0x68686868, "Got unexpected value %#lx, i %u.\n",
                 ((ULONG *)&xs->YmmContext)[i], i);
 
+    memset(&xs->YmmContext, 0xcc, sizeof(xs->YmmContext));
+    bret = SetThreadContext(thread, context);
+    ok(bret, "Got unexpected bret %#x, GetLastError() %lu.\n", bret, GetLastError());
+
     wait_for_thread_next_suspend(thread);
 
     memset(&xs->YmmContext, 0xcc, sizeof(xs->YmmContext));
     bret = GetThreadContext(thread, context);
     ok(bret, "Got unexpected bret %#x, GetLastError() %lu.\n", bret, GetLastError());
+
     todo_wine_if (!xsaveopt_enabled && sizeof(void *) != 4)
-        ok((xs->Mask & supported_features) == (xsaveopt_enabled ? 0 : 4)
+        ok(((xs->Mask & supported_features) == (xsaveopt_enabled ? 0 : 4))
                 || (sizeof(void *) == 4 && (xs->Mask & supported_features) == 4),
                 "Got unexpected Mask %#I64x, supported_features.\n", xs->Mask);
     if ((xs->Mask & supported_features) == 4)
@@ -11808,9 +12077,13 @@ static void test_extended_context(void)
         for (i = 0; i < 8 * sizeof(void *); ++i)
             ok(((ULONG *)&xs->YmmContext)[i] == 0,
                     "Got unexpected value %#lx, i %u.\n", ((ULONG *)&xs->YmmContext)[i], i);
-        for (; i < 16 * 4; ++i)
-            ok(((ULONG *)&xs->YmmContext)[i] == 0x48484848,
-                    "Got unexpected value %#lx, i %u.\n", ((ULONG *)&xs->YmmContext)[i], i);
+        if (sizeof(void *) > 4)
+        {
+            /* Ymm8-Ymm15 are inconsistent on 32 bit. */
+            for (; i < 16 * 4; ++i)
+                ok(((ULONG *)&xs->YmmContext)[i] == 0x48484848,
+                        "Got unexpected value %#lx, i %u.\n", ((ULONG *)&xs->YmmContext)[i], i);
+        }
     }
     else
     {
@@ -11864,6 +12137,8 @@ static void test_extended_context(void)
     CloseHandle(thread);
 }
 
+#endif
+
 struct modified_range
 {
     ULONG start;
@@ -11915,8 +12190,16 @@ static void check_changes_in_range_(const char *file, unsigned int line, const B
     ok_(file, line)(1, "Range matches.\n");
 }
 
+static const XSTATE_CONFIGURATION *get_xstate_config( ULONG context_machine )
+{
+    const KUSER_SHARED_DATA *user_shared_data = (void *)0x7ffe0000;
+    return (context_machine & CONTEXT_ARM64) ? &user_shared_data->XStateArm64 : &user_shared_data->XState;
+}
+
 static void test_copy_context(void)
 {
+    DECLSPEC_ALIGN(64) BYTE src_context_buffer[0x2000];
+    DECLSPEC_ALIGN(64) BYTE dst_context_buffer[0x2000];
     static struct modified_range ranges_amd64[] =
     {
         {0x30, ~0}, {0x38, 0x1}, {0x3a, 0x4}, {0x42, 0x1}, {0x48, 0x10}, {0x78, 0x2}, {0x98, 0x1},
@@ -11928,44 +12211,97 @@ static void test_copy_context(void)
         {0x0, ~0}, {0x4, 0x10}, {0x1c, 0x8}, {0x8c, 0x4}, {0x9c, 0x2}, {0xb4, 0x1}, {0xcc, 0x20}, {0x1ec, 0x80000020},
         {0x2cc, ~0}, {0x440, 0}, {0x1000, 0},
     };
+    static struct modified_range ranges_arm64[] =
+    {
+        {0x0, ~0}, {0x4, 0x1}, {0x8, 0x2}, {0x98, 0x10}, {0xa0, 0x2}, {0xf0, 0x1}, {0x110, 0x44}, {0x210, 0x84},
+        {0x310, 0x44}, {0x318, 0x8}, {0x390, ~0}, {0x500, 0}, {sizeof(src_context_buffer), 0},
+    };
     static const struct modified_range single_range[] =
     {
         {0x0, 0x1}, {0x1000, 0},
     };
 
-    static const ULONG tests[] =
+    static const struct
     {
-        /* AMD64 */
-        CONTEXT_AMD64_CONTROL,
-        CONTEXT_AMD64_INTEGER,
-        CONTEXT_AMD64_SEGMENTS,
-        CONTEXT_AMD64_FLOATING_POINT,
-        CONTEXT_AMD64_DEBUG_REGISTERS,
-        CONTEXT_AMD64_FULL,
-        CONTEXT_AMD64_XSTATE,
-        CONTEXT_AMD64_ALL,
-        /* X86 */
-        CONTEXT_I386_CONTROL,
-        CONTEXT_I386_INTEGER,
-        CONTEXT_I386_SEGMENTS,
-        CONTEXT_I386_FLOATING_POINT,
-        CONTEXT_I386_DEBUG_REGISTERS,
-        CONTEXT_I386_EXTENDED_REGISTERS,
-        CONTEXT_I386_XSTATE,
-        CONTEXT_I386_ALL
+        ULONG arch_flag;
+        ULONG xstate_flag;
+        ULONG legacy_flags;
+        ULONG context_size;
+        ULONG flags_offset;
+        ULONG test_flags[12];
+        struct modified_range *ranges;
+        ULONG ranges_cnt;
+        ULONG support_check;
+    } archs[] =
+    {
+        {
+            CONTEXT_AMD64,
+            CONTEXT_AMD64_XSTATE & ~CONTEXT_AMD64,
+            XSTATE_MASK_LEGACY,
+            sizeof(AMD64_CONTEXT),
+            offsetof(AMD64_CONTEXT,ContextFlags),
+            {
+                CONTEXT_AMD64_CONTROL,
+                CONTEXT_AMD64_INTEGER,
+                CONTEXT_AMD64_SEGMENTS,
+                CONTEXT_AMD64_FLOATING_POINT,
+                CONTEXT_AMD64_DEBUG_REGISTERS,
+                CONTEXT_AMD64_FULL,
+                CONTEXT_AMD64_XSTATE,
+                CONTEXT_AMD64_ALL,
+            },
+            ranges_amd64,
+            ARRAYSIZE(ranges_amd64),
+        },
+        {
+            CONTEXT_i386,
+            CONTEXT_I386_XSTATE & ~CONTEXT_i386,
+            XSTATE_MASK_LEGACY,
+            sizeof(I386_CONTEXT),
+            offsetof(I386_CONTEXT,ContextFlags),
+            {
+                CONTEXT_I386_CONTROL,
+                CONTEXT_I386_INTEGER,
+                CONTEXT_I386_SEGMENTS,
+                CONTEXT_I386_FLOATING_POINT,
+                CONTEXT_I386_DEBUG_REGISTERS,
+                CONTEXT_I386_EXTENDED_REGISTERS,
+                CONTEXT_I386_XSTATE,
+                CONTEXT_I386_ALL,
+            },
+            ranges_x86,
+            ARRAYSIZE(ranges_x86),
+        },
+        {
+            CONTEXT_ARM64,
+            CONTEXT_ARM64_XSTATE & ~CONTEXT_ARM64,
+            0,
+            sizeof(ARM64_NT_CONTEXT),
+            offsetof(ARM64_NT_CONTEXT, ContextFlags),
+            {
+                CONTEXT_ARM64_CONTROL,
+                CONTEXT_ARM64_INTEGER,
+                CONTEXT_ARM64_FLOATING_POINT,
+                CONTEXT_ARM64_DEBUG_REGISTERS,
+                CONTEXT_ARM64_X18,
+                CONTEXT_ARM64_XSTATE,
+                CONTEXT_ARM64_FLOATING_POINT_LOW,
+                CONTEXT_ARM64_FLOATING_POINT_HIGH,
+            },
+            ranges_arm64,
+            ARRAYSIZE(ranges_arm64),
+             /* Old Windows versions without AVX emulation support are not interesting */
+            CONTEXT_ARM64_FLOATING_POINT_LOW,
+        },
     };
-    static const ULONG arch_flags[] = {CONTEXT_AMD64, CONTEXT_i386};
 
-    DECLSPEC_ALIGN(64) BYTE src_context_buffer[4096];
-    DECLSPEC_ALIGN(64) BYTE dst_context_buffer[4096];
     ULONG64 enabled_features, expected_compaction;
-    unsigned int context_length, flags_offset, i;
+    unsigned int context_length, flags_offset, i, j, feature_size;
     CONTEXT_EX *src_ex, *dst_ex;
-    XSTATE *dst_xs, *src_xs;
-    BOOL compaction, bret;
+    XSAVE_AREA_HEADER *dst_xs, *src_xs;
+    BOOL compaction;
     CONTEXT *src, *dst;
     NTSTATUS status;
-    DWORD length;
     ULONG flags;
 
     if (!pRtlCopyExtendedContext)
@@ -11981,10 +12317,13 @@ static void test_copy_context(void)
     }
 
     enabled_features = pRtlGetEnabledExtendedFeatures(~(ULONG64)0);
+    ok(enabled_features == get_xstate_config(CONTEXT_NATIVE)->EnabledFeatures || broken(is_arm64_native_machine),
+       "unexpected enabled features %s\n", wine_dbgstr_longlong(enabled_features));
 
     memset(dst_context_buffer, 0xdd, sizeof(dst_context_buffer));
     memset(src_context_buffer, 0xcc, sizeof(src_context_buffer));
 
+#ifdef CONTEXT_XSTATE
     status = pRtlInitializeExtendedContext(src_context_buffer, CONTEXT_ALL | CONTEXT_XSTATE, &src_ex);
     if (!status)
     {
@@ -11993,130 +12332,165 @@ static void test_copy_context(void)
         dst->ContextFlags = CONTEXT_ALL;
         status = pRtlCopyContext(dst, dst->ContextFlags, src);
         ok(!status, "Got status %#lx.\n", status);
-        check_changes_in_range((BYTE *)dst, CONTEXT_ALL & CONTEXT_AMD64 ? &ranges_amd64[0] : &ranges_x86[0],
-                CONTEXT_ALL, sizeof(CONTEXT));
+        for (i = 0; i < ARRAY_SIZE(archs); ++i)
+        {
+            if (archs[i].arch_flag != CONTEXT_NATIVE) continue;
+            check_changes_in_range((BYTE *)dst, archs[i].ranges, CONTEXT_ALL, sizeof(CONTEXT));
+        }
     }
     else
     {
         ok(status == STATUS_NOT_SUPPORTED, "Got status %#lx.\n", status);
         skip("Extended context is not supported.\n");
     }
+#endif
 
-    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    for (i = 0; i < ARRAY_SIZE(archs); ++i)
     {
-        flags = tests[i];
-        flags_offset = (flags & CONTEXT_AMD64) ? offsetof(AMD64_CONTEXT,ContextFlags)
-                                               : offsetof(I386_CONTEXT,ContextFlags);
+        if (archs[i].support_check)
+        {
+            status = pRtlInitializeExtendedContext(src_context_buffer, archs[i].support_check, &src_ex);
+            if (status == STATUS_INVALID_PARAMETER)
+            {
+                win_skip("Unsupported context flags %#lx.\n", archs[i].support_check);
+                continue;
+            }
+        }
+
+        for (j = 0; archs[i].test_flags[j]; ++j)
+        {
+            flags = archs[i].test_flags[j];
+            flags_offset = archs[i].flags_offset;
+            enabled_features = get_xstate_config(flags)->EnabledFeatures;
+
+            memset(dst_context_buffer, 0xdd, sizeof(dst_context_buffer));
+            memset(src_context_buffer, 0xcc, sizeof(src_context_buffer));
+
+            status = pRtlInitializeExtendedContext(src_context_buffer, flags, &src_ex);
+            if ((flags & archs[i].xstate_flag) && !status &&
+                src_ex->XState.Length != get_xstate_config(flags)->Size - sizeof(XSAVE_FORMAT) &&
+                (is_arm64_native_machine || archs[i].arch_flag == CONTEXT_ARM64))
+            {
+                win_skip("Context %#lx uses a different xstate config.\n", flags);
+                continue;
+            }
+            if (enabled_features || !(flags & archs[i].xstate_flag))
+            {
+                ok(!status, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
+            }
+            else
+            {
+                ok(status == STATUS_NOT_SUPPORTED, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
+                continue;
+            }
+            status = pRtlInitializeExtendedContext(dst_context_buffer, flags, &dst_ex);
+            ok(!status, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
+
+            src = pRtlLocateLegacyContext(src_ex, NULL);
+            dst = pRtlLocateLegacyContext(dst_ex, NULL);
+
+            *(DWORD *)((BYTE *)dst + flags_offset) = 0;
+            *(DWORD *)((BYTE *)src + flags_offset) = 0;
+
+            context_length = dst_ex->All.Length;
+
+            if (flags & archs[i].xstate_flag)
+            {
+                src_xs = (XSAVE_AREA_HEADER *)((BYTE *)src_ex + src_ex->XState.Offset);
+                memset(src_xs, 0xcc, src_ex->XState.Length);
+                src_xs->Mask = enabled_features & ~(ULONG64)4;
+                src_xs->CompactionMask = ((ULONG64)1 << 63) | enabled_features;
+                archs[i].ranges[archs[i].ranges_cnt - 2].start =
+                    (char *)dst_ex + dst_ex->XState.Offset - (char *)dst + src_ex->XState.Length;
+            }
+
+            status = pRtlCopyExtendedContext(dst_ex, flags, src_ex);
+            ok(!status, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
+
+            check_changes_in_range((BYTE *)dst, archs[i].ranges, flags, context_length);
+
+            ok(*(DWORD *)((BYTE *)dst + flags_offset) == flags, "Got unexpected ContextFlags %#lx, flags %#lx.\n",
+                    *(DWORD *)((BYTE *)dst + flags_offset), flags);
+
+            status = pRtlCopyExtendedContext(dst_ex, flags | 0x100, src_ex);
+            ok(status == STATUS_INVALID_PARAMETER, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
+
+            memset(dst_context_buffer, 0xdd, sizeof(dst_context_buffer));
+            status = pRtlInitializeExtendedContext(dst_context_buffer, flags, &dst_ex);
+            ok(!status, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
+            *(DWORD *)((BYTE *)src + flags_offset) = 0;
+            *(DWORD *)((BYTE *)dst + flags_offset) = 0;
+            SetLastError(0xdeadbeef);
+            status = pRtlCopyContext(dst, flags | archs[i].xstate_flag, src);
+            ok(status == (enabled_features ? STATUS_INVALID_PARAMETER : STATUS_NOT_SUPPORTED)
+               || broken(status == STATUS_INVALID_PARAMETER),
+               "Got unexpected status %#lx, flags %#lx.\n", status, flags);
+            ok(*(DWORD *)((BYTE *)dst + flags_offset) == 0, "Got unexpected ContextFlags %#lx, flags %#lx.\n",
+                    *(DWORD *)((BYTE *)dst + flags_offset), flags);
+            check_changes_in_range((BYTE *)dst, archs[i].ranges, 0, context_length);
+
+            *(DWORD *)((BYTE *)dst + flags_offset) = archs[i].arch_flag;
+            *(DWORD *)((BYTE *)src + flags_offset) = flags;
+            status = pRtlCopyContext(dst, flags, src);
+            if (flags & archs[i].xstate_flag)
+                ok((status == STATUS_BUFFER_OVERFLOW)
+                   || broken(!(flags & CONTEXT_NATIVE) && status == STATUS_INVALID_PARAMETER),
+                   "Got unexpected status %#lx, flags %#lx.\n", status, flags);
+            else
+                ok(!status || broken(!(flags & CONTEXT_NATIVE) && status == STATUS_INVALID_PARAMETER),
+                   "Got unexpected status %#lx, flags %#lx.\n", status, flags);
+            if (!status)
+            {
+                ok(*(DWORD *)((BYTE *)dst + flags_offset) == flags, "Got unexpected ContextFlags %#lx, flags %#lx.\n",
+                        *(DWORD *)((BYTE *)dst + flags_offset), flags);
+                check_changes_in_range((BYTE *)dst, archs[i].ranges, flags, context_length);
+            }
+            else
+            {
+                ok(*(DWORD *)((BYTE *)dst + flags_offset) == archs[i].arch_flag,
+                        "Got unexpected ContextFlags %#lx, flags %#lx.\n",
+                        *(DWORD *)((BYTE *)dst + flags_offset), flags);
+                check_changes_in_range((BYTE *)dst, archs[i].ranges, 0, context_length);
+            }
+
+            *(DWORD *)((BYTE *)dst + flags_offset) = archs[i].arch_flag;
+            *(DWORD *)((BYTE *)src + flags_offset) = flags;
+            status = pRtlCopyContext(dst, flags | 0x100, src);
+            ok(status == STATUS_INVALID_PARAMETER, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
+        }
+
+        flags = archs[i].arch_flag | archs[i].xstate_flag | 2;
+        flags_offset = archs[i].flags_offset;
+        context_length = archs[i].context_size;
+        enabled_features = get_xstate_config(flags)->EnabledFeatures;
+        feature_size = get_xstate_config(flags)->Features[2].Size;
 
         memset(dst_context_buffer, 0xdd, sizeof(dst_context_buffer));
         memset(src_context_buffer, 0xcc, sizeof(src_context_buffer));
 
         status = pRtlInitializeExtendedContext(src_context_buffer, flags, &src_ex);
-        if (enabled_features || !(flags & 0x40))
+        if ((flags & archs[i].xstate_flag) && !status &&
+            src_ex->XState.Length != get_xstate_config(flags)->Size - sizeof(XSAVE_FORMAT) &&
+            (is_arm64_native_machine || archs[i].arch_flag == CONTEXT_ARM64))
         {
-            ok(!status, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
+            win_skip("Context %#lx uses a different xstate config.\n", flags);
+            continue;
         }
-        else
+        if (!enabled_features)
         {
             ok(status == STATUS_NOT_SUPPORTED, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
             continue;
         }
+
+        ok(!status, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
         status = pRtlInitializeExtendedContext(dst_context_buffer, flags, &dst_ex);
         ok(!status, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
 
         src = pRtlLocateLegacyContext(src_ex, NULL);
         dst = pRtlLocateLegacyContext(dst_ex, NULL);
 
-        *(DWORD *)((BYTE *)dst + flags_offset) = 0;
-        *(DWORD *)((BYTE *)src + flags_offset) = 0;
-
-        context_length = dst_ex->All.Length;
-
-        if (flags & 0x40)
-        {
-            src_xs = (XSTATE *)((BYTE *)src_ex + src_ex->XState.Offset);
-            memset(src_xs, 0xcc, src_ex->XState.Length);
-            src_xs->Mask = enabled_features & ~(ULONG64)4;
-            src_xs->CompactionMask = ~(ULONG64)0;
-            if (flags & CONTEXT_AMD64)
-                ranges_amd64[ARRAY_SIZE(ranges_amd64) - 2].start = 0x640 + src_ex->XState.Length - sizeof(XSTATE);
-            else
-                ranges_x86[ARRAY_SIZE(ranges_x86) - 2].start = 0x440 + src_ex->XState.Length - sizeof(XSTATE);
-        }
-
-        status = pRtlCopyExtendedContext(dst_ex, flags, src_ex);
-        ok(!status, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
-
-        check_changes_in_range((BYTE *)dst, flags & CONTEXT_AMD64 ? &ranges_amd64[0] : &ranges_x86[0],
-                flags, context_length);
-
-        ok(*(DWORD *)((BYTE *)dst + flags_offset) == flags, "Got unexpected ContextFlags %#lx, flags %#lx.\n",
-                *(DWORD *)((BYTE *)dst + flags_offset), flags);
-
-        memset(dst_context_buffer, 0xdd, sizeof(dst_context_buffer));
-        status = pRtlInitializeExtendedContext(dst_context_buffer, flags, &dst_ex);
-        ok(!status, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
-        *(DWORD *)((BYTE *)src + flags_offset) = 0;
-        *(DWORD *)((BYTE *)dst + flags_offset) = 0;
-        SetLastError(0xdeadbeef);
-        status = pRtlCopyContext(dst, flags | 0x40, src);
-        ok(status == (enabled_features ? STATUS_INVALID_PARAMETER : STATUS_NOT_SUPPORTED)
-           || broken(status == STATUS_INVALID_PARAMETER),
-           "Got unexpected status %#lx, flags %#lx.\n", status, flags);
-        ok(*(DWORD *)((BYTE *)dst + flags_offset) == 0, "Got unexpected ContextFlags %#lx, flags %#lx.\n",
-                *(DWORD *)((BYTE *)dst + flags_offset), flags);
-        check_changes_in_range((BYTE *)dst, flags & CONTEXT_AMD64 ? &ranges_amd64[0] : &ranges_x86[0],
-                0, context_length);
-
-        *(DWORD *)((BYTE *)dst + flags_offset) = flags & (CONTEXT_AMD64 | CONTEXT_i386);
-        *(DWORD *)((BYTE *)src + flags_offset) = flags;
-        status = pRtlCopyContext(dst, flags, src);
-        if (flags & 0x40)
-            ok((status == STATUS_BUFFER_OVERFLOW)
-               || broken(!(flags & CONTEXT_NATIVE) && status == STATUS_INVALID_PARAMETER),
-               "Got unexpected status %#lx, flags %#lx.\n", status, flags);
-        else
-            ok(!status || broken(!(flags & CONTEXT_NATIVE) && status == STATUS_INVALID_PARAMETER),
-               "Got unexpected status %#lx, flags %#lx.\n", status, flags);
-        if (!status)
-        {
-            ok(*(DWORD *)((BYTE *)dst + flags_offset) == flags, "Got unexpected ContextFlags %#lx, flags %#lx.\n",
-                    *(DWORD *)((BYTE *)dst + flags_offset), flags);
-            check_changes_in_range((BYTE *)dst, flags & CONTEXT_AMD64 ? &ranges_amd64[0] : &ranges_x86[0],
-                    flags, context_length);
-        }
-        else
-        {
-            ok(*(DWORD *)((BYTE *)dst + flags_offset) == (flags & 0x110000),
-                    "Got unexpected ContextFlags %#lx, flags %#lx.\n",
-                    *(DWORD *)((BYTE *)dst + flags_offset), flags);
-            check_changes_in_range((BYTE *)dst, flags & CONTEXT_AMD64 ? &ranges_amd64[0] : &ranges_x86[0],
-                    0, context_length);
-        }
-    }
-
-    for (i = 0; i < ARRAY_SIZE(arch_flags); ++i)
-    {
-        flags = arch_flags[i] | 0x42;
-        flags_offset = (flags & CONTEXT_AMD64) ? offsetof(AMD64_CONTEXT,ContextFlags)
-                                               : offsetof(I386_CONTEXT,ContextFlags);
-        context_length = (flags & CONTEXT_AMD64) ? sizeof(AMD64_CONTEXT) : sizeof(I386_CONTEXT);
-
-        memset(dst_context_buffer, 0xdd, sizeof(dst_context_buffer));
-        memset(src_context_buffer, 0xcc, sizeof(src_context_buffer));
-        length = sizeof(src_context_buffer);
-        bret = pInitializeContext(src_context_buffer, flags, &src, &length);
-        ok(bret, "Got unexpected bret %#x, flags %#lx.\n", bret, flags);
-
-        length = sizeof(dst_context_buffer);
-        bret = pInitializeContext(dst_context_buffer, flags, &dst, &length);
-        ok(bret, "Got unexpected bret %#x, flags %#lx.\n", bret, flags);
-
-        dst_ex = (CONTEXT_EX *)((BYTE *)dst + context_length);
-        src_ex = (CONTEXT_EX *)((BYTE *)src + context_length);
-
-        dst_xs = (XSTATE *)((BYTE *)dst_ex + dst_ex->XState.Offset);
-        src_xs = (XSTATE *)((BYTE *)src_ex + src_ex->XState.Offset);
+        dst_xs = (XSAVE_AREA_HEADER *)((BYTE *)dst_ex + dst_ex->XState.Offset);
+        src_xs = (XSAVE_AREA_HEADER *)((BYTE *)src_ex + src_ex->XState.Offset);
 
         *(DWORD *)((BYTE *)dst + flags_offset) = 0;
         *(DWORD *)((BYTE *)src + flags_offset) = 0;
@@ -12124,27 +12498,23 @@ static void test_copy_context(void)
         compaction = !!(src_xs->CompactionMask & ((ULONG64)1 << 63));
         expected_compaction = (compaction ? ((ULONG64)1 << (ULONG64)63) | enabled_features : 0);
 
-        memset(&src_xs->YmmContext, 0xcc, sizeof(src_xs->YmmContext));
+        memset(src_xs + 1, 0xcc, feature_size);
         src_xs->CompactionMask = ~(ULONG64)0;
 
         src_xs->Mask = 0;
-        memset(&dst_xs->YmmContext, 0xdd, sizeof(dst_xs->YmmContext));
+        memset(dst_xs + 1, 0xdd, feature_size);
         dst_xs->CompactionMask = 0xdddddddddddddddd;
         dst_xs->Mask = 0xdddddddddddddddd;
         dst_ex->XState.Length = 0;
         status = pRtlCopyExtendedContext(dst_ex, flags, src_ex);
-        ok(status == (enabled_features ? STATUS_BUFFER_OVERFLOW : STATUS_NOT_SUPPORTED),
-                "Got unexpected status %#lx, flags %#lx.\n", status, flags);
-
-        if (!enabled_features)
-            continue;
+        ok(status == STATUS_BUFFER_OVERFLOW, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
 
         ok(*(DWORD *)((BYTE *)dst + flags_offset) == flags, "Got unexpected ContextFlags %#lx, flags %#lx.\n",
                 *(DWORD *)((BYTE *)dst + flags_offset), flags);
 
         src_xs->Mask = ~(ULONG64)0;
 
-        memset(&dst_xs->YmmContext, 0xdd, sizeof(dst_xs->YmmContext));
+        memset(dst_xs + 1, 0xdd, feature_size);
         dst_xs->CompactionMask = 0xdddddddddddddddd;
         dst_xs->Mask = 0xdddddddddddddddd;
         dst_ex->XState.Length = 0;
@@ -12157,37 +12527,38 @@ static void test_copy_context(void)
                 wine_dbgstr_longlong(dst_xs->Mask));
         ok(dst_xs->CompactionMask == 0xdddddddddddddddd, "Got unexpected CompactionMask %s.\n",
                 wine_dbgstr_longlong(dst_xs->CompactionMask));
-        check_changes_in_range((BYTE *)&dst_xs->YmmContext, single_range, 0, sizeof(dst_xs->YmmContext));
+        check_changes_in_range((BYTE *)(dst_xs + 1), single_range, 0, feature_size);
 
-        src_xs->Mask = 3;
-        memset(&dst_xs->YmmContext, 0xdd, sizeof(dst_xs->YmmContext));
-        dst_xs->CompactionMask = 0xdddddddddddddddd;
+        src_xs->Mask = archs[i].legacy_flags;
+        src_xs->CompactionMask = ((ULONG64)1 << 63) | enabled_features;
+        memset(dst_xs + 1, 0xdd, feature_size);
+        dst_xs->CompactionMask = ((ULONG64)1 << 63) | enabled_features;
         dst_xs->Mask = 0xdddddddddddddddd;
-        dst_ex->XState.Length = offsetof(XSTATE, YmmContext);
+        dst_ex->XState.Length = sizeof(XSAVE_AREA_HEADER);
         status = pRtlCopyExtendedContext(dst_ex, flags, src_ex);
         ok(!status, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
         ok(*(DWORD *)((BYTE *)dst + flags_offset) == flags, "Got unexpected ContextFlags %#lx, flags %#lx.\n",
                 *(DWORD *)((BYTE *)dst + flags_offset), flags);
-        ok(dst_xs->Mask == 0, "Got unexpected Mask %s.\n",
-                wine_dbgstr_longlong(dst_xs->Mask));
+        ok(dst_xs->Mask == 0 || broken(CONTEXT_NATIVE == CONTEXT_ARM64 && dst_xs->Mask == archs[i].legacy_flags),
+           "Got unexpected Mask %s.\n", wine_dbgstr_longlong(dst_xs->Mask));
         ok(dst_xs->CompactionMask == expected_compaction,
                 "Got unexpected CompactionMask %s.\n", wine_dbgstr_longlong(dst_xs->CompactionMask));
-        check_changes_in_range((BYTE *)&dst_xs->YmmContext, single_range, 0, sizeof(dst_xs->YmmContext));
+        check_changes_in_range((BYTE *)(dst_xs + 1), single_range, 0, feature_size);
 
-        memset(&dst_xs->YmmContext, 0xdd, sizeof(dst_xs->YmmContext));
+        memset(dst_xs + 1, 0xdd, feature_size);
         dst_xs->CompactionMask = 0xdddddddddddddddd;
         dst_xs->Mask = 0xdddddddddddddddd;
-        dst_ex->XState.Length = sizeof(XSTATE);
+        dst_ex->XState.Length = sizeof(XSAVE_AREA_HEADER) + feature_size;
         status = pRtlCopyExtendedContext(dst_ex, flags, src_ex);
         ok(!status, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
-        ok(dst_xs->Mask == 0, "Got unexpected Mask %s.\n",
-                wine_dbgstr_longlong(dst_xs->Mask));
+        ok(dst_xs->Mask == 0 || broken(CONTEXT_NATIVE == CONTEXT_ARM64 && dst_xs->Mask == archs[i].legacy_flags),
+           "Got unexpected Mask %s.\n", wine_dbgstr_longlong(dst_xs->Mask));
         ok(dst_xs->CompactionMask == expected_compaction,
                 "Got unexpected CompactionMask %s.\n", wine_dbgstr_longlong(dst_xs->CompactionMask));
-        check_changes_in_range((BYTE *)&dst_xs->YmmContext, single_range, 0, sizeof(dst_xs->YmmContext));
+        check_changes_in_range((BYTE *)(dst_xs + 1), single_range, 0, feature_size);
 
         src_xs->Mask = 4;
-        memset(&dst_xs->YmmContext, 0xdd, sizeof(dst_xs->YmmContext));
+        memset(dst_xs + 1, 0xdd, feature_size);
         dst_xs->CompactionMask = 0xdddddddddddddddd;
         dst_xs->Mask = 0xdddddddddddddddd;
         status = pRtlCopyExtendedContext(dst_ex, flags, src_ex);
@@ -12196,37 +12567,37 @@ static void test_copy_context(void)
                 wine_dbgstr_longlong(dst_xs->Mask));
         ok(dst_xs->CompactionMask == expected_compaction,
                 "Got unexpected CompactionMask %s.\n", wine_dbgstr_longlong(dst_xs->CompactionMask));
-        check_changes_in_range((BYTE *)&dst_xs->YmmContext, single_range, 1, sizeof(dst_xs->YmmContext));
+        check_changes_in_range((BYTE *)(dst_xs + 1), single_range, 1, feature_size);
 
-        src_xs->Mask = 3;
-        memset(&dst_xs->YmmContext, 0xdd, sizeof(dst_xs->YmmContext));
+        src_xs->Mask = archs[i].legacy_flags;
+        memset(dst_xs + 1, 0xdd, feature_size);
         dst_xs->CompactionMask = 0xdddddddddddddddd;
         dst_xs->Mask = 0xdddddddddddddddd;
         status = pRtlCopyExtendedContext(dst_ex, flags, src_ex);
         ok(!status, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
-        ok(dst_xs->Mask == 0, "Got unexpected Mask %s.\n",
-                wine_dbgstr_longlong(dst_xs->Mask));
+        ok(dst_xs->Mask == 0 || broken(CONTEXT_NATIVE == CONTEXT_ARM64 && dst_xs->Mask == archs[i].legacy_flags),
+           "Got unexpected Mask %s.\n", wine_dbgstr_longlong(dst_xs->Mask));
         ok(dst_xs->CompactionMask == expected_compaction,
                 "Got unexpected CompactionMask %s.\n", wine_dbgstr_longlong(dst_xs->CompactionMask));
-        check_changes_in_range((BYTE *)&dst_xs->YmmContext, single_range, 0, sizeof(dst_xs->YmmContext));
+        check_changes_in_range((BYTE *)(dst_xs + 1), single_range, 0, feature_size);
 
 
-        *(DWORD *)((BYTE *)src + flags_offset) = arch_flags[i];
+        *(DWORD *)((BYTE *)src + flags_offset) = archs[i].arch_flag;
 
-        src_xs->Mask = 7;
-        memset(&dst_xs->YmmContext, 0xdd, sizeof(dst_xs->YmmContext));
+        src_xs->Mask = 4 | archs[i].legacy_flags;
+        memset(dst_xs + 1, 0xdd, feature_size);
         dst_xs->CompactionMask = 0xdddddddddddddddd;
         dst_xs->Mask = 0xdddddddddddddddd;
         status = pRtlCopyExtendedContext(dst_ex, flags, src_ex);
         ok(!status, "Got unexpected status %#lx, flags %#lx.\n", status, flags);
-        ok(dst_xs->Mask == 4, "Got unexpected Mask %s.\n",
-                wine_dbgstr_longlong(dst_xs->Mask));
+        ok(dst_xs->Mask == 4 || broken(CONTEXT_NATIVE == CONTEXT_ARM64 && dst_xs->Mask == (4 | archs[i].legacy_flags)),
+           "Got unexpected Mask %s.\n", wine_dbgstr_longlong(dst_xs->Mask));
         ok(dst_xs->CompactionMask == expected_compaction,
                 "Got unexpected CompactionMask %s.\n", wine_dbgstr_longlong(dst_xs->CompactionMask));
-        check_changes_in_range((BYTE *)&dst_xs->YmmContext, single_range, 1, sizeof(dst_xs->YmmContext));
+        check_changes_in_range((BYTE *)(dst_xs + 1), single_range, 1, feature_size);
 
-        src_xs->Mask = 7;
-        memset(&dst_xs->YmmContext, 0xdd, sizeof(dst_xs->YmmContext));
+        src_xs->Mask = 4 | archs[i].legacy_flags;
+        memset(dst_xs + 1, 0xdd, feature_size);
         dst_xs->CompactionMask = 0xdddddddddddddddd;
         dst_xs->Mask = 0xdddddddddddddddd;
         status = pRtlCopyContext(dst, flags, src);
@@ -12236,10 +12607,11 @@ static void test_copy_context(void)
                 wine_dbgstr_longlong(dst_xs->Mask), flags);
         ok(dst_xs->CompactionMask == 0xdddddddddddddddd || broken(dst_xs->CompactionMask == expected_compaction),
                 "Got unexpected CompactionMask %s, flags %#lx.\n", wine_dbgstr_longlong(dst_xs->CompactionMask), flags);
-        check_changes_in_range((BYTE *)&dst_xs->YmmContext, single_range,
-                dst_xs->Mask == 4, sizeof(dst_xs->YmmContext));
+        check_changes_in_range((BYTE *)(dst_xs + 1), single_range, dst_xs->Mask == 4, feature_size);
     }
 }
+
+#if defined(__i386__) || defined(__x86_64__)
 
 #if defined(__i386__)
 # define IP_REG(ctx) ctx.Eip
@@ -12313,6 +12685,91 @@ static void test_set_live_context(void)
     ctx.ContextFlags = CONTEXT_ALL;
     IP_REG(ctx) = old_ip;
     res = SetThreadContext( thread, &ctx );
+    ok( res, "Failed to restore thread context: %lx\n", GetLastError() );
+
+    res = WaitForSingleObject( thread, 1000 );
+    ok( !res, "wait returned: %ld\n", res );
+
+    VirtualFree( target_ptr, 0, MEM_RELEASE );
+}
+
+#elif defined(__aarch64__)
+
+static volatile int exit_pc_test;
+static WINAPI DWORD ip_test_thread_proc( void *param )
+{
+    SetEvent( param );
+    while (!exit_pc_test);
+    return ERROR_SUCCESS;
+}
+
+static void test_set_live_context(void)
+{
+    CONTEXT ctx, orig_ctx;
+    HANDLE thread, event;
+    UINT_PTR target;
+    char *target_ptr;
+    DWORD res;
+    int i;
+
+    /* nop followed by jmp to self at offsets 0 and 8 */
+    static const DWORD target_code[] = { 0xd503201f, 0x14000000, 0xd503201f, 0x14000000 };
+
+    target_ptr = VirtualAlloc( NULL, 65536, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE );
+    memcpy( target_ptr, target_code, sizeof(target_code) );
+    FlushInstructionCache( GetCurrentProcess(), target_ptr, sizeof(target_code) );
+    target = (UINT_PTR)target_ptr;
+
+    event = CreateEventW( NULL, TRUE, FALSE, NULL );
+    thread = CreateThread( NULL, 65536, ip_test_thread_proc, event, 0, NULL );
+    ok( thread != NULL, "Failed to create thread: %lx\n", GetLastError() );
+    res = WaitForSingleObject( event, 1000 );
+    ok( !res, "wait returned: %ld\n", res );
+    CloseHandle( event );
+
+    memset( &orig_ctx, 0, sizeof(orig_ctx) );
+    orig_ctx.ContextFlags = CONTEXT_ALL;
+    res = GetThreadContext( thread, &orig_ctx );
+    ok( res, "Failed to get thread context: %lx\n", GetLastError() );
+
+    ctx = orig_ctx;
+    ctx.Pc = target;
+    ctx.V[16].Low = 42;
+    res = SetThreadContext( thread, &ctx );
+    ok( res, "Failed to set thread context: %lx\n", GetLastError() );
+
+    for (i = 0; i < 10; i++)
+    {
+        do
+        {
+            ctx.ContextFlags = CONTEXT_ALL;
+            res = GetThreadContext( thread, &ctx );
+            ok( res, "Failed to get thread context: %lx\n", GetLastError() );
+        } while (ctx.Pc == target);
+        ok( ctx.Pc == target + 4, "IP = %p, expected %p\n", (void *)ctx.Pc, target_ptr + 4 );
+        ok( ctx.V[16].Low == 42, "V16 changed: %Ix\n", ctx.V[16].Low );
+
+        ctx.ContextFlags = CONTEXT_CONTROL;
+        ctx.Pc = target + 8;
+        res = SetThreadContext( thread, &ctx );
+        ok( res, "Failed to set thread context: %lx\n", GetLastError() );
+
+        do
+        {
+            ctx.ContextFlags = CONTEXT_ALL;
+            res = GetThreadContext( thread, &ctx );
+            ok( res, "Failed to get thread context: %lx\n", GetLastError() );
+        } while (ctx.Pc == target + 8);
+        ok( ctx.Pc == target + 12, "IP = %p, expected %p\n", (void *)ctx.Pc, target_ptr + 12 );
+        ok( ctx.V[16].Low == 42, "V16 changed: %Ix\n", ctx.V[16].Low );
+
+        ctx.Pc = target;
+        res = SetThreadContext( thread, &ctx );
+        ok( res, "Failed to set thread context: %lx\n", GetLastError()) ;
+    }
+
+    exit_pc_test = 1;
+    res = SetThreadContext( thread, &orig_ctx );
     ok( res, "Failed to restore thread context: %lx\n", GetLastError() );
 
     res = WaitForSingleObject( thread, 1000 );
@@ -12760,6 +13217,19 @@ START_TEST(exception)
     X(KiUserApcDispatcher);
     X(KiUserCallbackDispatcher);
     X(KiUserExceptionDispatcher);
+    X(RtlWow64GetProcessMachines);
+    X(RtlGetEnabledExtendedFeatures);
+    X(RtlCopyContext);
+    X(RtlCopyExtendedContext);
+    X(RtlInitializeExtendedContext);
+    X(RtlLocateLegacyContext);
+
+    if (pRtlWow64GetProcessMachines)
+    {
+        USHORT current, native;
+        is_arm64_native_machine = !pRtlWow64GetProcessMachines( GetCurrentProcess(), &current, &native ) &&
+                                  native == IMAGE_FILE_MACHINE_ARM64;
+    }
 
 #ifndef __i386__
     X(RtlRestoreContext);
@@ -12770,15 +13240,10 @@ START_TEST(exception)
 #endif
 
 #if defined(__x86_64__) || defined(__i386__)
-    X(RtlCopyContext);
-    X(RtlCopyExtendedContext);
-    X(RtlGetEnabledExtendedFeatures);
     X(RtlGetExtendedContextLength);
     X(RtlGetExtendedContextLength2);
-    X(RtlInitializeExtendedContext);
     X(RtlInitializeExtendedContext2);
     X(RtlLocateExtendedFeature);
-    X(RtlLocateLegacyContext);
     X(RtlSetExtendedFeaturesMask);
     X(RtlGetExtendedFeaturesMask);
     X(RtlUnwind);
@@ -12787,6 +13252,7 @@ START_TEST(exception)
 
 #if defined(__x86_64__) || defined(__aarch64__)
     X(NtContinueEx);
+    X(__C_specific_handler);
 #endif
 
 #ifdef __x86_64__
@@ -12899,10 +13365,11 @@ START_TEST(exception)
         test_stage = STAGE_BREAKPOINT_NOT_HANDLED;
         test_breakpoint(1);
         test_stage = STAGE_EXCEPTION_INVHANDLE_CONTINUE;
-        test_closehandle(0, (HANDLE)0xdeadbeef);
-#ifndef __aarch64__
-        test_closehandle(0, (HANDLE)0x7fffffff);  /* apparently valid on arm64 */
-#endif
+        if (!broken(is_arm64_native_machine))  /* apparently valid on arm64 */
+        {
+            test_closehandle(0, (HANDLE)0xdeadbeef);
+            test_closehandle(0, (HANDLE)0x7fffffff);
+        }
         test_stage = STAGE_EXCEPTION_INVHANDLE_NOT_HANDLED;
         test_closehandle(1, (HANDLE)0xdeadbeef);
         test_closehandle(1, (HANDLE)~(ULONG_PTR)6);
@@ -12939,7 +13406,6 @@ START_TEST(exception)
     test_dpe_exceptions();
     test_prot_fault();
     test_extended_context();
-    test_copy_context();
     test_set_live_context();
     test_hwbpt_in_syscall();
     test_instrumentation_callback();
@@ -12948,7 +13414,6 @@ START_TEST(exception)
 #elif defined(__x86_64__)
 
 #define X(f) p##f = (void*)GetProcAddress(hntdll, #f)
-    X(__C_specific_handler);
     X(RtlWow64GetThreadContext);
     X(RtlWow64SetThreadContext);
     X(RtlWow64GetCpuAreaInfo);
@@ -12969,11 +13434,9 @@ START_TEST(exception)
     test_nested_exception();
     test_collided_unwind();
     test_extended_context();
-    test_copy_context();
     test_set_live_context();
     test_unwind_from_apc();
     test_syscall_clobbered_regs();
-    test_raiseexception_regs();
     test_hwbpt_in_syscall();
     test_instrumentation_callback();
     test_direct_syscalls();
@@ -12988,9 +13451,11 @@ START_TEST(exception)
     test_brk();
     test_nested_exception();
     test_collided_unwind();
+    test___C_specific_handler();
     test_restore_context();
     test_mrs_currentel();
     test_misaligned();
+    test_set_live_context();
 
 #elif defined(__arm__)
 
@@ -13000,6 +13465,7 @@ START_TEST(exception)
 
 #endif
 
+    test_copy_context();
     test_KiUserExceptionDispatcher();
     test_KiUserApcDispatcher();
     test_KiUserCallbackDispatcher();

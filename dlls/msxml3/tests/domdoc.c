@@ -27,6 +27,7 @@
 
 #include <stdio.h>
 #include <assert.h>
+#include <stdbool.h>
 
 #include "windows.h"
 
@@ -67,8 +68,6 @@ static void check_interface_(unsigned int line, void *iface_ptr, REFIID iid, BOO
     if (SUCCEEDED(hr))
         IUnknown_Release(unk);
 }
-
-static int g_unexpectedcall, g_expectedcall;
 
 struct msxmlsupported_data_t
 {
@@ -199,7 +198,7 @@ static ULONG WINAPI dispevent_Release(IDispatch *iface)
 
 static HRESULT WINAPI dispevent_GetTypeInfoCount(IDispatch *iface, UINT *pctinfo)
 {
-    g_unexpectedcall++;
+    ok(0, "unexpected call\n");
     *pctinfo = 0;
     return S_OK;
 }
@@ -207,14 +206,14 @@ static HRESULT WINAPI dispevent_GetTypeInfoCount(IDispatch *iface, UINT *pctinfo
 static HRESULT WINAPI dispevent_GetTypeInfo(IDispatch *iface, UINT iTInfo,
         LCID lcid, ITypeInfo **ppTInfo)
 {
-    g_unexpectedcall++;
+    ok(0, "unexpected call\n");
     return S_OK;
 }
 
 static HRESULT WINAPI dispevent_GetIDsOfNames(IDispatch *iface, REFIID riid,
         LPOLESTR *rgszNames, UINT cNames, LCID lcid, DISPID *rgDispId)
 {
-    g_unexpectedcall++;
+    ok(0, "unexpected call\n");
     return S_OK;
 }
 
@@ -222,20 +221,7 @@ static HRESULT WINAPI dispevent_Invoke(IDispatch *iface, DISPID member, REFIID r
         LCID lcid, WORD flags, DISPPARAMS *params, VARIANT *result,
         EXCEPINFO *excepInfo, UINT *argErr)
 {
-    ok(member == 0, "expected 0 member, got %ld\n", member);
-    ok(lcid == LOCALE_SYSTEM_DEFAULT, "expected LOCALE_SYSTEM_DEFAULT, got lcid %lx\n", lcid);
-    ok(flags == DISPATCH_METHOD, "expected DISPATCH_METHOD, got %d\n", flags);
-
-    ok(params->cArgs == 0, "got %d\n", params->cArgs);
-    ok(params->cNamedArgs == 0, "got %d\n", params->cNamedArgs);
-    ok(params->rgvarg == NULL, "got %p\n", params->rgvarg);
-    ok(params->rgdispidNamedArgs == NULL, "got %p\n", params->rgdispidNamedArgs);
-
-    ok(result == NULL, "got %p\n", result);
-    ok(excepInfo == NULL, "got %p\n", excepInfo);
-    ok(argErr == NULL, "got %p\n", argErr);
-
-    g_expectedcall++;
+    ok(0, "unexpected call\n");
     return E_FAIL;
 }
 
@@ -826,6 +812,9 @@ static const char shift_jis_xml[] =
 static const char shift_jis_xml2[] =
     "<?xml version=\"1.0\" encoding=\"shift-jis\" ?><a>" "\x83\x89" "</a>";
 
+static const WCHAR unicode_xml[] =
+    L"\xfeff<?xml version=\"1.0\" encoding=\"unicode\" ?><u></u>";
+
 static const char nocontent[] = "no xml content here";
 
 static const char szExampleXML[] =
@@ -888,6 +877,7 @@ static const CHAR szNodeTypesXML[] =
 "       <b id='4' depth='2'/>"
 "       <c id='5' depth='2'/>"
 "   </x>"
+"   <![CDATA[cdata node 1]]>"
 "   <y id='2' depth='1'>"
 "       <?bar value='PI for y'?>"
 "       <!-- comment node 3 -->"
@@ -896,6 +886,7 @@ static const CHAR szNodeTypesXML[] =
 "       <b id='7' depth='2'/>"
 "       <c id='8' depth='2'/>"
 "   </y>"
+"   <![CDATA[cdata node 2]]>"
 "</root>";
 
 static const CHAR szTransformXML[] =
@@ -994,7 +985,7 @@ static const CHAR szBasicTransformOutput[] =
 
 #define SZ_EMAIL_DTD \
 "<!DOCTYPE email ["\
-"   <!ELEMENT email         (recipients,from,reply-to?,subject,body,attachment*)>"\
+"   <!ELEMENT email         (recipients,from,reply-to?,subject,body,attachment*,data?,mix?)>"\
 "       <!ATTLIST email attachments IDREFS #REQUIRED>"\
 "       <!ATTLIST email sent (yes|no) \"no\">"\
 "   <!ELEMENT recipients    (to+,cc*)>"\
@@ -1011,6 +1002,9 @@ static const CHAR szBasicTransformOutput[] =
 "       <!ATTLIST body enc CDATA #FIXED \"UTF-8\">"\
 "   <!ELEMENT attachment    (#PCDATA)>"\
 "       <!ATTLIST attachment id ID #REQUIRED>"\
+"   <!ELEMENT data EMPTY>"\
+"   <!ELEMENT a ANY>"\
+"   <!ELEMENT mix (#PCDATA|a)*>"\
 "]>"
 
 static const CHAR szEmailXML[] =
@@ -1101,6 +1095,38 @@ SZ_EMAIL_DTD
 "   <attachment id=\"patch1\">0001-msxml3-tests-DTD-validation.patch</attachment>"
 "</email>";
 
+static const CHAR szEmailXML_14_1[] =
+"<?xml version=\"1.0\"?>"
+SZ_EMAIL_DTD
+"<email attachments=\"patch1\">"
+"   <recipients>"
+"       <to>wine-patches@winehq.org</to>"
+"   </recipients>"
+"   <from name=\"Anonymous\">user@localhost</from>"
+"   <subject>msxml3/tests: DTD validation (try 90)</subject>"
+"   <body>"
+"       XML_INVALID_CONTENT 0xC00CE014"
+"   </body>"
+"   <attachment id=\"patch1\">0001-msxml3-tests-DTD-validation.patch</attachment>"
+"   <data><a/></data>"
+"</email>";
+
+static const CHAR szEmailXML_14_2[] =
+"<?xml version=\"1.0\"?>"
+SZ_EMAIL_DTD
+"<email attachments=\"patch1\">"
+"   <recipients>"
+"       <to>wine-patches@winehq.org</to>"
+"   </recipients>"
+"   <from name=\"Anonymous\">user@localhost</from>"
+"   <subject>msxml3/tests: DTD validation (try 90)</subject>"
+"   <body>"
+"       XML_INVALID_CONTENT 0xC00CE014"
+"   </body>"
+"   <attachment id=\"patch1\">0001-msxml3-tests-DTD-validation.patch</attachment>"
+"   <mix><data/></mix>"
+"</email>";
+
 static const CHAR szEmailXML_15[] =
 "<?xml version=\"1.0\"?>"
 SZ_EMAIL_DTD
@@ -1162,6 +1188,22 @@ SZ_EMAIL_DTD
 "   <attachment id=\"patch1\">0001-msxml3-tests-DTD-validation.patch</attachment>"
 "</email>";
 
+static const CHAR szEmailXML_18_1[] =
+"<?xml version=\"1.0\"?>"
+SZ_EMAIL_DTD
+"<email attachments=\"patch1\">"
+"   <recipients>"
+"       <to>wine-patches@winehq.org</to>"
+"   </recipients>"
+"   <from name=\"Anonymous\">user@localhost</from>"
+"   <subject>msxml3/tests: DTD validation (try 90)</subject>"
+"   <body>"
+"       XML_ILLEGAL_TEXT 0xC00CE018"
+"   </body>"
+"   <attachment id=\"patch1\">0001-msxml3-tests-DTD-validation.patch</attachment>"
+"   <data>some text</data>"
+"</email>";
+
 static const CHAR szEmailXML_20[] =
 "<?xml version=\"1.0\"?>"
 SZ_EMAIL_DTD
@@ -1174,6 +1216,22 @@ SZ_EMAIL_DTD
 "   <body>"
 "       XML_REQUIRED_ATTRIBUTE_MISSING 0xC00CE020"
 "   </body>"
+"   <attachment id=\"patch1\">0001-msxml3-tests-DTD-validation.patch</attachment>"
+"</email>";
+
+static const CHAR szEmailXML_200[] =
+"<?xml version=\"1.0\"?>"
+SZ_EMAIL_DTD
+"<email attachments=\"patch1\">"
+"   <recipients>"
+"       <to>wine-patches@winehq.org</to>"
+"   </recipients>"
+"   <from name=\"Anonymous\">user@localhost</from>"
+"   <subject>msxml3/tests: DTD validation (try 87)</subject>"
+"   <body>"
+"       Duplicated ID 0xc00ce200"
+"   </body>"
+"   <attachment id=\"patch1\">0001-msxml3-tests-DTD-validation.patch</attachment>"
 "   <attachment id=\"patch1\">0001-msxml3-tests-DTD-validation.patch</attachment>"
 "</email>";
 
@@ -1291,6 +1349,18 @@ static void get_str_for_type(DOMNodeType type, char *buf)
             break;
         case NODE_PROCESSING_INSTRUCTION:
             strcpy(buf, "P");
+            break;
+        case NODE_CDATA_SECTION:
+            strcpy(buf, "CD");
+            break;
+        case NODE_DOCUMENT_TYPE:
+            strcpy(buf, "DT");
+            break;
+        case NODE_NOTATION:
+            strcpy(buf, "N");
+            break;
+        case NODE_ENTITY:
+            strcpy(buf, "EN");
             break;
         default:
             wsprintfA(buf, "[%d]", type);
@@ -2461,6 +2531,8 @@ static void test_domnode( void )
         IXMLDOMNode_Release( node );
 
         /* test sequential access of attributes */
+        hr = IXMLDOMNamedNodeMap_nextNode( map, NULL );
+        ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
         node = NULL;
         hr = IXMLDOMNamedNodeMap_nextNode( map, &node );
         ok ( hr == S_OK, "nextNode (first time) wrong code\n");
@@ -3027,12 +3099,27 @@ static void test_create(void)
     ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
     ok( node == (void*)0x1, "expected same ptr, got %p\n", node);
 
+    node = (IXMLDOMNode *)0x1;
+    hr = IXMLDOMDocument_createNode(doc, var, _bstr_("name"), NULL, &node);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    ok(node == (void *)0x1, "Unexpected value %p.\n", node);
+
     V_VT(&var) = VT_I1;
     V_I1(&var) = NODE_NOTATION;
     node = (IXMLDOMNode*)0x1;
     hr = IXMLDOMDocument_createNode( doc, var, NULL, NULL, &node );
     ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
     ok( node == (void*)0x1, "expected same ptr, got %p\n", node);
+
+    node = (IXMLDOMNode *)0x1;
+    hr = IXMLDOMDocument_createNode(doc, var, _bstr_("name"), NULL, &node);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    ok(node == (void *)0x1, "Unexpected value %p.\n", node);
+
+    node = (IXMLDOMNode *)0x1;
+    hr = IXMLDOMDocument_createNode(doc, var, _bstr_("name"), _bstr_(""), &node);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    ok(node == (void *)0x1, "Unexpected value %p.\n", node);
 
     /* NODE_COMMENT */
     V_VT(&var) = VT_I1;
@@ -4246,12 +4333,12 @@ static void test_removeChild(void)
 
 static void test_replaceChild(void)
 {
+    IXMLDOMNode *node, *node2, *node3, *node4;
     VARIANT_BOOL b;
     IXMLDOMDocument *doc;
     IXMLDOMElement *element, *ba_element;
     IXMLDOMNode *fo_node, *ba_node, *lc_node, *removed_node, *temp_node;
     IXMLDOMNodeList *root_list, *fo_list;
-    IXMLDOMNode *node, *node2, *node3;
     IUnknown * unk1, *unk2;
     HRESULT hr;
     VARIANT v;
@@ -4389,6 +4476,44 @@ static void test_replaceChild(void)
     ok(!wcscmp(str, L"attr=\"value2\""), "Unexpected xml %s\n", debugstr_w(str));
     SysFreeString(str);
 
+    IXMLDOMNode_Release(node3);
+    IXMLDOMNode_Release(node2);
+    IXMLDOMNode_Release(node);
+
+    /* Itself as a child node. */
+    V_VT(&v) = VT_I2;
+    V_I2(&v) = NODE_ELEMENT;
+    hr = IXMLDOMDocument_createNode(doc, v, _bstr_("a"), NULL, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_createNode(doc, v, _bstr_("b"), NULL, &node2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_appendChild(node, node2, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_replaceChild(node, node, node2, NULL);
+    ok(hr == E_FAIL, "Unexpected hr %#lx.\n", hr);
+    IXMLDOMNode_Release(node2);
+    IXMLDOMNode_Release(node);
+
+    /* Your parent as a child node. */
+    V_VT(&v) = VT_I2;
+    V_I2(&v) = NODE_ELEMENT;
+    hr = IXMLDOMDocument_createNode(doc, v, _bstr_("a"), NULL, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_createNode(doc, v, _bstr_("b"), NULL, &node2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_createNode(doc, v, _bstr_("c"), NULL, &node3);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_createNode(doc, v, _bstr_("d"), NULL, &node4);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_appendChild(node, node2, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_appendChild(node2, node3, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_appendChild(node3, node4, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_replaceChild(node3, node, node4, NULL);
+    ok(hr == E_FAIL, "Unexpected hr %#lx.\n", hr);
+    IXMLDOMNode_Release(node4);
     IXMLDOMNode_Release(node3);
     IXMLDOMNode_Release(node2);
     IXMLDOMNode_Release(node);
@@ -4663,6 +4788,7 @@ static void test_IXMLDOMDocument2(void)
     VARIANT_BOOL b;
     VARIANT var;
     HRESULT hr;
+    BSTR str;
     LONG res;
 
     if (!is_clsid_supported(&CLSID_DOMDocument2, &IID_IXMLDOMDocument2)) return;
@@ -4779,6 +4905,68 @@ static void test_IXMLDOMDocument2(void)
     ok(!wcscmp(V_BSTR(&var), L"XSLPattern"), "Unexpected value %s.\n", debugstr_w(V_BSTR(&var)));
     VariantClear(&var);
 
+    /* Empty or null value will reset a property. */
+    V_VT(&var) = VT_BSTR;
+    V_BSTR(&var) = SysAllocString(L"xmlns:ns=\'uri\'");
+    hr = IXMLDOMDocument2_setProperty(doc2, _bstr_("SelectionNamespaces"), var);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    VariantClear(&var);
+
+    memset(&var, 0, sizeof(var));
+    hr = IXMLDOMDocument2_getProperty(doc2, _bstr_("SelectionNamespaces"), &var);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(V_BSTR(&var), L"xmlns:ns=\'uri\'"), "Unexpected value %s.\n", debugstr_w(V_BSTR(&var)));
+    VariantClear(&var);
+
+    str = SysAllocString(L"xmlns:ns=\'uri2\'");
+    V_VT(&var) = VT_BSTR|VT_BYREF;
+    V_BSTRREF(&var) = &str;
+    hr = IXMLDOMDocument2_setProperty(doc2, _bstr_("SelectionNamespaces"), var);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    VariantClear(&var);
+
+    memset(&var, 0, sizeof(var));
+    hr = IXMLDOMDocument2_getProperty(doc2, _bstr_("SelectionNamespaces"), &var);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(V_BSTR(&var), L"xmlns:ns=\'uri2\'"), "Unexpected value %s.\n", debugstr_w(V_BSTR(&var)));
+    VariantClear(&var);
+
+    V_VT(&var) = VT_BSTR;
+    V_BSTR(&var) = NULL;
+    hr = IXMLDOMDocument2_setProperty(doc2, _bstr_("SelectionNamespaces"), var);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    VariantClear(&var);
+
+    memset(&var, 0, sizeof(var));
+    hr = IXMLDOMDocument2_getProperty(doc2, _bstr_("SelectionNamespaces"), &var);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(V_BSTR(&var), L""), "Unexpected value %s.\n", debugstr_w(V_BSTR(&var)));
+    VariantClear(&var);
+
+    V_VT(&var) = VT_BSTR;
+    V_BSTR(&var) = SysAllocString(L"xmlns:ns=\'uri\'");
+    hr = IXMLDOMDocument2_setProperty(doc2, _bstr_("SelectionNamespaces"), var);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    VariantClear(&var);
+
+    memset(&var, 0, sizeof(var));
+    hr = IXMLDOMDocument2_getProperty(doc2, _bstr_("SelectionNamespaces"), &var);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(V_BSTR(&var), L"xmlns:ns=\'uri\'"), "Unexpected value %s.\n", debugstr_w(V_BSTR(&var)));
+    VariantClear(&var);
+
+    V_VT(&var) = VT_BSTR;
+    V_BSTR(&var) = SysAllocString(L"");
+    hr = IXMLDOMDocument2_setProperty(doc2, _bstr_("SelectionNamespaces"), var);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    VariantClear(&var);
+
+    memset(&var, 0, sizeof(var));
+    hr = IXMLDOMDocument2_getProperty(doc2, _bstr_("SelectionNamespaces"), &var);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(V_BSTR(&var), L""), "Unexpected value %s.\n", debugstr_w(V_BSTR(&var)));
+    VariantClear(&var);
+
     IXMLDOMDocument2_Release( doc2 );
     IXMLDOMDocument_Release( doc );
     free_bstrs();
@@ -4816,7 +5004,7 @@ static inline void _check_ws_ignored(int line, const char *ver, IXMLDOMDocument2
 
     helper_ole_check_ver(IXMLDOMNode_get_childNodes(node1, &list));
     helper_expect_list_and_release(list,
-            "[4]1.E1.E5.E1.E2.D1 T2.E1.E5.E1.E2.D1 E3.E1.E5.E1.E2.D1 "
+            "CD1.E1.E5.E1.E2.D1 T2.E1.E5.E1.E2.D1 E3.E1.E5.E1.E2.D1 "
             "E4.E1.E5.E1.E2.D1 E5.E1.E5.E1.E2.D1 E6.E1.E5.E1.E2.D1");
     helper_ole_check_ver(IXMLDOMNode_get_text(node1, &bstr));
     if (str)
@@ -4854,7 +5042,7 @@ static inline void _check_ws_preserved(int line, const char *ver, IXMLDOMDocumen
 
     helper_ole_check_ver(IXMLDOMNode_get_childNodes(node1, &list));
     helper_expect_list_and_release(list,
-            "T1.E2.E10.E2.E2.D1 [4]2.E2.E10.E2.E2.D1 T3.E2.E10.E2.E2.D1 "
+            "T1.E2.E10.E2.E2.D1 CD2.E2.E10.E2.E2.D1 T3.E2.E10.E2.E2.D1 "
             "E4.E2.E10.E2.E2.D1 T5.E2.E10.E2.E2.D1 E6.E2.E10.E2.E2.D1 "
             "E7.E2.E10.E2.E2.D1 E8.E2.E10.E2.E2.D1 T9.E2.E10.E2.E2.D1");
     helper_ole_check_ver(IXMLDOMNode_get_text(node1, &bstr));
@@ -5015,6 +5203,7 @@ static void test_whitespace(void)
     hr = IXMLDOMNode_get_text(node, &text);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     ok(!wcscmp(text, L"  "), "Unexpected text %s.\n", debugstr_w(text));
+    SysFreeString(text);
     {
         IXMLDOMNodeList *list;
 
@@ -5032,7 +5221,6 @@ static void test_whitespace(void)
         IXMLDOMNodeList_Release(list);
     }
     IXMLDOMNode_Release(node);
-    SysFreeString(text);
 
     hr = IXMLDOMNodeList_nextNode(list, &node);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
@@ -5274,21 +5462,27 @@ static const selection_ns_t selection_ns_data[] = {
     { NULL }
 };
 
-typedef struct {
+struct query_test
+{
     const char *query;
     const char *list;
-} xpath_test_t;
+    bool todo_result;
+    bool todo_evaluates;
+};
 
-static const xpath_test_t xpath_test[] = {
+static const struct query_test xpath_test[] =
+{
     { "*/a", "E1.E1.E2.D1 E1.E2.E2.D1 E1.E4.E2.D1" },
     { "*/b", "E2.E1.E2.D1 E2.E2.E2.D1 E2.E4.E2.D1" },
     { "*/c", "E3.E1.E2.D1 E3.E2.E2.D1" },
     { "*/d", "E4.E1.E2.D1 E4.E2.E2.D1 E4.E4.E2.D1" },
     { "//a", "E1.E1.E2.D1 E1.E2.E2.D1 E1.E4.E2.D1" },
+    { "//elem[translate(a, \"A\", \"a\") = \"a1 field\"]", "E1.E2.D1" },
     { "//b", "E2.E1.E2.D1 E2.E2.E2.D1 E2.E4.E2.D1" },
     { "//c", "E3.E1.E2.D1 E3.E2.E2.D1" },
     { "//d", "E4.E1.E2.D1 E4.E2.E2.D1 E4.E4.E2.D1" },
     { "//c[@type]", "E3.E2.E2.D1" },
+    { "(//c[@type] | //c)", "E3.E1.E2.D1 E3.E2.E2.D1" },
     { "//c[@type]/ancestor::node()[1]", "E2.E2.D1" },
     { "//c[@type]/ancestor-or-self::node()[1]", "E3.E2.E2.D1" },
     { "//c[@type]/attribute::node()[1]", "A'type'.E3.E2.E2.D1" },
@@ -5311,13 +5505,102 @@ static const xpath_test_t xpath_test[] = {
     { "ancestor-or-self::node()[1]", "E2.D1" },
     { "((//a)[1])[last()]", "E1.E1.E2.D1" },
     { "//elem[@*]", "E2.E2.D1" },
+    { "//elem[a > 'a3 field']", "" },
+    { "//elem", "E1.E2.D1 E2.E2.D1 E4.E2.D1" },
+    { "//elem[1]//text()", "T1.E1.E1.E2.D1 T1.E2.E1.E2.D1 T1.E3.E1.E2.D1 T1.E4.E1.E2.D1 "
+            "CD1.E1.E5.E1.E2.D1 T2.E1.E5.E1.E2.D1 T1.E3.E1.E5.E1.E2.D1 T1.E4.E1.E5.E1.E2.D1 "
+            "T1.E5.E1.E5.E1.E2.D1 T1.E2.E5.E1.E2.D1 T1.E2.E2.E5.E1.E2.D1 T3.E2.E5.E1.E2.D1 "
+            "T1.E4.E2.E5.E1.E2.D1 T5.E2.E5.E1.E2.D1 T7.E2.E5.E1.E2.D1" },
+    { "node()", "E1.E2.D1 E2.E2.D1 E3.E2.D1 E4.E2.D1" },
     { NULL }
 };
 
+#define test_query_result(test, list, status) test_query_result_(test, list, status, __LINE__)
+static void test_query_result_(const struct query_test *test, IXMLDOMNodeList *list, HRESULT status, int line)
+{
+    HRESULT hr = test->list ? S_OK : E_FAIL;
+
+    todo_wine_if(test->todo_evaluates)
+    ok_(__FILE__, line)(hr == status, "Unexpected status %#lx, expected %#lx.\n", status, hr);
+
+    if (hr == status && status == S_OK)
+    {
+        char *str = list_to_string(list);
+        todo_wine_if(test->todo_result)
+        ok_(__FILE__, line)(!strcmp(str, test->list), "Unexpected node list %s, expected %s\n",
+                *str ? str : "(empty)", test->list);
+    }
+}
+
 static void test_XPath(void)
 {
+    static const char node_value_cmp[] =
+        "<?xml version='1.0' encoding='utf-8'?>"
+        "<root>"
+        "    <elem min=\"-1\" max=\"100\" a=\"a\" />"
+        "    <elem min=\"10\" max=\"20\" a=\"b\" />"
+        "    <elem min=\"0\" max=\"0\" a=\"c\" />"
+        "    <elem min=\"-10\" max=\"-10\" />"
+        "</root>";
+
+    static const char pi[] =
+        "<?xml version='1.0' encoding='utf-8'?>"
+        "<root>"
+        "    <elem>"
+        "      <?pi ?>"
+        "    </elem>"
+        "    <elem>"
+        "      <?pi2 ?>"
+        "    </elem>"
+        "</root>";
+
+    static const char ns[] =
+        "<?xml version='1.0' encoding='utf-8'?>"
+        "<root xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">"
+        "    <elem>"
+        "       <inner xsi:type=\"foo\" />"
+        "    </elem>"
+        "    <elem>"
+        "       <inner xsi:type=\"bar\" />"
+        "    </elem>"
+        "</root>";
+
+    static const struct query_test node_value_cmp_test[] =
+    {
+        { "//elem[@min <= 0 and @max >= 0]", "E1.E2.D1 E3.E2.D1" },
+        { "//elem[0 >= @min and 10 <= @max]", "E1.E2.D1" },
+        { "//elem[@min <= 0.0 and @max >= 0.0]", "E1.E2.D1 E3.E2.D1" },
+        { "//elem[0.0 >= @min and 10.0 <= @max]", "E1.E2.D1" },
+        { "//elem[@min <= \"0\" and @max >= \"0\"]", "E1.E2.D1 E3.E2.D1" },
+        { "//elem[\"0\" >= @min and \"10\" <= @max]", "E1.E2.D1" },
+
+        /* String value could only be compared for equality */
+        { "//elem[@a <= \"c\"]", "" },
+        { "//elem[@a = \"c\"]", "E3.E2.D1" },
+        { "//elem[@a != 0]", "E1.E2.D1 E2.E2.D1 E3.E2.D1" },
+        { NULL },
+    };
+
+    static const struct query_test pi_test[] =
+    {
+        { "//elem/processing-instruction()", "P1.E1.E2.D1 P1.E2.E2.D1" },
+        { "//elem/processing-instruction('pi')", "P1.E1.E2.D1" },
+        { "//elem/processing-instruction(\"pi2\")", "P1.E2.E2.D1" },
+        { "//elem/processing-instruction(\'*\')", "" },
+        { NULL },
+    };
+
+    static const struct query_test ns_test[] =
+    {
+        { "//*[@xsi:type='foo']", "E1.E1.E2.D1" },
+        { "//*[@xsi:type='bar']", "E1.E2.E2.D1" },
+        { "//*[@xsi:type='foobar']", "" },
+        { "//*[@xsi:type]", "E1.E1.E2.D1 E1.E2.E2.D1" },
+        { NULL },
+    };
+
     const selection_ns_t *ptr = selection_ns_data;
-    const xpath_test_t *xptest = xpath_test;
+    const struct query_test *xptest;
     IXMLDOMNamedNodeMap *map;
     VARIANT var;
     VARIANT_BOOL b;
@@ -5337,13 +5620,43 @@ static void test_XPath(void)
     if (!is_clsid_supported(&CLSID_DOMDocument2, &IID_IXMLDOMDocument2)) return;
     doc = create_document(&IID_IXMLDOMDocument2);
 
-    hr = IXMLDOMDocument2_loadXML(doc, _bstr_(szExampleXML), &b);
-    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
-    ok(b == VARIANT_TRUE, "failed to load XML string\n");
-
     /* switch to XPath */
     hr = IXMLDOMDocument2_setProperty(doc, _bstr_("SelectionLanguage"), _variantbstr_("XPath"));
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMDocument2_loadXML(doc, _bstr_(node_value_cmp), NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    for (xptest = node_value_cmp_test; xptest->query; xptest++)
+    {
+        winetest_push_context("Test %s", xptest->query);
+
+        hr = IXMLDOMDocument2_selectNodes(doc, _bstr_(xptest->query), &list);
+        test_query_result(xptest, list, hr);
+        if (list)
+            IXMLDOMNodeList_Release(list);
+
+        winetest_pop_context();
+    }
+
+    hr = IXMLDOMDocument2_loadXML(doc, _bstr_(pi), NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    for (xptest = pi_test; xptest->query; xptest++)
+    {
+        winetest_push_context("Test %s", xptest->query);
+
+        hr = IXMLDOMDocument2_selectNodes(doc, _bstr_(xptest->query), &list);
+        test_query_result(xptest, list, hr);
+        if (list)
+            IXMLDOMNodeList_Release(list);
+
+        winetest_pop_context();
+    }
+
+    hr = IXMLDOMDocument2_loadXML(doc, _bstr_(szExampleXML), &b);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(b == VARIANT_TRUE, "failed to load XML string\n");
 
     /* some simple queries*/
     EXPECT_REF(doc, 1);
@@ -5363,27 +5676,18 @@ static void test_XPath(void)
     expect_list_and_release(list, "E2.D1");
 
     /* perform xpath tests */
-    for ( ; xptest->query ; xptest++ )
+    for (xptest = xpath_test; xptest->query ; xptest++)
     {
-        char *str;
+        winetest_push_context("Test %s", xptest->query);
 
         hr = IXMLDOMNode_selectNodes(rootNode, _bstr_(xptest->query), &list);
-        ok(hr == S_OK, "query evaluation failed for query=%s\n", xptest->query);
-
-        if (hr != S_OK)
-            continue;
-
-        str = list_to_string(list);
-
-        ok(!strcmp(str, xptest->list), "query=%s, invalid node list: \"%s\", expected \"%s\"\n",
-            xptest->query, str, xptest->list);
-
+        test_query_result(xptest, list, hr);
         if (list)
             IXMLDOMNodeList_Release(list);
+
+        winetest_pop_context();
     }
 
-if (!winetest_platform_is_wine)
-{
     /* namespace:: axis test is disabled until namespace definitions
        are supported as attribute nodes, currently it's another node type.
 
@@ -5446,7 +5750,6 @@ if (!winetest_platform_is_wine)
     IXMLDOMNode_Release(node);
 
     IXMLDOMNodeList_Release(list);
-}
 
     hr = IXMLDOMDocument2_selectNodes(doc, _bstr_("root//c"), &list);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
@@ -5719,6 +6022,24 @@ if (!winetest_platform_is_wine)
         free_bstrs();
     }
 
+    doc = create_document(&IID_IXMLDOMDocument2);
+
+    hr = IXMLDOMDocument2_loadXML(doc, _bstr_(ns), NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    for (xptest = ns_test; xptest->query; xptest++)
+    {
+        winetest_push_context("Test %s", xptest->query);
+
+        hr = IXMLDOMDocument2_selectNodes(doc, _bstr_(xptest->query), &list);
+        test_query_result(xptest, list, hr);
+        if (list)
+            IXMLDOMNodeList_Release(list);
+
+        winetest_pop_context();
+    }
+    IXMLDOMDocument2_Release(doc);
+
     free_bstrs();
 }
 
@@ -5989,7 +6310,31 @@ static void test_cloneNode(void )
     SysFreeString(str);
     IXMLDOMNode_Release(node);
     IXMLDOMComment_Release(comment);
+    IXMLDOMDocument2_Release(doc);
 
+    /* test with namespaces */
+    doc = create_document(&IID_IXMLDOMDocument2);
+
+    b = VARIANT_FALSE;
+    hr = IXMLDOMDocument2_loadXML(doc, _bstr_( "<root xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"/>"), &b);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(b == VARIANT_TRUE, "Unexpected value %d.\n", b);
+
+    hr = IXMLDOMDocument2_get_documentElement(doc, &element);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    node = NULL;
+    hr = IXMLDOMElement_cloneNode(element, VARIANT_FALSE, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    str = NULL;
+    hr = IXMLDOMNode_get_xml(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"<root xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"/>"), "Unexpected str %s.\n", debugstr_w(str));
+
+    SysFreeString(str);
+    IXMLDOMNode_Release(node);
+    IXMLDOMElement_Release(element);
     IXMLDOMDocument2_Release(doc);
     free_bstrs();
 }
@@ -6432,8 +6777,12 @@ static void test_save(void)
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
 
     V_VT(&dest) = VT_UNKNOWN;
-    V_UNKNOWN(&dest) = (IUnknown*)doc2;
+    V_UNKNOWN(&dest) = NULL;
 
+    hr = IXMLDOMDocument_save(doc, dest);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+
+    V_UNKNOWN(&dest) = (IUnknown*)doc2;
     hr = IXMLDOMDocument_save(doc, dest);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
 
@@ -6514,6 +6863,24 @@ static void test_save(void)
     GlobalUnlock(global);
     IStream_Release(stream);
 
+    /* Using UTF-16 adds a BOM */
+    hr = IXMLDOMDocument_loadXML(doc, _bstr_("<?xml version=\"1.0\" encoding=\"utf-16\"?><a/>"), &b);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = CreateStreamOnHGlobal(NULL, TRUE, &stream);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    V_VT(&dest) = VT_UNKNOWN;
+    V_UNKNOWN(&dest) = (IUnknown *)stream;
+    hr = IXMLDOMDocument_save(doc, dest);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = GetHGlobalFromStream(stream, &global);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ptr = GlobalLock(global);
+    ok(!memcmp(ptr, "\xff\xfe<\x00", 4), "Unexpected content %s.\n", debugstr_an(ptr, 4));
+    GlobalUnlock(global);
+    IStream_Release(stream);
+
     /* loaded data without xml declaration */
     hr = IXMLDOMDocument_loadXML(doc, _bstr_("<a/>"), &b);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
@@ -6528,7 +6895,7 @@ static void test_save(void)
     hr = GetHGlobalFromStream(stream, &global);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     ptr = GlobalLock(global);
-    ok(ptr[0] == '<' && ptr[1] != '?', "got wrong start tag %c%c\n", ptr[0], ptr[1]);
+    ok(!memcmp(ptr, "<a", 2), "Unexpected content %s.\n", debugstr_an((char *)ptr, 4));
     GlobalUnlock(global);
     IStream_Release(stream);
 
@@ -7326,28 +7693,38 @@ static void test_default_properties(void)
     }
 }
 
-typedef struct {
-    const char *query;
-    const char *list;
-    BOOL todo;
-} xslpattern_test_t;
-
-static const xslpattern_test_t xslpattern_test[] = {
+static const struct query_test xslpattern_test[] =
+{
+    { "root//elem[$not$ 0]", "E1.E2.D1 E2.E2.D1 E3.E2.D1 E4.E2.D1", false, true },
+    { "root//elem[$any$ 0]", "E1.E2.D1" },
+    { "root//elem[$all$ 0]", "E1.E2.D1" },
+    { "root//elem[$all$ 1]", "E2.E2.D1" },
+    { "root//(elem)[0]", "E1.E2.D1", false, true},
     { "root//elem[0]", "E1.E2.D1" },
+    { "root//elem[0.0]", "E1.E2.D1" },
     { "root//elem[index()=1]", "E2.E2.D1" },
     { "root//elem[index() $eq$ 1]", "E2.E2.D1" },
     { "root//elem[end()]", "E4.E2.D1" },
+    { "root//elem[$any$ end()]", "E4.E2.D1" },
+    { "root//elem[$not$ $any$ end()]", "E1.E2.D1 E2.E2.D1 E3.E2.D1" },
+    { "root//elem[not($any$ end())]", "E1.E2.D1 E2.E2.D1 E3.E2.D1" },
     { "root//elem[$not$ end()]", "E1.E2.D1 E2.E2.D1 E3.E2.D1" },
+    { "root//elem[not\t ( end())]", "E1.E2.D1 E2.E2.D1 E3.E2.D1" },
     { "root//elem[index() != 0]", "E2.E2.D1 E3.E2.D1 E4.E2.D1" },
+    { "root//elem[$any$ (index() != 0)]", "E2.E2.D1 E3.E2.D1 E4.E2.D1" },
     { "root//elem[index() $ne$ 0]", "E2.E2.D1 E3.E2.D1 E4.E2.D1" },
+    { "root//elem[index() $ine$ 0]", "E2.E2.D1 E3.E2.D1 E4.E2.D1" },
     { "root//elem[index() < 2]", "E1.E2.D1 E2.E2.D1" },
     { "root//elem[index() $lt$ 2]", "E1.E2.D1 E2.E2.D1" },
+    { "root//elem[index() $ilt$ 2]", "E1.E2.D1 E2.E2.D1" },
     { "root//elem[index() <= 1]", "E1.E2.D1 E2.E2.D1" },
     { "root//elem[index() $le$ 1]", "E1.E2.D1 E2.E2.D1" },
     { "root//elem[index() > 1]", "E3.E2.D1 E4.E2.D1" },
     { "root//elem[index() $gt$ 1]", "E3.E2.D1 E4.E2.D1" },
+    { "root//elem[index() $igt$ 1]", "E3.E2.D1 E4.E2.D1" },
     { "root//elem[index() >= 2]", "E3.E2.D1 E4.E2.D1" },
     { "root//elem[index() $ge$ 2]", "E3.E2.D1 E4.E2.D1" },
+    { "root//elem[index() $ige$ 2]", "E3.E2.D1 E4.E2.D1" },
     { "root//elem[a $ieq$ 'a2 field']", "E2.E2.D1" },
     { "root//elem[a $ine$ 'a2 field']", "E1.E2.D1 E3.E2.D1 E4.E2.D1" },
     { "root//elem[a $ilt$ 'a3 field']", "E1.E2.D1 E2.E2.D1" },
@@ -7355,6 +7732,7 @@ static const xslpattern_test_t xslpattern_test[] = {
     { "root//elem[a $igt$ 'a2 field']", "E3.E2.D1 E4.E2.D1" },
     { "root//elem[a $ige$ 'a3 field']", "E3.E2.D1 E4.E2.D1" },
     { "root//elem[$any$ *='B2 field']", "E2.E2.D1" },
+    { "root//elem[$not$ $any$ *='B2 field']", "E1.E2.D1 E3.E2.D1 E4.E2.D1" },
     { "root//elem[$all$ *!='B2 field']", "E1.E2.D1 E3.E2.D1 E4.E2.D1" },
     { "root//elem[index()=0 or end()]", "E1.E2.D1 E4.E2.D1" },
     { "root//elem[index()=0 $or$ end()]", "E1.E2.D1 E4.E2.D1" },
@@ -7363,6 +7741,7 @@ static const xslpattern_test_t xslpattern_test[] = {
     { "root//elem[index()>0 $and$ $not$ end()]", "E2.E2.D1 E3.E2.D1" },
     { "root//elem[index()>0 && $not$ end()]", "E2.E2.D1 E3.E2.D1" },
     { "root/elem[0]", "E1.E2.D1" },
+    { "(root/elem[0] | root/elem[1])", "E1.E2.D1 E2.E2.D1" },
     { "root/elem[index()=1]", "E2.E2.D1" },
     { "root/elem[index() $eq$ 1]", "E2.E2.D1" },
     { "root/elem[end()]", "E4.E2.D1" },
@@ -7376,7 +7755,10 @@ static const xslpattern_test_t xslpattern_test[] = {
     { "root/elem[index() > 1]", "E3.E2.D1 E4.E2.D1" },
     { "root/elem[index() $gt$ 1]", "E3.E2.D1 E4.E2.D1" },
     { "root/elem[index() >= 2]", "E3.E2.D1 E4.E2.D1" },
+    { "root/elem[(index() >= 2) = 1]", "", true },
     { "root/elem[index() $ge$ 2]", "E3.E2.D1 E4.E2.D1" },
+    { "root/elem[a < 'a3 field']", "E1.E2.D1 E2.E2.D1", true },
+    { "root/elem[a > 'a3 field']", "E3.E2.D1 E4.E2.D1", true },
     { "root/elem[a $ieq$ 'a2 field']", "E2.E2.D1" },
     { "root/elem[a $ine$ 'a2 field']", "E1.E2.D1 E3.E2.D1 E4.E2.D1" },
     { "root/elem[a $ilt$ 'a3 field']", "E1.E2.D1 E2.E2.D1" },
@@ -7390,50 +7772,96 @@ static const xslpattern_test_t xslpattern_test[] = {
     { "root/elem[index()=0 || end()]", "E1.E2.D1 E4.E2.D1" },
     { "root/elem[index()>0 and $not$ end()]", "E2.E2.D1 E3.E2.D1" },
     { "root/elem[index()>0 $and$ $not$ end()]", "E2.E2.D1 E3.E2.D1" },
+    { "root/elem[index()>0 $and$ not (end())]", "E2.E2.D1 E3.E2.D1" },
     { "root/elem[index()>0 && $not$ end()]", "E2.E2.D1 E3.E2.D1" },
     { "root/elem[d]", "E1.E2.D1 E2.E2.D1 E4.E2.D1" },
-    { "root/elem[@*]", "E2.E2.D1 E3.E2.D1", TRUE },
+    { "root/elem[$any$ d]", "E1.E2.D1 E2.E2.D1 E4.E2.D1" },
+    { "root/elem/element('foo:c')", "E3.E4.E2.D1" },
+    { "root/elem[d!value() = 'D1 field']", "E1.E2.D1", false, true },
+    { "root/elem[d ! value ( ) = 'D1 field']", "E1.E2.D1", false, true },
+    { "root/elem[@*]", "E2.E2.D1 E3.E2.D1", true },
+    { "root/elem[(@*)]", "E2.E2.D1 E3.E2.D1", true },
+    { "root/elem[@ *]", "E2.E2.D1 E3.E2.D1", true },
+    { "root//c[@type]", "E3.E2.E2.D1" },
+    { "root//c[(@type)]", "E3.E2.E2.D1" },
+
+    { "//@foo:*", "A'foo:b'.E2.D1", true },
+    { "//@xmlns:*", "A'xmlns:foo'.E2.D1 A'xmlns:foo'.E5.E1.E2.D1 "
+            "A'xmlns:bar'.E5.E1.E2.D1 A'xmlns'.E1.E5.E1.E2.D1 "
+            "A'xmlns'.E2.E5.E1.E2.D1 A'xmlns'.E3.E2.D1", true },
+
+    /* No unary '-' in expression, but allowed for literals. */
+    { "root/elem[-nodeType()]", NULL },
+    { "root/elem[-1]", "", false, true },
+
+    { "root/(elem)[d]", "E1.E2.D1 E2.E2.D1 E4.E2.D1", false, true },
+
+    /* Predicate at different levels requiring index fixup vs XPath */
+    { "root//elem[0][0]", "E1.E2.D1" },
+
+    /* Failing queries */
+    { "$any$", NULL },
+
     { NULL }
 };
 
-static const xslpattern_test_t xslpattern_test_no_ns[] = {
+static const struct query_test xslpattern_test_no_ns[] =
+{
     /* prefixes don't need to be registered, you may use them as they are in the doc */
     { "//bar:x", "E6.E1.E5.E1.E2.D1 E6.E2.E5.E1.E2.D1" },
+    { "//bar:*", "E6.E1.E5.E1.E2.D1 E6.E2.E5.E1.E2.D1", true },
     /* prefixes must be explicitly specified in the name */
     { "//foo:elem", "" },
     { "//foo:c", "E3.E4.E2.D1" },
+    { "//node()[nodeName()='foo:c']", "E3.E4.E2.D1" },
+    { "//node()[nodeName()='c']", "E3.E1.E2.D1 E3.E2.E2.D1 E3.E3.E2.D1" },
     { NULL }
 };
 
-static const xslpattern_test_t xslpattern_test_func[] = {
+static const struct query_test xslpattern_test_func[] =
+{
     { "attribute()", "" },
     { "attribute('depth')", "" },
     { "root/attribute('depth')", "A'depth'.E3.D1" },
+    { "root/attribute('depth')", "A'depth'.E3.D1" },
     { "//x/attribute()", "A'id'.E3.E3.D1 A'depth'.E3.E3.D1" },
+    { "//x/attribute('*')", "A'id'.E3.E3.D1 A'depth'.E3.E3.D1" },
     { "//x//attribute(id)", NULL },
     { "//x//attribute('id')", "A'id'.E3.E3.D1 A'id'.E4.E3.E3.D1 A'id'.E5.E3.E3.D1 A'id'.E6.E3.E3.D1" },
     { "comment()", "C2.D1" },
-    { "//comment()", "C2.D1 C1.E3.D1 C2.E3.E3.D1 C2.E4.E3.D1" },
+    { "//comment()", "C2.D1 C1.E3.D1 C2.E3.E3.D1 C2.E5.E3.D1" },
     { "element()", "E3.D1" },
-    { "root/y/element()", "E4.E4.E3.D1 E5.E4.E3.D1 E6.E4.E3.D1" },
+    { "root/y/element()", "E4.E5.E3.D1 E5.E5.E3.D1 E6.E5.E3.D1" },
+    { "root/y/element('*')", "E4.E5.E3.D1 E5.E5.E3.D1 E6.E5.E3.D1" },
+    { "root/(y)/element()", "E4.E5.E3.D1 E5.E5.E3.D1 E6.E5.E3.D1", false, true },
     { "//element(a)", NULL },
-    { "//element('a')", "E4.E3.E3.D1 E4.E4.E3.D1" },
+    { "//element('a')", "E4.E3.E3.D1 E4.E5.E3.D1" },
+    { "//element('*')", "E3.D1 E3.E3.D1 E4.E3.E3.D1 E5.E3.E3.D1 E6.E3.E3.D1 E5.E3.D1 E4.E5.E3.D1 E5.E5.E3.D1 E6.E5.E3.D1" },
     { "node()", "P1.D1 C2.D1 E3.D1" },
     { "//x/node()", "P1.E3.E3.D1 C2.E3.E3.D1 T3.E3.E3.D1 E4.E3.E3.D1 E5.E3.E3.D1 E6.E3.E3.D1" },
     { "//x/node()[nodeType()=1]", "E4.E3.E3.D1 E5.E3.E3.D1 E6.E3.E3.D1" },
     { "//x/node()[nodeType()=3]", "T3.E3.E3.D1" },
     { "//x/node()[nodeType()=7]", "P1.E3.E3.D1" },
     { "//x/node()[nodeType()=8]", "C2.E3.E3.D1" },
+    { "//x/node()[nodeType()='8']", "C2.E3.E3.D1" },
+    { "//x/node()[nodeType()='8.0']", "C2.E3.E3.D1" },
+    { "//x/node()[nodeType()='8.1']", "" },
+    { "//x/node()[nodeName()='a']", "E4.E3.E3.D1" },
     { "pi()", "P1.D1" },
-    { "//y/pi()", "P1.E4.E3.D1" },
-    { "root/textnode()", "T2.E3.D1" },
-    { "root/element()/textnode()", "T3.E3.E3.D1 T3.E4.E3.D1" },
+    { "pi('*')", "P1.D1" },
+    { "pi('xml')", "P1.D1" },
+    { "pi( \"xml\" )", "P1.D1" },
+    { "//y/pi()", "P1.E5.E3.D1" },
+    { "root/textnode()", "T2.E3.D1 CD4.E3.D1 CD6.E3.D1" },
+    { "root/text()", "T2.E3.D1 CD4.E3.D1 CD6.E3.D1" },
+    { "root/cdata()", "CD4.E3.D1 CD6.E3.D1" },
+    { "root/element()/textnode()", "T3.E3.E3.D1 T3.E5.E3.D1" },
     { NULL }
 };
 
 static void test_XSLPattern(void)
 {
-    const xslpattern_test_t *ptr = xslpattern_test;
+    const struct query_test *ptr = xslpattern_test;
     IXMLDOMDocument2 *doc;
     IXMLDOMNodeList *list;
     VARIANT_BOOL b;
@@ -7462,27 +7890,17 @@ static void test_XSLPattern(void)
     ok(len == 3, "expected 3 entries in list, got %ld\n", len);
     IXMLDOMNodeList_Release(list);
 
-    while (ptr->query)
+    for (; ptr->query; ptr++)
     {
+        winetest_push_context("Test %s", ptr->query);
+
         list = NULL;
         hr = IXMLDOMDocument2_selectNodes(doc, _bstr_(ptr->query), &list);
-        ok(hr == S_OK, "query=%s, failed with %#lx\n", ptr->query, hr);
-        len = 0;
-        hr = IXMLDOMNodeList_get_length(list, &len);
-        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
-        ok(len != 0, "query=%s, empty list\n", ptr->query);
-        if (len) {
-            if (ptr->todo) {
-                char *str = list_to_string(list);
-                todo_wine
-                ok(!strcmp(str, ptr->list), "Invalid node list: %s, expected %s\n", str, ptr->list);
-                IXMLDOMNodeList_Release(list);
-            }
-            else
-                expect_list_and_release(list, ptr->list);
-        }
+        test_query_result(ptr, list, hr);
+        if (list)
+            IXMLDOMNodeList_Release(list);
 
-        ptr++;
+        winetest_pop_context();
     }
 
     /* namespace handling */
@@ -7491,30 +7909,17 @@ static void test_XSLPattern(void)
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
 
     ptr = xslpattern_test_no_ns;
-    while (ptr->query)
+    for (; ptr->query; ptr++)
     {
+        winetest_push_context("Test %s", ptr->query);
+
         list = NULL;
         hr = IXMLDOMDocument2_selectNodes(doc, _bstr_(ptr->query), &list);
-        ok(hr == S_OK, "query=%s, failed with %#lx.\n", ptr->query, hr);
+        test_query_result(ptr, list, hr);
+        if (list)
+            IXMLDOMNodeList_Release(list);
 
-        if (*ptr->list)
-        {
-            len = 0;
-            hr = IXMLDOMNodeList_get_length(list, &len);
-            ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
-            ok(len != 0, "query=%s, empty list\n", ptr->query);
-        }
-        else
-        {
-            len = 1;
-            hr = IXMLDOMNodeList_get_length(list, &len);
-            ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
-            ok(len == 0, "query=%s, empty list\n", ptr->query);
-        }
-        if (len)
-            expect_list_and_release(list, ptr->list);
-
-        ptr++;
+        winetest_pop_context();
     }
 
     /* explicitly register prefix foo */
@@ -7556,27 +7961,17 @@ static void test_XSLPattern(void)
     ptr = xslpattern_test_func;
     while (ptr->query)
     {
+        winetest_push_context("Test %s", ptr->query);
+
         list = NULL;
         hr = IXMLDOMDocument2_selectNodes(doc, _bstr_(ptr->query), &list);
-        if (ptr->list)
-        {
-            ok(hr == S_OK, "query=%s, failed with %#lx.\n", ptr->query, hr);
-            len = 0;
-            hr = IXMLDOMNodeList_get_length(list, &len);
-            ok(hr == S_OK, "Failed to get list length, hr %#lx.\n", hr);
-            if (*ptr->list)
-            {
-                ok(len != 0, "query=%s, empty list\n", ptr->query);
-                if (len)
-                    expect_list_and_release(list, ptr->list);
-            }
-            else
-                ok(len == 0, "query=%s, filled list\n", ptr->query);
-        }
-        else
-            ok(hr == E_FAIL, "query=%s, failed with %#lx.\n", ptr->query, hr);
+        test_query_result(ptr, list, hr);
+        if (list)
+            IXMLDOMNodeList_Release(list);
 
         ptr++;
+
+        winetest_pop_context();
     }
 
     IXMLDOMDocument2_Release(doc);
@@ -8753,7 +9148,6 @@ static void test_selectSingleNode(void)
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     hr = IXMLDOMNode_get_nodeType(node, &type);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
-    todo_wine
     ok(type == NODE_ELEMENT, "Unexpected node %d.\n", type);
     IXMLDOMNode_Release(node);
 
@@ -8769,7 +9163,6 @@ static void test_selectSingleNode(void)
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     hr = IXMLDOMNode_get_nodeType(node, &type);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
-    todo_wine
     ok(type == NODE_ATTRIBUTE, "Unexpected node %d.\n", type);
     IXMLDOMNode_Release(node);
     hr = IXMLDOMAttribute_selectSingleNode(attr, _bstr_(".."), &node);
@@ -9224,8 +9617,8 @@ static void test_get_xml(void)
 {
     static const char xml2A[] = "<?xml version=\"1.0\"?>\n<Root>\n\t<Sub val=\"A\" />\n</Root>";
     IXMLDOMProcessingInstruction *pi;
-    IXMLDOMNode *first;
-    IXMLDOMElement *elem = NULL;
+    IXMLDOMElement *elem, *elem1;
+    IXMLDOMNode *first, *node;
     IXMLDOMAttribute *attr;
     IXMLDOMDocument *doc;
     VARIANT_BOOL b;
@@ -9384,9 +9777,49 @@ static void test_get_xml(void)
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     hr = IXMLDOMElement_get_xml(elem, &xml);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
-    todo_wine
     ok(!wcscmp(xml, L"<a></a>"), "Unexpected text %s.\n", debugstr_w(xml));
     SysFreeString(xml);
+
+    hr = IXMLDOMElement_cloneNode(elem, VARIANT_FALSE, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_xml(node, &xml);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(xml, L"<a></a>"), "Unexpected text %s.\n", debugstr_w(xml));
+    SysFreeString(xml);
+    IXMLDOMNode_Release(node);
+
+    hr = IXMLDOMElement_cloneNode(elem, VARIANT_TRUE, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_xml(node, &xml);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(xml, L"<a></a>"), "Unexpected text %s.\n", debugstr_w(xml));
+    SysFreeString(xml);
+    IXMLDOMNode_Release(node);
+
+    /* Add and remove a subtree, checking for produced output. */
+    hr = IXMLDOMDocument_createElement(doc, _bstr_("b"), &elem1);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMElement_get_xml(elem1, &xml);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(xml, L"<b/>"), "Unexpected text %s.\n", debugstr_w(xml));
+    SysFreeString(xml);
+
+    hr = IXMLDOMElement_appendChild(elem, (IXMLDOMNode *)elem1, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMElement_get_xml(elem, &xml);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(xml, L"<a><b/></a>"), "Unexpected text %s.\n", debugstr_w(xml));
+    SysFreeString(xml);
+
+    hr = IXMLDOMElement_removeChild(elem, (IXMLDOMNode *)elem1, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMElement_get_xml(elem, &xml);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(xml, L"<a></a>"), "Unexpected text %s.\n", debugstr_w(xml));
+    SysFreeString(xml);
+
+    IXMLDOMElement_Release(elem1);
+
     IXMLDOMElement_Release(elem);
 
     hr = IXMLDOMDocument_loadXML(doc, _bstr_("<a/>"), &b);
@@ -9398,6 +9831,23 @@ static void test_get_xml(void)
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     ok(!wcscmp(xml, L"<a/>"), "Unexpected text %s.\n", debugstr_w(xml));
     SysFreeString(xml);
+
+    hr = IXMLDOMElement_cloneNode(elem, VARIANT_FALSE, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_xml(node, &xml);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(xml, L"<a/>"), "Unexpected text %s.\n", debugstr_w(xml));
+    SysFreeString(xml);
+    IXMLDOMNode_Release(node);
+
+    hr = IXMLDOMElement_cloneNode(elem, VARIANT_TRUE, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_xml(node, &xml);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(xml, L"<a/>"), "Unexpected text %s.\n", debugstr_w(xml));
+    SysFreeString(xml);
+    IXMLDOMNode_Release(node);
+
     IXMLDOMElement_Release(elem);
 
     IXMLDOMDocument_Release(doc);
@@ -9408,8 +9858,9 @@ static void test_get_xml(void)
 static void test_xsltemplate(void)
 {
     IXMLDOMDocument *doc, *doc2, *doc3;
-    IXSLTemplate *template;
+    IXSLTemplate *template, *template2;
     IXSLProcessor *processor;
+    IXMLDOMNode *node;
     IStream *stream;
     VARIANT_BOOL b;
     HRESULT hr;
@@ -9423,10 +9874,19 @@ static void test_xsltemplate(void)
     check_interface(template, &IID_IXSLTemplate, TRUE);
     check_interface(template, &IID_IDispatch, TRUE);
     check_interface(template, &IID_IDispatchEx, TRUE);
+    check_interface(template, &IID_IProvideClassInfo, FALSE);
 
     /* works as reset */
     hr = IXSLTemplate_putref_stylesheet(template, NULL);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXSLTemplate_get_stylesheet(template, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+
+    node = (void *)1;
+    hr = IXSLTemplate_get_stylesheet(template, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!node, "Unexpected node %p.\n", node);
 
     doc = create_document(&IID_IXMLDOMDocument);
 
@@ -9472,6 +9932,10 @@ static void test_xsltemplate(void)
     ref2 = IXMLDOMDocument_AddRef(doc);
     IXMLDOMDocument_Release(doc);
     ok(ref2 > ref1, "got %ld\n", ref2);
+    hr = IXSLTemplate_get_stylesheet(template, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(node == (IXMLDOMNode *)doc, "Unexpected node %p.\n", node);
+    IXMLDOMNode_Release(node);
 
     /* processor */
     hr = IXSLTemplate_createProcessor(template, NULL);
@@ -9481,6 +9945,13 @@ static void test_xsltemplate(void)
     hr = IXSLTemplate_createProcessor(template, &processor);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     EXPECT_REF(template, 2);
+
+    hr = IXSLProcessor_get_ownerTemplate(processor, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    hr = IXSLProcessor_get_ownerTemplate(processor, &template2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(template == template2, "Unexpected template %p.\n", template2);
+    IXSLTemplate_Release(template2);
 
     /* input no set yet */
     V_VT(&v) = VT_BSTR;
@@ -9519,7 +9990,7 @@ todo_wine {
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
 
     /* it seems processor grabs 2 references */
-    todo_wine EXPECT_REF(stream, 3);
+    EXPECT_REF(stream, 3);
 
     V_VT(&v) = VT_EMPTY;
     hr = IXSLProcessor_get_output(processor, &v);
@@ -9527,7 +9998,7 @@ todo_wine {
     ok(V_VT(&v) == VT_UNKNOWN, "got type %d\n", V_VT(&v));
     ok(V_UNKNOWN(&v) == (IUnknown*)stream, "got %p\n", V_UNKNOWN(&v));
 
-    todo_wine EXPECT_REF(stream, 4);
+    EXPECT_REF(stream, 4);
     VariantClear(&v);
 
     hr = IXSLProcessor_transform(processor, NULL);
@@ -10025,6 +10496,33 @@ static void test_insertBefore(void)
 
     IXMLDOMElement_Release(elem1);
     IXMLDOMElement_Release(elem2);
+
+    /* Insert itself. */
+    hr = IXMLDOMDocument_createElement(doc, _bstr_("a"), &elem1);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    V_VT(&v) = VT_NULL;
+    hr = IXMLDOMElement_insertBefore(elem1, (IXMLDOMNode *)elem1, v, NULL);
+    ok(hr == E_FAIL, "Unexpected hr %#lx.\n", hr);
+    IXMLDOMElement_Release(elem1);
+
+    /* Insert your own parent node. */
+    hr = IXMLDOMDocument_createElement(doc, _bstr_("a"), &elem1);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_createElement(doc, _bstr_("b"), &elem2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_createElement(doc, _bstr_("c"), &elem3);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMElement_appendChild(elem1, (IXMLDOMNode *)elem2, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMElement_appendChild(elem2, (IXMLDOMNode *)elem3, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    V_VT(&v) = VT_NULL;
+    hr = IXMLDOMElement_insertBefore(elem3, (IXMLDOMNode *)elem1, v, NULL);
+    ok(hr == E_FAIL, "Unexpected hr %#lx.\n", hr);
+    IXMLDOMElement_Release(elem1);
+    IXMLDOMElement_Release(elem2);
+    IXMLDOMElement_Release(elem3);
+
     IXMLDOMDocument_Release(doc);
 }
 
@@ -10258,6 +10756,32 @@ static void test_appendChild(void)
     IXMLDOMElement_Release(elem3);
     IXMLDOMDocumentFragment_Release(fragment);
     IXMLDOMDocumentFragment_Release(fragment2);
+
+    /* Append itself. */
+    hr = IXMLDOMDocument_createElement(doc, _bstr_("a"), &elem);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMElement_appendChild(elem, (IXMLDOMNode *)elem, NULL);
+    ok(hr == E_FAIL, "Unexpected hr %#lx.\n", hr);
+    IXMLDOMElement_Release(elem);
+
+    /* Append your own parent: a -> b -> c, append 'a' as a child of 'c'. */
+    hr = IXMLDOMDocument_createElement(doc, _bstr_("a"), &elem);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_createElement(doc, _bstr_("b"), &elem2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_createElement(doc, _bstr_("c"), &elem3);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMElement_appendChild(elem, (IXMLDOMNode *)elem2, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMElement_appendChild(elem2, (IXMLDOMNode *)elem3, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMElement_appendChild(elem3, (IXMLDOMNode *)elem, NULL);
+    ok(hr == E_FAIL, "Unexpected hr %#lx.\n", hr);
+
+    IXMLDOMElement_Release(elem);
+    IXMLDOMElement_Release(elem2);
+    IXMLDOMElement_Release(elem3);
 
     IXMLDOMDocument_Release(doc);
     free_bstrs();
@@ -11205,6 +11729,21 @@ static void write_to_file(const char *name, const char *data)
     CloseHandle(hfile);
 }
 
+static void write_to_file_w(const char *name, const WCHAR *data)
+{
+    DWORD written;
+    HANDLE hfile;
+    BOOL ret;
+
+    hfile = CreateFileA(name, GENERIC_WRITE|GENERIC_READ, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL );
+    ok(hfile != INVALID_HANDLE_VALUE, "failed to create test file: %s\n", name);
+
+    ret = WriteFile(hfile, data, wcslen(data) * sizeof(*data), &written, NULL);
+    ok(ret, "WriteFile failed: %s, %ld\n", name, GetLastError());
+
+    CloseHandle(hfile);
+}
+
 #define TEST_DOC_LOAD_FROM_PATH(doc,path,expected_hr, expected_ret) \
     _test_doc_load_from_path(doc, path, expected_hr, expected_ret, __LINE__)
 static void _test_doc_load_from_path(IXMLDOMDocument *doc, const char *path,
@@ -11270,14 +11809,15 @@ static void url_forward_slash(char *url)
 static void test_load(void)
 {
     char path[MAX_PATH], path2[MAX_PATH];
+    IXMLDOMDocument *doc, *doc2;
     IXMLDOMNodeList *list;
-    IXMLDOMDocument *doc;
     BSTR bstr1, bstr2;
     IStream *stream;
     VARIANT_BOOL b;
     VARIANT src;
     HRESULT hr;
     void* ptr;
+    BSTR str;
     int n;
     struct encoding_test
     {
@@ -11536,6 +12076,49 @@ static void test_load(void)
     SysFreeString(bstr1);
     DeleteFileA(path);
     IXMLDOMDocument_Release(doc);
+
+    /* The 'unicode' encoding */
+    GetTempPathA(MAX_PATH, path);
+    strcat(path, "unicode.xml");
+    write_to_file_w(path, unicode_xml);
+
+    doc = create_document(&IID_IXMLDOMDocument);
+    V_VT(&src) = VT_BSTR;
+    V_BSTR(&src) = _bstr_(path);
+    hr = IXMLDOMDocument_load(doc, src, &b);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    DeleteFileA(path);
+
+    GetTempPathA(MAX_PATH, path);
+    strcat(path, "saved-unicode.xml");
+    V_VT(&src) = VT_BSTR;
+    V_BSTR(&src) = _bstr_(path);
+    hr = IXMLDOMDocument_save(doc, src);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    DeleteFileA(path);
+    IXMLDOMDocument_Release(doc);
+
+    /* Loading from a document */
+    doc = create_document(&IID_IXMLDOMDocument);
+    doc2 = create_document(&IID_IXMLDOMDocument);
+
+    hr = IXMLDOMDocument_loadXML(doc, _bstr_("<a>t</a>"), NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    V_VT(&src) = VT_UNKNOWN;
+    V_UNKNOWN(&src) = (IUnknown *)doc;
+    hr = IXMLDOMDocument_load(doc2, src, &b);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMDocument_get_xml(doc2, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"<a>t</a>\r\n"), "Unexpected str %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    IXMLDOMDocument_Release(doc);
+    IXMLDOMDocument_Release(doc2);
 
     free_bstrs();
 }
@@ -12506,15 +13089,24 @@ todo_wine {
 
 static void test_parseerror(void)
 {
-    IXMLDOMParseError2 *error2;
-    IXMLDOMParseError *error;
+    IXMLDOMParseError *error, *error2;
+    IXMLDOMElement *element;
     IXMLDOMDocument *doc;
+    VARIANT_BOOL b;
     HRESULT hr;
+    BSTR str;
 
     doc = create_document(&IID_IXMLDOMDocument);
 
     hr = IXMLDOMDocument_get_parseError(doc, &error);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    check_interface(error, &IID_IUnknown, TRUE);
+    check_interface(error, &IID_IDispatch, TRUE);
+    check_interface(error, &IID_IDispatchEx, TRUE);
+    check_interface(error, &IID_IXMLDOMParseError, TRUE);
+    todo_wine
+    check_interface(error, &IID_IXMLDOMParseError2, FALSE);
 
     hr = IXMLDOMParseError_get_line(error, NULL);
     ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
@@ -12525,18 +13117,54 @@ static void test_parseerror(void)
     hr = IXMLDOMParseError_get_linepos(error, NULL);
     ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
 
+    str = (void *)0xdeadbeef;
+    hr = IXMLDOMParseError_get_srcText(error, &str);
+    todo_wine
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    ok(!str, "Unexpected text %s.\n", debugstr_w(str));
+
     IXMLDOMParseError_Release(error);
-    IXMLDOMDocument_Release(doc);
 
-    if (!is_clsid_supported(&CLSID_DOMDocument60, &IID_IXMLDOMDocument)) return;
-    doc = create_document_version(60, &IID_IXMLDOMDocument);
-
+    /* Source text property. */
+    hr = IXMLDOMDocument_loadXML(doc, _bstr_("<a></ab>"), &b);
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
     hr = IXMLDOMDocument_get_parseError(doc, &error);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
-    hr = IXMLDOMParseError_QueryInterface(error, &IID_IXMLDOMParseError2, (void**)&error2);
+
+    hr = IXMLDOMDocument_get_parseError(doc, &error2);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
-    IXMLDOMParseError2_Release(error2);
+    ok(error2 != error, "Unexpected error instance.\n");
+    IXMLDOMParseError_Release(error2);
+    hr = IXMLDOMParseError_get_srcText(error, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!!str, "Unexpected text %s.\n", debugstr_w(str));
+    ok(!wcscmp(str, L"<a></ab>"), "Unexpected text %s.\n", debugstr_w(str));
+    SysFreeString(str);
     IXMLDOMParseError_Release(error);
+
+    hr = IXMLDOMDocument_createElement(doc, _bstr_("e"), &element);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_putref_documentElement(doc, element);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    IXMLDOMElement_Release(element);
+    hr = IXMLDOMDocument_get_parseError(doc, &error);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMParseError_get_srcText(error, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!!str, "Unexpected text %s.\n", debugstr_w(str));
+    ok(!wcscmp(str, L"<a></ab>"), "Unexpected text %s.\n", debugstr_w(str));
+    SysFreeString(str);
+    IXMLDOMParseError_Release(error);
+    hr = IXMLDOMDocument_loadXML(doc, _bstr_("<a></a>"), &b);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_get_parseError(doc, &error);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMParseError_get_srcText(error, &str);
+    todo_wine
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    ok(!str, "Unexpected text %s.\n", debugstr_w(str));
+    IXMLDOMParseError_Release(error);
+
     IXMLDOMDocument_Release(doc);
 }
 
@@ -13667,6 +14295,8 @@ static void test_namedmap_newenum(void)
     SysFreeString(str);
     IXMLDOMNode_Release(node);
 
+    hr = IXMLDOMNamedNodeMap_nextNode(map, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
     hr = IXMLDOMNamedNodeMap_nextNode(map, &node);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     hr = IXMLDOMNode_get_nodeName(node, &str);
@@ -14003,6 +14633,58 @@ static void test_merging_text(void)
     free_bstrs();
 }
 
+static const WCHAR transform_xsldecl_copy_utf16_xsl[] =
+L"<?xml version=\"1.0\" encoding=\"utf-16\"?>\n"
+"<xsl:stylesheet xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\" version=\"1.0\">\n"
+"<xsl:output method=\"xml\" version=\"1.0\" encoding=\"utf-16\"/>"
+"<xsl:template match=\"@* | node()\" >"
+"    <xsl:copy>"
+"        <xsl:apply-templates select=\"@* | node()\" />"
+"    </xsl:copy>"
+"</xsl:template>"
+"</xsl:stylesheet>";
+
+static const char transform_xsldecl_copy_utf8_xsl[] =
+"<?xml version=\"1.0\"?>\n"
+"<xsl:stylesheet xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\" version=\"1.0\">\n"
+"<xsl:output method=\"xml\" version=\"1.0\" encoding=\"utf-8\"/>"
+"<xsl:template match=\"@* | node()\" >"
+"    <xsl:copy>"
+"        <xsl:apply-templates select=\"@* | node()\" />"
+"    </xsl:copy>"
+"</xsl:template>"
+"</xsl:stylesheet>";
+
+static const char transform_xsldecl_and_omit_xsl[] =
+"<?xml version=\"1.0\"?>\n"
+"<xsl:stylesheet xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\" version=\"1.0\">\n"
+"<xsl:output method=\"xml\" version=\"1.0\" encoding=\"utf-8\" omit-xml-declaration=\"yes\"/>"
+"<xsl:template match=\"@* | node()\" >"
+"    <xsl:copy>"
+"        <xsl:apply-templates select=\"@* | node()\" />"
+"    </xsl:copy>"
+"</xsl:template>"
+"</xsl:stylesheet>";
+
+static const char transform_xmldecl_utf8_doc[] =
+"<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+"<a>"
+"    <item>item1</item>"
+"    <item>item2</item>"
+"</a>";
+
+static const char transform_utf8_omit_ret[] =
+"<a><item>item1</item><item>item2</item></a>";
+
+static const char transform_utf8_ret[] =
+"<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+"<a><item>item1</item><item>item2</item></a>";
+
+static const WCHAR transform_utf16_ret[] =
+L"<?xml version=\"1.0\" encoding=\"utf-16\"?>"
+"<a><item>item1</item><item>item2</item></a>";
+
+
 static HRESULT WINAPI transformdest_QueryInterface(IUnknown *iface, REFIID riid, void **obj)
 {
     BOOL known_iid = IsEqualIID(riid, &IID_IHTMLObjectElement) ||
@@ -14012,7 +14694,6 @@ static HRESULT WINAPI transformdest_QueryInterface(IUnknown *iface, REFIID riid,
         IsEqualIID(riid, &IID_ISequentialStream) ||
         IsEqualIID(riid, &IID_IResponse);
 
-    todo_wine_if(IsEqualIID(riid, &IID_IXMLDOMDocument))
     ok(known_iid, "Unexpected riid %s\n", wine_dbgstr_guid(riid));
 
     return E_NOINTERFACE;
@@ -14042,11 +14723,13 @@ static void test_transformNodeToObject(void)
     ISequentialStream *sstream;
     LARGE_INTEGER off;
     WCHAR buffer[256];
+    char bufferA[256];
     IStream *istream;
     VARIANT_BOOL b;
     ULONG nread;
     HRESULT hr;
     VARIANT v;
+    BSTR bstr;
 
     doc = create_document(&IID_IXMLDOMDocument);
     doc2 = create_document(&IID_IXMLDOMDocument);
@@ -14120,6 +14803,83 @@ static void test_transformNodeToObject(void)
     ok(buffer[0] == 0xfeff, "got %x\n", buffer[0]);
     ok(compareIgnoreReturns(&buffer[1], _bstr_(szTransformOutput)), "got output %s\n", wine_dbgstr_w(buffer));
     ISequentialStream_Release(sstream);
+    IStream_Release(istream);
+
+    /* omitting declaration overrides specifying xml declaration */
+    hr = IXMLDOMDocument_loadXML(doc, _bstr_(transform_xmldecl_utf8_doc), &b);
+    ok(hr == S_OK, "Failed to load document, hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_loadXML(doc2, _bstr_(transform_xsldecl_and_omit_xsl), &b);
+    ok(hr == S_OK, "Failed to load document, hr %#lx.\n", hr);
+
+    istream = SHCreateMemStream(NULL, 0);
+    V_VT(&v) = VT_UNKNOWN;
+    V_UNKNOWN(&v) = (IUnknown*)istream;
+    hr = IXMLDOMDocument_transformNodeToObject(doc, (IXMLDOMNode*)doc2, v);
+    ok(hr == S_OK, "Failed to transform node, hr %#lx.\n", hr);
+
+    off.QuadPart = 0;
+    hr = IStream_Seek(istream, off, STREAM_SEEK_SET, NULL);
+    ok(hr == S_OK, "Failed to seek, hr %#lx.\n", hr);
+
+    nread = 0;
+    memset(bufferA, 0xcc, sizeof(bufferA));
+    hr = IStream_Read(istream, bufferA, sizeof(bufferA), &nread);
+    ok(hr == S_OK, "Failed to read, hr %#lx.\n", hr);
+    bufferA[nread] = 0;
+    ok(!strcmp(bufferA, transform_utf8_omit_ret), "got output %s\n", wine_dbgstr_a(bufferA));
+    IStream_Release(istream);
+
+    /* duplicate xml declarations are removed */
+    hr = IXMLDOMDocument_loadXML(doc, _bstr_(transform_xmldecl_utf8_doc), &b);
+    ok(hr == S_OK, "Failed to load document, hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_loadXML(doc2, _bstr_(transform_xsldecl_copy_utf8_xsl), &b);
+    ok(hr == S_OK, "Failed to load document, hr %#lx.\n", hr);
+
+    istream = SHCreateMemStream(NULL, 0);
+    V_VT(&v) = VT_UNKNOWN;
+    V_UNKNOWN(&v) = (IUnknown*)istream;
+    hr = IXMLDOMDocument_transformNodeToObject(doc, (IXMLDOMNode*)doc2, v);
+    ok(hr == S_OK, "Failed to transform node, hr %#lx.\n", hr);
+
+    off.QuadPart = 0;
+    hr = IStream_Seek(istream, off, STREAM_SEEK_SET, NULL);
+    ok(hr == S_OK, "Failed to seek, hr %#lx.\n", hr);
+
+    nread = 0;
+    memset(bufferA, 0xcc, sizeof(bufferA));
+    hr = IStream_Read(istream, bufferA, sizeof(bufferA), &nread);
+    ok(hr == S_OK, "Failed to read, hr %#lx.\n", hr);
+    bufferA[nread] = 0;
+    ok(!strcmp(bufferA, transform_utf8_ret), "got output %s\n", wine_dbgstr_a(bufferA));
+    IStream_Release(istream);
+
+    /* encoding in xsl overrides encoding from xml */
+    hr = IXMLDOMDocument_loadXML(doc, _bstr_(transform_xmldecl_utf8_doc), &b);
+    ok(hr == S_OK, "Failed to load document, hr %#lx.\n", hr);
+    bstr = SysAllocString(transform_xsldecl_copy_utf16_xsl);
+    hr = IXMLDOMDocument_loadXML(doc2, bstr, &b);
+    ok(hr == S_OK, "Failed to load document, hr %#lx.\n", hr);
+    SysFreeString(bstr);
+
+    istream = SHCreateMemStream(NULL, 0);
+    V_VT(&v) = VT_UNKNOWN;
+    V_UNKNOWN(&v) = (IUnknown*)istream;
+    hr = IXMLDOMDocument_transformNodeToObject(doc, (IXMLDOMNode*)doc2, v);
+    ok(hr == S_OK, "Failed to transform node, hr %#lx.\n", hr);
+
+    off.QuadPart = 0;
+    hr = IStream_Seek(istream, off, STREAM_SEEK_SET, NULL);
+    ok(hr == S_OK, "Failed to seek, hr %#lx.\n", hr);
+
+    nread = 0;
+    memset(buffer, 0xcc, sizeof(buffer));
+    hr = IStream_Read(istream, buffer, sizeof(buffer), &nread);
+    ok(hr == S_OK, "Failed to read, hr %#lx.\n", hr);
+    buffer[nread / 2] = 0;
+    ok(buffer[0] == 0xfeff, "got %x\n", buffer[0]);
+    bstr = SysAllocString(transform_utf16_ret);
+    ok(compareIgnoreReturns(&buffer[1], bstr), "got output %s\n", wine_dbgstr_w(buffer));
+    SysFreeString(bstr);
     IStream_Release(istream);
 
     IXMLDOMDocument_Release(doc3);
@@ -16502,6 +17262,34 @@ static void test_xmldecl_attributes(void)
     hr = IXMLDOMProcessingInstruction_get_attributes(pi, &map);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
 
+    hr = IXMLDOMNamedNodeMap_nextNode(map, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNamedNodeMap_nextNode(map, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_baseName(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"version"), "Unexpected node %s.\n", debugstr_w(str));
+    SysFreeString(str);
+    IXMLDOMNode_Release(node);
+    hr = IXMLDOMNamedNodeMap_nextNode(map, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_baseName(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"encoding"), "Unexpected node %s.\n", debugstr_w(str));
+    SysFreeString(str);
+    IXMLDOMNode_Release(node);
+    hr = IXMLDOMNamedNodeMap_nextNode(map, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_baseName(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"standalone"), "Unexpected node %s.\n", debugstr_w(str));
+    SysFreeString(str);
+    IXMLDOMNode_Release(node);
+    node = (void *)0x1;
+    hr = IXMLDOMNamedNodeMap_nextNode(map, &node);
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    ok(!node, "Unexpected value %p.\n", node);
+
     node = NULL;
     hr = IXMLDOMNamedNodeMap_removeNamedItem(map, _bstr_("encoding"), &node);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
@@ -16537,6 +17325,8 @@ static void test_xmldecl_attributes(void)
     ok(!wcscmp(str, L""), "Unexpected string %s.\n", debugstr_w(str));
     SysFreeString(str);
 
+    hr = IXMLDOMNamedNodeMap_get_length(map, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
     hr = IXMLDOMNamedNodeMap_get_length(map, &length);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     ok(!length, "Unexpected length %ld.\n", length);
@@ -16551,8 +17341,14 @@ static void test_xmldecl_attributes(void)
     hr = IXMLDOMAttribute_put_text(attr, _bstr_("no"));
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
 
-    hr = IXMLDOMNamedNodeMap_setNamedItem(map, (IXMLDOMNode *)attr, NULL);
+    /* Insert new attribute */
+    hr = IXMLDOMNamedNodeMap_setNamedItem(map, (IXMLDOMNode *)attr, &node);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_text(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"no"), "Unexpected node text %s.\n", debugstr_w(str));
+    SysFreeString(str);
+    IXMLDOMNode_Release(node);
     IXMLDOMAttribute_Release(attr);
 
     hr = IXMLDOMProcessingInstruction_get_xml(pi, &str);
@@ -16622,6 +17418,22 @@ static void test_xmldecl_attributes(void)
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     ok(!wcscmp(str, L"<?xml version=\"2.0abc\" standalone=\"no\"?>"), "Unexpected string %s.\n", debugstr_w(str));
     SysFreeString(str);
+
+    /* Replace existing attribute */
+    hr = IXMLDOMDocument_createAttribute(doc, _bstr_("encoding"), &attr);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMAttribute_put_text(attr, _bstr_("utf-16"));
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMNamedNodeMap_setNamedItem(map, (IXMLDOMNode *)attr, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_text(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"utf-16"), "Unexpected node text %s.\n", debugstr_w(str));
+    SysFreeString(str);
+    IXMLDOMNode_Release(node);
+
+    IXMLDOMAttribute_Release(attr);
 
     IXMLDOMNamedNodeMap_Release(map);
 
@@ -17376,7 +18188,9 @@ static void test_prohibitdtd(void)
 
 static void test_interfaces(void)
 {
+    IXMLDOMSchemaCollection *cache;
     IXMLDOMDocument *doc;
+    HRESULT hr;
 
     doc = create_document(&IID_IXMLDOMDocument);
 
@@ -17391,14 +18205,23 @@ static void test_interfaces(void)
     check_interface(doc, &IID_IPersistStream, TRUE);
     check_interface(doc, &IID_ISequentialStream, FALSE);
     check_interface(doc, &IID_IPersist, FALSE);
+    check_interface(doc, &IID_IStream, TRUE);
 todo_wine
 {
     check_interface(doc, &IID_IOleCommandTarget, TRUE);
     check_interface(doc, &IID_IPersistMoniker, TRUE);
     check_interface(doc, &IID_IProvideClassInfo, TRUE);
-    check_interface(doc, &IID_IStream, TRUE);
 }
     IXMLDOMDocument_Release(doc);
+
+    hr = CoCreateInstance(&CLSID_XMLSchemaCache, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLDOMSchemaCollection, (void **)&cache);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    check_interface(cache, &IID_IDispatch, TRUE);
+    check_interface(cache, &IID_IDispatchEx, TRUE);
+    check_interface(cache, &IID_IProvideClassInfo, FALSE);
+
+    IXMLDOMSchemaCollection_Release(cache);
 }
 
 static void test_dtd_validation(void)
@@ -17433,7 +18256,7 @@ static void test_dtd_validation(void)
     hr = IXMLDOMParseError_get_errorCode(err, &res);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     /* XML_ELEMENT_UNDECLARED */
-    todo_wine ok(res == 0xC00CE00D, "Unexpected code %#lx.\n", res);
+    ok(res == 0xc00ce00d, "Unexpected code %#lx.\n", res);
     IXMLDOMParseError_Release(err);
 
     hr = IXMLDOMDocument2_loadXML(doc, _bstr_(szEmailXML_0E), NULL);
@@ -17445,7 +18268,7 @@ static void test_dtd_validation(void)
     hr = IXMLDOMParseError_get_errorCode(err, &res);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     /* XML_ELEMENT_ID_NOT_FOUND */
-    todo_wine ok(res == 0xC00CE00E, "Unexpected code %#lx.\n", res);
+    ok(res == 0xc00ce00e, "Unexpected code %#lx.\n", res);
     IXMLDOMParseError_Release(err);
 
     hr = IXMLDOMDocument2_loadXML(doc, _bstr_(szEmailXML_11), NULL);
@@ -17457,7 +18280,7 @@ static void test_dtd_validation(void)
     hr = IXMLDOMParseError_get_errorCode(err, &res);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     /* XML_EMPTY_NOT_ALLOWED */
-    todo_wine ok(res == 0xC00CE011, "Unexpected code %#lx.\n", res);
+    ok(res == 0xc00ce011, "Unexpected code %#lx.\n", res);
     IXMLDOMParseError_Release(err);
 
     hr = IXMLDOMDocument2_loadXML(doc, _bstr_(szEmailXML_13), NULL);
@@ -17469,7 +18292,7 @@ static void test_dtd_validation(void)
     hr = IXMLDOMParseError_get_errorCode(err, &res);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     /* XML_ROOT_NAME_MISMATCH */
-    todo_wine ok(res == 0xC00CE013, "Unexpected code %#lx.\n", res);
+    ok(res == 0xc00ce013, "Unexpected code %#lx.\n", res);
     IXMLDOMParseError_Release(err);
 
     hr = IXMLDOMDocument2_loadXML(doc, _bstr_(szEmailXML_14), NULL);
@@ -17481,7 +18304,31 @@ static void test_dtd_validation(void)
     hr = IXMLDOMParseError_get_errorCode(err, &res);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     /* XML_INVALID_CONTENT */
-    todo_wine ok(res == 0xC00CE014, "Unexpected code %#lx.\n", res);
+    ok(res == 0xc00ce014, "Unexpected code %#lx.\n", res);
+    IXMLDOMParseError_Release(err);
+
+    hr = IXMLDOMDocument2_loadXML(doc, _bstr_(szEmailXML_14_1), NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    err = NULL;
+    hr = IXMLDOMDocument2_validate(doc, &err);
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    res = 0;
+    hr = IXMLDOMParseError_get_errorCode(err, &res);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    /* XML_INVALID_CONTENT */
+    ok(res == 0xc00ce014, "Unexpected code %#lx.\n", res);
+    IXMLDOMParseError_Release(err);
+
+    hr = IXMLDOMDocument2_loadXML(doc, _bstr_(szEmailXML_14_2), NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    err = NULL;
+    hr = IXMLDOMDocument2_validate(doc, &err);
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    res = 0;
+    hr = IXMLDOMParseError_get_errorCode(err, &res);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    /* XML_INVALID_CONTENT */
+    ok(res == 0xc00ce014, "Unexpected code %#lx.\n", res);
     IXMLDOMParseError_Release(err);
 
     hr = IXMLDOMDocument2_loadXML(doc, _bstr_(szEmailXML_15), NULL);
@@ -17493,7 +18340,7 @@ static void test_dtd_validation(void)
     hr = IXMLDOMParseError_get_errorCode(err, &res);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     /* XML_ATTRIBUTE_NOT_DEFINED */
-    todo_wine ok(res == 0xC00CE015, "Unexpected code %#lx.\n", res);
+    ok(res == 0xc00ce015, "Unexpected code %#lx.\n", res);
     IXMLDOMParseError_Release(err);
 
     hr = IXMLDOMDocument2_loadXML(doc, _bstr_(szEmailXML_16), NULL);
@@ -17506,7 +18353,7 @@ static void test_dtd_validation(void)
     hr = IXMLDOMParseError_get_errorCode(err, &res);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     /* XML_ATTRIBUTE_FIXED */
-    todo_wine ok(res == 0xC00CE016, "Unexpected code %#lx.\n", res);
+    ok(res == 0xc00ce016, "Unexpected code %#lx.\n", res);
     IXMLDOMParseError_Release(err);
 
     hr = IXMLDOMDocument2_loadXML(doc, _bstr_(szEmailXML_17), NULL);
@@ -17518,7 +18365,7 @@ static void test_dtd_validation(void)
     hr = IXMLDOMParseError_get_errorCode(err, &res);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     /* XML_ATTRIBUTE_VALUE */
-    todo_wine ok(res == 0xC00CE017, "Unexpected code %#lx.\n", res);
+    ok(res == 0xc00ce017, "Unexpected code %#lx.\n", res);
     IXMLDOMParseError_Release(err);
 
     hr = IXMLDOMDocument2_loadXML(doc, _bstr_(szEmailXML_18), NULL);
@@ -17530,21 +18377,43 @@ static void test_dtd_validation(void)
     hr = IXMLDOMParseError_get_errorCode(err, &res);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     /* XML_ILLEGAL_TEXT */
-    todo_wine ok(res == 0xC00CE018, "Unexpected code %#lx.\n", res);
+    ok(res == 0xc00ce018, "Unexpected code %#lx.\n", res);
+    IXMLDOMParseError_Release(err);
+
+    hr = IXMLDOMDocument2_loadXML(doc, _bstr_(szEmailXML_18_1), NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    err = NULL;
+    hr = IXMLDOMDocument2_validate(doc, &err);
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    res = 0;
+    hr = IXMLDOMParseError_get_errorCode(err, &res);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    /* XML_ILLEGAL_TEXT */
+    ok(res == 0xc00ce018, "Unexpected code %#lx.\n", res);
     IXMLDOMParseError_Release(err);
 
     hr = IXMLDOMDocument2_loadXML(doc, _bstr_(szEmailXML_20), NULL);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     err = NULL;
     hr = IXMLDOMDocument2_validate(doc, &err);
-    todo_wine
     ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
     res = 0;
     hr = IXMLDOMParseError_get_errorCode(err, &res);
-    todo_wine
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     /* XML_REQUIRED_ATTRIBUTE_MISSING */
-    todo_wine ok(res == 0xC00CE020, "Unexpected code %#lx.\n", res);
+    ok(res == 0xc00ce020, "Unexpected code %#lx.\n", res);
+    IXMLDOMParseError_Release(err);
+
+    hr = IXMLDOMDocument2_loadXML(doc, _bstr_(szEmailXML_200), NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    err = NULL;
+    hr = IXMLDOMDocument2_validate(doc, &err);
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    res = 0;
+    hr = IXMLDOMParseError_get_errorCode(err, &res);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    /* Duplicated ID */
+    ok(res == 0xc00ce200, "Unexpected code %#lx.\n", res);
     IXMLDOMParseError_Release(err);
 
     IXMLDOMDocument2_Release(doc);
@@ -17610,6 +18479,8 @@ if (hr == S_OK)
     hr = IXMLDOMNamedNodeMap_get_length(map, &length);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     ok(length == 1, "Unexpected length %ld.\n", length);
+    hr = IXMLDOMNamedNodeMap_nextNode(map, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
     hr = IXMLDOMNamedNodeMap_nextNode(map, &node);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     hr = IXMLDOMNode_get_nodeType(node, &node_type);
@@ -17625,9 +18496,7 @@ if (hr == S_OK)
 
     b = VARIANT_TRUE;
     hr = IXMLDOMDocumentType_hasChildNodes(doctype, &b);
-    todo_wine
     ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
-    todo_wine
     ok(b == VARIANT_FALSE, "Unexpected value %d\n", b);
 
     IXMLDOMDocumentType_Release(doctype);
@@ -17689,6 +18558,1037 @@ static void test_entityref(void)
     SysFreeString(str);
 
     IXMLDOMEntityReference_Release(ref);
+
+    IXMLDOMDocument_Release(doc);
+    free_bstrs();
+}
+
+static void test_dtd_children(void)
+{
+    static const char xml_dtd[] =
+        "<?xml version=\"1.0\" ?>\n"
+        "<!DOCTYPE a [\n"
+        "<!NOTATION notation0 PUBLIC \"pub-id\" \"sys-id\" >\n"
+        "<!ENTITY ent1 SYSTEM \"sys-id\" NDATA notation0 >\n"
+        "<!ENTITY % ent1 \"sys-id\" >\n"
+        "<!ENTITY % ent2 SYSTEM \"sys-id-2\" >\n"
+        "<!NOTATION notation1 PUBLIC \"pub-id\" \"sys-id\" >\n"
+        "<!ELEMENT a ANY>\n"
+        "]>\n"
+        "<a></a>";
+
+    IXMLDOMDocumentType *doctype;
+    IXMLDOMNode *node, *node2;
+    IXMLDOMNamedNodeMap *map;
+    IXMLDOMNodeList *list;
+    IXMLDOMDocument *doc;
+    VARIANT_BOOL b;
+    HRESULT hr;
+    LONG len;
+    BSTR str;
+
+    doc = create_document(&IID_IXMLDOMDocument);
+
+    hr = IXMLDOMDocument_loadXML(doc, _bstr_(xml_dtd), NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMDocument_get_doctype(doc, &doctype);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    b = VARIANT_FALSE;
+    hr = IXMLDOMDocumentType_hasChildNodes(doctype, &b);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(b == VARIANT_TRUE, "Unexpected value %d\n", b);
+
+    hr = IXMLDOMDocumentType_get_firstChild(doctype, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    expect_node(node, "N1.DT2.D1");
+    hr = IXMLDOMDocumentType_removeChild(doctype, node, &node2);
+    todo_wine
+    ok(hr == E_FAIL, "Unexpected hr %#lx.\n", hr);
+    IXMLDOMNode_Release(node);
+
+    hr = IXMLDOMDocumentType_get_lastChild(doctype, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    expect_node(node, "N3.DT2.D1");
+    IXMLDOMNode_Release(node);
+
+    hr = IXMLDOMDocumentType_get_childNodes(doctype, &list);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMNodeList_get_length(list, &len);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(len == 3, "Unexpected length %ld.\n", len);
+
+    hr = IXMLDOMNodeList_nextNode(list, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    expect_node(node, "N1.DT2.D1");
+    IXMLDOMNode_Release(node);
+
+    hr = IXMLDOMNodeList_nextNode(list, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_nodeTypeString(node, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_nodeTypeString(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"entity"), "Unexpected type %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    expect_node(node, "EN2.DT2.D1");
+    IXMLDOMNode_Release(node);
+
+    hr = IXMLDOMNodeList_nextNode(list, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    expect_node(node, "N3.DT2.D1");
+    IXMLDOMNode_Release(node);
+
+    IXMLDOMNodeList_Release(list);
+
+    /* Maps */
+    hr = IXMLDOMDocumentType_get_entities(doctype, &map);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMNamedNodeMap_get_length(map, &len);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(len == 1, "Unexpected length %ld.\n", len);
+
+    hr = IXMLDOMNamedNodeMap_get_item(map, 0, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_nodeName(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"ent1"), "Unexpected name %s.\n", debugstr_w(str));
+    hr = IXMLDOMNamedNodeMap_removeNamedItem(map, str, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNamedNodeMap_removeNamedItem(map, str, &node2);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    SysFreeString(str);
+
+    IXMLDOMNode_Release(node);
+    IXMLDOMNamedNodeMap_Release(map);
+
+    hr = IXMLDOMDocumentType_get_notations(doctype, &map);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMNamedNodeMap_get_length(map, &len);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(len == 2, "Unexpected length %ld.\n", len);
+
+    hr = IXMLDOMNamedNodeMap_get_item(map, 0, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_nodeName(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"notation0"), "Unexpected name %s.\n", debugstr_w(str));
+
+    hr = IXMLDOMNamedNodeMap_removeNamedItem(map, str, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNamedNodeMap_removeNamedItem(map, str, &node2);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    SysFreeString(str);
+    IXMLDOMNode_Release(node);
+
+    IXMLDOMNamedNodeMap_Release(map);
+
+    IXMLDOMDocumentType_Release(doctype);
+
+    IXMLDOMDocument_Release(doc);
+}
+
+static void test_dtd_notation(void)
+{
+    static const char xml_dtd[] =
+        "<?xml version=\"1.0\" ?>\n"
+        "<!DOCTYPE a [\n"
+        "<!NOTATION notation0 PUBLIC  \"pub-id-0\" \"sys-id-0\" >\n"
+        "<!NOTATION notation2  SYSTEM  \"sys-id-2\" >\n"
+        "<!NOTATION notation1  PUBLIC \"pub-id-1\" >\n"
+        "<!ELEMENT a ANY>\n"
+        "]>\n"
+        "<a></a>";
+
+    IXMLDOMNode *node, *node2, *node3;
+    IXMLDOMDocumentType *doctype;
+    IXMLDOMNamedNodeMap *map;
+    DOMNodeType node_type;
+    IXMLDOMDocument *doc;
+    HRESULT hr;
+    BSTR str;
+    LONG len;
+
+    doc = create_document(&IID_IXMLDOMDocument);
+
+    hr = IXMLDOMDocument_loadXML(doc, _bstr_(xml_dtd), NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMDocument_get_doctype(doc, &doctype);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMDocumentType_get_firstChild(doctype, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMNode_get_nodeName(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"notation0"), "Unexpected name %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    hr = IXMLDOMNode_get_baseName(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"notation0"), "Unexpected name %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    hr = IXMLDOMNode_get_nodeType(node, &node_type);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(node_type == NODE_NOTATION, "Unexpected type %d.\n", node_type);
+
+    hr = IXMLDOMNode_get_nodeTypeString(node, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_nodeTypeString(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"notation"), "Unexpected type %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    /* Text property */
+    hr = IXMLDOMNode_get_text(node, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_text(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!*str, "Unexpected text %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    hr = IXMLDOMNode_put_text(node, NULL);
+    ok(hr == E_FAIL, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_put_text(node, _bstr_("text"));
+    ok(hr == E_FAIL, "Unexpected hr %#lx.\n", hr);
+    IXMLDOMNode_Release(node);
+
+    /* XML property */
+    hr = IXMLDOMDocumentType_get_firstChild(doctype, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_xml(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"<!NOTATION notation0 PUBLIC \"pub-id-0\" \"sys-id-0\">"), "Unexpected type %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    /* Notation attributes */
+    hr = IXMLDOMNode_get_attributes(node, &map);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMNamedNodeMap_get_length(map, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNamedNodeMap_get_length(map, &len);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(len == 2, "Unexpected length %ld.\n", len);
+
+    hr = IXMLDOMNamedNodeMap_get_item(map, 0, &node2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_nodeType(node2, &node_type);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(node_type == NODE_ATTRIBUTE, "Unexpected type %d.\n", node_type);
+    EXPECT_CHILDREN(node2);
+    hr = IXMLDOMNode_get_nodeName(node2, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"PUBLIC"), "Unexpected name %s.\n", debugstr_w(str));
+    IXMLDOMNode_Release(node2);
+    SysFreeString(str);
+
+    hr = IXMLDOMNamedNodeMap_get_item(map, 1, &node2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_nodeName(node2, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"SYSTEM"), "Unexpected name %s.\n", debugstr_w(str));
+    IXMLDOMNode_Release(node2);
+    SysFreeString(str);
+
+    hr = IXMLDOMNamedNodeMap_removeNamedItem(map, _bstr_("SYSTEM"), NULL);
+    todo_wine
+    ok(hr == E_FAIL, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNamedNodeMap_removeNamedItem(map, _bstr_("SYSTEM"), &node2);
+    todo_wine
+    ok(hr == E_FAIL, "Unexpected hr %#lx.\n", hr);
+
+    IXMLDOMNamedNodeMap_Release(map);
+
+    IXMLDOMNode_Release(node);
+
+    hr = IXMLDOMDocumentType_get_lastChild(doctype, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_xml(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"<!NOTATION notation1 PUBLIC \"pub-id-1\">"), "Unexpected type %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    hr = IXMLDOMNode_get_previousSibling(node, &node2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMNode_get_attributes(node2, &map);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMNamedNodeMap_get_length(map, &len);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(len == 1, "Unexpected length %ld.\n", len);
+
+    hr = IXMLDOMNamedNodeMap_get_item(map, 0, &node3);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_nodeType(node3, &node_type);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(node_type == NODE_ATTRIBUTE, "Unexpected type %d.\n", node_type);
+    EXPECT_CHILDREN(node3);
+    hr = IXMLDOMNode_get_nodeName(node3, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"SYSTEM"), "Unexpected name %s.\n", debugstr_w(str));
+    IXMLDOMNode_Release(node3);
+    SysFreeString(str);
+
+    hr = IXMLDOMNode_get_xml(node2, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"<!NOTATION notation2 SYSTEM \"sys-id-2\">"), "Unexpected type %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    IXMLDOMNode_Release(node2);
+    IXMLDOMNode_Release(node);
+
+    IXMLDOMDocumentType_Release(doctype);
+
+    IXMLDOMDocument_Release(doc);
+}
+
+static void test_dtd_entity(void)
+{
+    static const char xml_dtd[] =
+        "<?xml version=\"1.0\" ?>\n"
+        "<!DOCTYPE a [\n"
+        "<!NOTATION notation0 PUBLIC \"pub-id\" \"sys-id\" >\n"
+        "<!ENTITY ent1 SYSTEM \"sys-id\" NDATA notation0 >\n"
+        "<!ENTITY % ent1 \"sys-id\" >\n"
+        "<!ENTITY % ent2 SYSTEM \"sys-id-2\" >\n"
+        "<!ENTITY ent3 \"text3\" >\n"
+        "<!ELEMENT a ANY>\n"
+        "]>\n"
+        "<a></a>";
+
+    IXMLDOMDocumentType *doctype;
+    IXMLDOMNode *node, *node2;
+    IXMLDOMNamedNodeMap *map;
+    DOMNodeType node_type;
+    IXMLDOMNodeList *list;
+    IXMLDOMDocument *doc;
+    VARIANT_BOOL b;
+    HRESULT hr;
+    BSTR str;
+    LONG len;
+
+    doc = create_document(&IID_IXMLDOMDocument);
+
+    hr = IXMLDOMDocument_loadXML(doc, _bstr_(xml_dtd), NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMDocument_get_doctype(doc, &doctype);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMDocumentType_get_childNodes(doctype, &list);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMNodeList_get_length(list, &len);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(len == 3, "Unexpected length %ld.\n", len);
+
+    hr = IXMLDOMNodeList_get_item(list, 1, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMNode_get_nodeName(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"ent1"), "Unexpected name %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    hr = IXMLDOMNode_get_nodeType(node, &node_type);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(node_type == NODE_ENTITY, "Unexpected type %d.\n", node_type);
+
+    hr = IXMLDOMNode_get_nodeTypeString(node, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_nodeTypeString(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"entity"), "Unexpected type %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    /* Text property */
+    hr = IXMLDOMNode_get_text(node, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_text(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!*str, "Unexpected text %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    hr = IXMLDOMNode_put_text(node, NULL);
+    ok(hr == E_FAIL, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_put_text(node, _bstr_("text"));
+    ok(hr == E_FAIL, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMNode_get_xml(node, &str);
+    todo_wine
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+if (hr == S_OK)
+{
+    ok(!wcscmp(str, L"<!ENTITY ent1 SYSTEM \"sys-id\" NDATA notation0>"), "Unexpected type %s.\n", debugstr_w(str));
+    SysFreeString(str);
+}
+    /* Entity attributes */
+    hr = IXMLDOMNode_get_attributes(node, &map);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMNamedNodeMap_get_length(map, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNamedNodeMap_get_length(map, &len);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(len == 2, "Unexpected length %ld.\n", len);
+
+    hr = IXMLDOMNamedNodeMap_get_item(map, 0, &node2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_nodeType(node2, &node_type);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(node_type == NODE_ATTRIBUTE, "Unexpected type %d.\n", node_type);
+    EXPECT_CHILDREN(node2);
+    hr = IXMLDOMNode_get_nodeName(node2, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"SYSTEM"), "Unexpected name %s.\n", debugstr_w(str));
+    IXMLDOMNode_Release(node2);
+    SysFreeString(str);
+
+    hr = IXMLDOMNamedNodeMap_get_item(map, 1, &node2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_nodeName(node2, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"NDATA"), "Unexpected name %s.\n", debugstr_w(str));
+    IXMLDOMNode_Release(node2);
+    SysFreeString(str);
+
+    IXMLDOMNamedNodeMap_Release(map);
+    IXMLDOMNode_Release(node);
+
+    /* Character entity */
+    hr = IXMLDOMNodeList_get_item(list, 2, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMNode_get_attributes(node, &map);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNamedNodeMap_get_length(map, &len);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!len, "Unexpected length %ld.\n", len);
+    IXMLDOMNamedNodeMap_Release(map);
+
+    hr = IXMLDOMNode_get_nodeName(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"ent3"), "Unexpected name %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    /* Text property */
+    hr = IXMLDOMNode_get_text(node, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_text(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"text3"), "Unexpected text %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    IXMLDOMNode_Release(node);
+
+    IXMLDOMNodeList_Release(list);
+
+    /* Child list methods. */
+    hr = IXMLDOMDocumentType_get_firstChild(doctype, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMNode_get_firstChild(node, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    node2 = (void *)0x1;
+    hr = IXMLDOMNode_get_firstChild(node, &node2);
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    ok(!node2, "Unexpected value %p.\n", node2);
+    hr = IXMLDOMNode_get_lastChild(node, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    node2 = (void *)0x1;
+    hr = IXMLDOMNode_get_lastChild(node, &node2);
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    ok(!node2, "Unexpected value %p.\n", node2);
+
+    hr = IXMLDOMNode_hasChildNodes(node, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    b = VARIANT_TRUE;
+    hr = IXMLDOMNode_hasChildNodes(node, &b);
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    ok(b == VARIANT_FALSE, "Unexpected value %d.\n", b);
+
+    IXMLDOMNode_Release(node);
+
+    IXMLDOMDocumentType_Release(doctype);
+
+    IXMLDOMDocument_Release(doc);
+}
+
+static void test_element_setNamedItem(void)
+{
+    IXMLDOMAttribute *attr1, *attr2;
+    IXMLDOMNamedNodeMap *map;
+    IXMLDOMElement *element;
+    IXMLDOMDocument *doc;
+    IXMLDOMNode *node;
+    HRESULT hr;
+    BSTR str;
+
+    doc = create_document(&IID_IXMLDOMDocument);
+
+    hr = IXMLDOMDocument_createElement(doc, _bstr_("e"), &element);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMElement_get_attributes(element, &map);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMDocument_createAttribute(doc, _bstr_("attr"), &attr1);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMAttribute_put_text(attr1, _bstr_("text1"));
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMDocument_createAttribute(doc, _bstr_("attr"), &attr2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMAttribute_put_text(attr2, _bstr_("text2"));
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    /* New attribute */
+    hr = IXMLDOMNamedNodeMap_setNamedItem(map, (IXMLDOMNode *)attr1, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_text(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"text1"), "Unexpected name %s.\n", debugstr_w(str));
+    SysFreeString(str);
+    IXMLDOMNode_Release(node);
+
+    hr = IXMLDOMNamedNodeMap_setNamedItem(map, (IXMLDOMNode *)attr2, &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMNode_get_text(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"text2"), "Unexpected name %s.\n", debugstr_w(str));
+    SysFreeString(str);
+    IXMLDOMNode_Release(node);
+
+    IXMLDOMAttribute_Release(attr1);
+    IXMLDOMAttribute_Release(attr2);
+
+    IXMLDOMNamedNodeMap_Release(map);
+    IXMLDOMElement_Release(element);
+    IXMLDOMDocument_Release(doc);
+    free_bstrs();
+}
+
+static void test_document_stream(void)
+{
+    IPersistStreamInit *streaminit, *streaminit2;
+    IStream *stream, *stream2, *cloned_stream;
+    IXMLDOMDocument *doc, *doc2;
+    ULARGE_INTEGER pos, size;
+    IUnknown *unk, *unk2;
+    IXMLDOMElement *root;
+    IXMLDOMNode *node;
+    LARGE_INTEGER off;
+    char buffer[64];
+    ULONG length;
+    STATSTG stat;
+    HRESULT hr;
+    VARIANT v;
+    BSTR str;
+
+    doc = create_document(&IID_IXMLDOMDocument);
+
+    hr = IXMLDOMDocument_QueryInterface(doc, &IID_IStream, (void **)&stream);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    check_interface(stream, &IID_IUnknown, TRUE);
+    check_interface(stream, &IID_ISequentialStream, TRUE);
+    check_interface(stream, &IID_IStream, TRUE);
+    check_interface(stream, &IID_IXMLDOMDocument, FALSE);
+
+    hr = IXMLDOMDocument_QueryInterface(doc, &IID_IUnknown, (void **)&unk);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IStream_QueryInterface(stream, &IID_IUnknown, (void **)&unk2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(unk == unk2, "Unexpected instance.\n");
+    IUnknown_Release(unk2);
+    IUnknown_Release(unk);
+
+    hr = IStream_QueryInterface(stream, &IID_IStream, (void **)&stream2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(stream == stream2, "Unexpected instance.\n");
+    IStream_Release(stream2);
+
+    hr = IXMLDOMDocument_QueryInterface(doc, &IID_IStream, (void **)&stream2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(stream != stream2, "Unexpected instance.\n");
+    IStream_Release(stream2);
+
+    hr = IXMLDOMDocument_QueryInterface(doc, &IID_IPersistStreamInit, (void **)&streaminit);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IPersistStreamInit_IsDirty(streaminit);
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+
+    hr = IStream_Clone(stream, &cloned_stream);
+    ok(hr == E_NOTIMPL, "Unexpected hr %#lx.\n", hr);
+    size.QuadPart = 10;
+    hr = IStream_SetSize(stream, size);
+    ok(hr == E_NOTIMPL, "Unexpected hr %#lx.\n", hr);
+
+    hr = IStream_Stat(stream, &stat, 0);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!stat.pwcsName, "Unexpected name %s.\n", debugstr_w(stat.pwcsName));
+    ok(stat.type == STGTY_STREAM, "Unexpected type %#lx.\n", stat.type);
+    ok(!stat.cbSize.QuadPart, "Unexpected size %s.\n", wine_dbgstr_longlong(stat.cbSize.QuadPart));
+
+    hr = IXMLDOMDocument_loadXML(doc, _bstr_("<a >t</a  >"), NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IStream_Stat(stream, &stat, 0);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(stat.cbSize.QuadPart == 10, "Unexpected size %s.\n", wine_dbgstr_longlong(stat.cbSize.QuadPart));
+
+    off.QuadPart = 0;
+    hr = IStream_Seek(stream, off, STREAM_SEEK_CUR, &pos);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!pos.QuadPart, "Unexpected position %s.\n", wine_dbgstr_longlong(pos.QuadPart));
+
+    hr = IPersistStreamInit_IsDirty(streaminit);
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+
+    memset(buffer, 0, sizeof(buffer));
+    hr = IStream_Read(stream, buffer, 4, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!memcmp(buffer, "<a>t", 4), "%s\n", debugstr_an(buffer, 4));
+
+    off.QuadPart = 0;
+    hr = IStream_Seek(stream, off, STREAM_SEEK_CUR, &pos);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(pos.QuadPart == 4, "Unexpected position %s.\n", wine_dbgstr_longlong(pos.QuadPart));
+
+    /* Tree modifications are not reflected in the stream content. */
+    V_VT(&v) = VT_I1;
+    V_I1(&v) = NODE_ELEMENT;
+    hr = IXMLDOMDocument_createNode(doc, v, _bstr_("e"), _bstr_(""), &node);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IPersistStreamInit_IsDirty(streaminit);
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_get_documentElement(doc, &root);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMElement_appendChild(root, node, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    IXMLDOMNode_Release(node);
+
+    hr = IPersistStreamInit_IsDirty(streaminit);
+    todo_wine
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    /* Check if separate document instance reflects same dirty state. */
+    hr = IXMLDOMElement_get_ownerDocument(root, &doc2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(doc2 != doc, "Unexpected instance.\n");
+    hr = IXMLDOMDocument_QueryInterface(doc2, &IID_IPersistStreamInit, (void **)&streaminit2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IPersistStreamInit_IsDirty(streaminit2);
+    todo_wine
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    IPersistStreamInit_Release(streaminit2);
+    IXMLDOMDocument_Release(doc2);
+
+    IXMLDOMElement_Release(root);
+
+    hr = IXMLDOMDocument_get_xml(doc, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"<a>t<e/></a>\r\n"), "Unexpected content %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    memset(buffer, 0, sizeof(buffer));
+    hr = IStream_Read(stream, buffer, 4, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!memcmp(buffer, "</a>", 4), "%s\n", debugstr_an(buffer, 4));
+
+    memset(buffer, 0, sizeof(buffer));
+    hr = IStream_Read(stream, buffer, 2, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!memcmp(buffer, "\r\n", 2), "%s\n", debugstr_an(buffer, 2));
+
+    memset(buffer, 0, sizeof(buffer));
+    hr = IStream_Read(stream, buffer, 1, &length);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!length, "Unexpected length %lu.\n", length);
+
+    off.QuadPart = 1;
+    hr = IStream_Seek(stream, off, STREAM_SEEK_SET, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    memset(buffer, 0, sizeof(buffer));
+    hr = IStream_Read(stream, buffer, 4, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!memcmp(buffer, "a>t<", 4), "%s\n", debugstr_an(buffer, 4));
+
+    /* InitNew */
+    hr = IPersistStreamInit_InitNew(streaminit);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    memset(buffer, 0, sizeof(buffer));
+    hr = IStream_Read(stream, buffer, 3, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!memcmp(buffer, "/a>", 3), "%s\n", debugstr_an(buffer, 3));
+
+    hr = IPersistStreamInit_IsDirty(streaminit);
+    todo_wine
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMDocument_get_xml(doc, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"<a>t<e/></a>\r\n"), "Unexpected content %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    /* Clear dirty state */
+    hr = CreateStreamOnHGlobal(NULL, TRUE, &stream2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IPersistStreamInit_Save(streaminit, stream2, FALSE);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IPersistStreamInit_IsDirty(streaminit);
+    todo_wine
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    off.QuadPart = 0;
+    hr = IStream_Seek(stream, off, STREAM_SEEK_CUR, &pos);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!!pos.QuadPart, "Unexpected position %s.\n", wine_dbgstr_longlong(pos.QuadPart));
+
+    hr = IPersistStreamInit_Save(streaminit, stream2, TRUE);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IPersistStreamInit_IsDirty(streaminit);
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    off.QuadPart = 0;
+    hr = IStream_Seek(stream, off, STREAM_SEEK_CUR, &pos);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!!pos.QuadPart, "Unexpected position %s.\n", wine_dbgstr_longlong(pos.QuadPart));
+
+    off.QuadPart = 0;
+    hr = IStream_Seek(stream, off, STREAM_SEEK_SET, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    memset(buffer, 0, sizeof(buffer));
+    hr = IStream_Read(stream, buffer, 8, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!memcmp(buffer, "<a>t</a>", 8), "%s\n", debugstr_an(buffer, 8));
+
+    IStream_Release(stream2);
+
+    IStream_Release(stream);
+    IPersistStreamInit_Release(streaminit);
+    IXMLDOMDocument_Release(doc);
+
+    /* Writing */
+    doc = create_document(&IID_IXMLDOMDocument);
+
+    hr = IXMLDOMDocument_QueryInterface(doc, &IID_IStream, (void **)&stream);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_QueryInterface(doc, &IID_IPersistStreamInit, (void **)&streaminit);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IStream_Stat(stream, &stat, 0);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!stat.cbSize.QuadPart, "Unexpected size %s.\n", wine_dbgstr_longlong(stat.cbSize.QuadPart));
+    off.QuadPart = 0;
+    hr = IStream_Seek(stream, off, STREAM_SEEK_CUR, &pos);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!pos.QuadPart, "Unexpected position %s.\n", wine_dbgstr_longlong(pos.QuadPart));
+    hr = IPersistStreamInit_IsDirty(streaminit);
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+
+    /* Releasing the stream triggers document parsing. */
+    hr = IStream_Write(stream, "<a>text</a>", 11, &length);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IStream_Stat(stream, NULL, 0);
+    ok(hr == STG_E_INVALIDPOINTER, "Unexpected hr %#lx.\n", hr);
+    hr = IStream_Stat(stream, &stat, 0);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!stat.cbSize.QuadPart, "Unexpected size %s.\n", wine_dbgstr_longlong(stat.cbSize.QuadPart));
+    hr = IPersistStreamInit_IsDirty(streaminit);
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_get_xml(doc, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L""), "Unexpected content %s.\n", debugstr_w(str));
+    SysFreeString(str);
+    IStream_Release(stream);
+    hr = IPersistStreamInit_IsDirty(streaminit);
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_get_xml(doc, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"<a>text</a>\r\n"), "Unexpected content %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    /* Write and parse with invalid content. First write drops existing document contents. */
+    hr = IXMLDOMDocument_QueryInterface(doc, &IID_IStream, (void **)&stream);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMDocument_get_xml(doc, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"<a>text</a>\r\n"), "Unexpected content %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    hr = IStream_Write(stream, "====", 4, &length);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMDocument_get_xml(doc, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L""), "Unexpected content %s.\n", debugstr_w(str));
+    SysFreeString(str);
+    IStream_Release(stream);
+
+    hr = IXMLDOMDocument_get_xml(doc, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L""), "Unexpected content %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    /* Seek after writing. */
+    hr = IXMLDOMDocument_QueryInterface(doc, &IID_IStream, (void **)&stream);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IStream_Write(stream, "<b>", 3, &length);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    off.QuadPart = 0;
+    hr = IStream_Seek(stream, off, STREAM_SEEK_SET, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    off.QuadPart = 1;
+    hr = IStream_Seek(stream, off, STREAM_SEEK_SET, NULL);
+    ok(hr == E_NOTIMPL, "Unexpected hr %#lx.\n", hr);
+    length = 0xdead;
+    memset(buffer, 0, sizeof(buffer));
+    hr = IStream_Read(stream, buffer, 3, &length);
+    ok(hr == E_FAIL, "Unexpected hr %#lx.\n", hr);
+    ok(length == 0xdead, "Unexpected length %lu.\n", length);
+    off.QuadPart = 1;
+    hr = IStream_Seek(stream, off, STREAM_SEEK_SET, NULL);
+    ok(hr == E_NOTIMPL, "Unexpected hr %#lx.\n", hr);
+    hr = IStream_Write(stream, "<c>", 3, &length);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    off.QuadPart = 0;
+    hr = IStream_Seek(stream, off, STREAM_SEEK_SET, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IStream_Write(stream, "t</c></b>", 9, &length);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    IStream_Release(stream);
+
+    hr = IXMLDOMDocument_get_xml(doc, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"<b><c>t</c></b>\r\n"), "Unexpected content %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    /* Open two streams for writing. */
+    hr = IXMLDOMDocument_QueryInterface(doc, &IID_IStream, (void **)&stream);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_QueryInterface(doc, &IID_IStream, (void **)&stream2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IStream_Write(stream, "<d></d>", 7, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_get_xml(doc, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L""), "Unexpected content %s.\n", debugstr_w(str));
+    SysFreeString(str);
+    hr = IStream_Write(stream2, "<e>t</e>", 8, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IStream_Write(stream, "\r", 1, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    IStream_Release(stream);
+
+    hr = IXMLDOMDocument_get_xml(doc, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L""), "Unexpected content %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    IStream_Release(stream2);
+    hr = IXMLDOMDocument_get_xml(doc, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"<e>t</e>\r\n"), "Unexpected content %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    /* One stream for reading one for writing. */
+    hr = IXMLDOMDocument_QueryInterface(doc, &IID_IStream, (void **)&stream);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_QueryInterface(doc, &IID_IStream, (void **)&stream2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    memset(buffer, 0, sizeof(buffer));
+    hr = IStream_Read(stream, buffer, 10, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!memcmp(buffer, "<e>t</e>\r\n", 10), "%s\n", debugstr_an(buffer, 10));
+
+    hr = IStream_Write(stream2, "<f>t</f>", 8, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    IStream_Release(stream2);
+
+    hr = IXMLDOMDocument_get_xml(doc, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"<f>t</f>\r\n"), "Unexpected content %s.\n", debugstr_w(str));
+    SysFreeString(str);
+
+    off.QuadPart = 0;
+    hr = IStream_Seek(stream, off, STREAM_SEEK_SET, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    memset(buffer, 0, sizeof(buffer));
+    hr = IStream_Read(stream, buffer, 10, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!memcmp(buffer, "<e>t</e>\r\n", 10), "%s\n", debugstr_an(buffer, 10));
+    off.QuadPart = 1;
+    hr = IStream_Seek(stream, off, STREAM_SEEK_SET, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    memset(buffer, 0, sizeof(buffer));
+    hr = IStream_Read(stream, buffer, 9, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!memcmp(buffer, "e>t</e>\r\n", 9), "%s\n", debugstr_an(buffer, 9));
+
+    IStream_Release(stream);
+
+    /* Serialization happens on first read. */
+    hr = IXMLDOMDocument_loadXML(doc, _bstr_("<f>t</f>"), NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_QueryInterface(doc, &IID_IStream, (void **)&stream);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_loadXML(doc, _bstr_("<g>t</g>"), NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    memset(buffer, 0, sizeof(buffer));
+    hr = IStream_Read(stream, buffer, 10, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!memcmp(buffer, "<g>t</g>\r\n", 10), "%s\n", debugstr_an(buffer, 10));
+    hr = IXMLDOMDocument_loadXML(doc, _bstr_("<h>t</h>"), NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    off.QuadPart = 0;
+    hr = IStream_Seek(stream, off, STREAM_SEEK_SET, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    memset(buffer, 0, sizeof(buffer));
+    hr = IStream_Read(stream, buffer, 10, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!memcmp(buffer, "<g>t</g>\r\n", 10), "%s\n", debugstr_an(buffer, 10));
+    IStream_Release(stream);
+
+    IPersistStreamInit_Release(streaminit);
+    IXMLDOMDocument_Release(doc);
+}
+
+static void test_nodeFromID(void)
+{
+    static const char id_xml[] =
+        "<?xml version=\"1.0\"?>"
+        "<!DOCTYPE root ["
+        "   <!ELEMENT root ANY>"
+        "   <!ELEMENT e1 ANY>"
+        "   <!ATTLIST e1 attr1 ID #REQUIRED >"
+        "   <!ELEMENT e2 ANY>"
+        "   <!ATTLIST e2 attr2 IDREF #REQUIRED >"
+        "   <!ELEMENT e3 ANY>"
+        "   <!ATTLIST e3 attr3 IDREFS #REQUIRED >"
+        "   <!ELEMENT e4 ANY>"
+        "   <!ATTLIST e4 attr4 ID #REQUIRED >"
+        "]>"
+        "<root>"
+        "   <e1 attr1=\"attr1-value1\" />"
+        "   <e1 attr1=\"attr1-value2\" />"
+        "   <e2 attr2=\"attr1-value1\" />"
+        "   <e2 attr2=\"attr1-value2\" />"
+        "   <e3 attr3=\"attr1-value1 attr1-value2\" />"
+        "   <e3 attr3=\"attr1-value2 attr1-value1\" />"
+        "   <e4 attr4=\"attr4-value1\" />"
+        "</root>";
+
+    IXMLDOMElement *root, *elem;
+    IXMLDOMDocument *doc;
+    IXMLDOMNode *node;
+    HRESULT hr;
+    VARIANT v;
+    BSTR str;
+
+    doc = create_document(&IID_IXMLDOMDocument);
+
+    hr = IXMLDOMDocument_loadXML(doc, _bstr_(id_xml), NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMDocument_nodeFromID(doc, NULL, NULL);
+    todo_wine
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    node = (void *)0x1;
+    hr = IXMLDOMDocument_nodeFromID(doc, NULL, &node);
+    todo_wine
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    ok(node == (void *)0x1, "Unexpected node %p.\n", node);
+
+    hr = IXMLDOMDocument_nodeFromID(doc, _bstr_("attr1"), NULL);
+    todo_wine
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+
+    node = (void *)0x1;
+    hr = IXMLDOMDocument_nodeFromID(doc, _bstr_("attr1"), &node);
+    todo_wine
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    todo_wine
+    ok(!node, "Unexpected node %p.\n", node);
+
+    hr = IXMLDOMDocument_nodeFromID(doc, _bstr_("attr1-value1"), &node);
+    todo_wine
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+if (hr == S_OK)
+{
+    hr = IXMLDOMNode_get_xml(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"<e1 attr1=\"attr1-value1\"/>"), "Unexpected name %s.\n", debugstr_w(str));
+    SysFreeString(str);
+    IXMLDOMNode_Release(node);
+}
+    hr = IXMLDOMDocument_nodeFromID(doc, _bstr_("attr1-value2"), &node);
+    todo_wine
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+if (hr == S_OK)
+{
+    hr = IXMLDOMNode_get_xml(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"<e1 attr1=\"attr1-value2\"/>"), "Unexpected name %s.\n", debugstr_w(str));
+    SysFreeString(str);
+    IXMLDOMNode_Release(node);
+}
+    hr = IXMLDOMDocument_nodeFromID(doc, _bstr_("attr4-value1"), &node);
+    todo_wine
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+if (hr == S_OK)
+{
+    hr = IXMLDOMNode_get_xml(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"<e4 attr4=\"attr4-value1\"/>"), "Unexpected name %s.\n", debugstr_w(str));
+    SysFreeString(str);
+    IXMLDOMNode_Release(node);
+}
+    hr = IXMLDOMDocument_nodeFromID(doc, _bstr_("attr1-value1 attr1-value2"), &node);
+    todo_wine
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMDocument_get_documentElement(doc, &root);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_createElement(doc, _bstr_("e4"), &elem);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr );
+    V_VT(&v) = VT_BSTR;
+    V_BSTR(&v) = _bstr_("attr4-value2");
+    hr = IXMLDOMElement_setAttribute(elem, _bstr_("attr4"), v);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMDocument_nodeFromID(doc, _bstr_("attr4-value2"), &node);
+    todo_wine
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMElement_appendChild(root, (IXMLDOMNode *)elem, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_nodeFromID(doc, _bstr_("attr4-value2"), &node);
+    todo_wine
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+if (hr == S_OK)
+{
+    hr = IXMLDOMNode_get_xml(node, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(str, L"<e4 attr4=\"attr4-value2\"/>"), "Unexpected name %s.\n", debugstr_w(str));
+    SysFreeString(str);
+    IXMLDOMNode_Release(node);
+}
+    IXMLDOMElement_Release(root);
+    IXMLDOMElement_Release(elem);
 
     IXMLDOMDocument_Release(doc);
     free_bstrs();
@@ -17804,6 +19704,12 @@ START_TEST(domdoc)
     test_dtd_validation();
     test_doctype();
     test_entityref();
+    test_dtd_children();
+    test_dtd_notation();
+    test_dtd_entity();
+    test_element_setNamedItem();
+    test_document_stream();
+    test_nodeFromID();
 
     if (is_clsid_supported(&CLSID_MXNamespaceManager40, &IID_IMXNamespaceManager))
     {

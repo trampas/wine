@@ -21,15 +21,6 @@ struct process_attach_params
     UINT64 call_gl_debug_message_callback;
 };
 
-struct wglCopyContext_params
-{
-    TEB *teb;
-    HGLRC hglrcSrc;
-    HGLRC hglrcDst;
-    UINT mask;
-    BOOL ret;
-};
-
 struct wglDeleteContext_params
 {
     TEB *teb;
@@ -50,14 +41,6 @@ struct wglSetPixelFormat_params
     HDC hdc;
     int ipfd;
     const PIXELFORMATDESCRIPTOR *ppfd;
-    BOOL ret;
-};
-
-struct wglShareLists_params
-{
-    TEB *teb;
-    HGLRC hrcSrvShare;
-    HGLRC hrcSrvSource;
     BOOL ret;
 };
 
@@ -3704,16 +3687,6 @@ struct glBufferStorage_params
     GLenum target;
     GLsizeiptr size;
     const void *data;
-    GLbitfield flags;
-};
-
-struct glBufferStorageExternalEXT_params
-{
-    TEB *teb;
-    GLenum target;
-    GLintptr offset;
-    GLsizeiptr size;
-    GLeglClientBufferEXT clientBuffer;
     GLbitfield flags;
 };
 
@@ -8507,7 +8480,7 @@ struct glGetFixedv_params
 {
     TEB *teb;
     GLenum pname;
-    GLfixed *params;
+    GLfixed *data;
 };
 
 struct glGetFixedvOES_params
@@ -14903,16 +14876,6 @@ struct glNamedBufferStorageEXT_params
     GLuint buffer;
     GLsizeiptr size;
     const void *data;
-    GLbitfield flags;
-};
-
-struct glNamedBufferStorageExternalEXT_params
-{
-    TEB *teb;
-    GLuint buffer;
-    GLintptr offset;
-    GLsizeiptr size;
-    GLeglClientBufferEXT clientBuffer;
     GLbitfield flags;
 };
 
@@ -25666,18 +25629,6 @@ struct wglBindTexImageARB_params
     BOOL ret;
 };
 
-struct wglChoosePixelFormatARB_params
-{
-    TEB *teb;
-    HDC hdc;
-    const int *piAttribIList;
-    const FLOAT *pfAttribFList;
-    UINT nMaxFormats;
-    int *piFormats;
-    UINT *nNumFormats;
-    BOOL ret;
-};
-
 struct wglCreateContextAttribsARB_params
 {
     TEB *teb;
@@ -25716,30 +25667,6 @@ struct wglGetPbufferDCARB_params
     TEB *teb;
     HPBUFFERARB hPbuffer;
     HDC ret;
-};
-
-struct wglGetPixelFormatAttribfvARB_params
-{
-    TEB *teb;
-    HDC hdc;
-    int iPixelFormat;
-    int iLayerPlane;
-    UINT nAttributes;
-    const int *piAttributes;
-    FLOAT *pfValues;
-    BOOL ret;
-};
-
-struct wglGetPixelFormatAttribivARB_params
-{
-    TEB *teb;
-    HDC hdc;
-    int iPixelFormat;
-    int iLayerPlane;
-    UINT nAttributes;
-    const int *piAttributes;
-    int *piValues;
-    BOOL ret;
 };
 
 struct wglGetSwapIntervalEXT_params
@@ -25839,6 +25766,12 @@ struct wglSwapIntervalEXT_params
     BOOL ret;
 };
 
+struct set_root_context_params
+{
+    TEB *teb;
+    UINT64 root_context;
+};
+
 struct get_pixel_formats_params
 {
     TEB *teb;
@@ -25854,12 +25787,12 @@ enum unix_funcs
     unix_process_attach,
     unix_thread_attach,
     unix_process_detach,
+    unix_thread_detach,
+    unix_set_root_context,
     unix_get_pixel_formats,
-    unix_wglCopyContext,
     unix_wglDeleteContext,
     unix_wglGetPixelFormat,
     unix_wglSetPixelFormat,
-    unix_wglShareLists,
     unix_wglSwapBuffers,
     unix_glAccum,
     unix_glAlphaFunc,
@@ -26338,7 +26271,6 @@ enum unix_funcs
     unix_glBufferParameteriAPPLE,
     unix_glBufferRegionEnabled,
     unix_glBufferStorage,
-    unix_glBufferStorageExternalEXT,
     unix_glBufferStorageMemEXT,
     unix_glBufferSubData,
     unix_glBufferSubDataARB,
@@ -27659,7 +27591,6 @@ enum unix_funcs
     unix_glNamedBufferPageCommitmentMemNV,
     unix_glNamedBufferStorage,
     unix_glNamedBufferStorageEXT,
-    unix_glNamedBufferStorageExternalEXT,
     unix_glNamedBufferStorageMemEXT,
     unix_glNamedBufferSubData,
     unix_glNamedBufferSubDataEXT,
@@ -28932,14 +28863,11 @@ enum unix_funcs
     unix_glWriteMaskEXT,
     unix_wglAllocateMemoryNV,
     unix_wglBindTexImageARB,
-    unix_wglChoosePixelFormatARB,
     unix_wglCreateContextAttribsARB,
     unix_wglCreatePbufferARB,
     unix_wglDestroyPbufferARB,
     unix_wglFreeMemoryNV,
     unix_wglGetPbufferDCARB,
-    unix_wglGetPixelFormatAttribfvARB,
-    unix_wglGetPixelFormatAttribivARB,
     unix_wglGetSwapIntervalEXT,
     unix_wglMakeContextCurrentARB,
     unix_wglQueryCurrentRendererIntegerWINE,

@@ -101,6 +101,7 @@ DEFINE_EXPECT(testobj_propput_d);
 DEFINE_EXPECT(testobj_propput_i);
 DEFINE_EXPECT(testobj_value_i);
 DEFINE_EXPECT(testobj_valueput_i);
+DEFINE_EXPECT(testobj_getclassinfo);
 DEFINE_EXPECT(global_propargput_d);
 DEFINE_EXPECT(global_propargput_i);
 DEFINE_EXPECT(global_propargput1_d);
@@ -148,6 +149,8 @@ DEFINE_EXPECT(OnLeaveScript);
 #define DISPID_GLOBAL_THROWEXCEPTION  1027
 #define DISPID_GLOBAL_ISARRAYFIXED    1028
 #define DISPID_GLOBAL_MAXCHARSIZE     1029
+#define DISPID_GLOBAL_INVOKEDISP      1030
+#define DISPID_GLOBAL_INVOKEMETHOD    1031
 
 #define DISPID_TESTOBJ_PROPGET      2000
 #define DISPID_TESTOBJ_PROPPUT      2001
@@ -239,11 +242,10 @@ static void detect_locale(void)
 {
     UINT cp;
     CPINFOEXA cpinfo;
-    HMODULE kernel32 = GetModuleHandleA("kernel32.dll");
-    LANGID (WINAPI *pGetThreadUILanguage)(void) = (void*)GetProcAddress(kernel32, "GetThreadUILanguage");
 
-    is_english = ((!pGetThreadUILanguage || PRIMARYLANGID(pGetThreadUILanguage()) == LANG_ENGLISH) &&
-                  PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_ENGLISH &&
+    SetThreadPreferredUILanguages( MUI_LANGUAGE_NAME, L"en-US\0", NULL );
+
+    is_english = (PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_ENGLISH &&
                   PRIMARYLANGID(GetUserDefaultLangID()) == LANG_ENGLISH);
 
     GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER, (WCHAR*)&cp, sizeof(cp));
@@ -1037,12 +1039,69 @@ static HRESULT WINAPI testObj_InvokeEx(IDispatchEx *iface, DISPID id, LCID lcid,
     return E_FAIL;
 }
 
+static HRESULT WINAPI ProvideClassInfo_QueryInterface(IProvideClassInfo *iface, REFIID riid, void **ppv)
+{
+    if(IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IProvideClassInfo)) {
+        *ppv = iface;
+        return S_OK;
+    }
+
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI ProvideClassInfo_AddRef(IProvideClassInfo *iface)
+{
+    return 2;
+}
+
+static ULONG WINAPI ProvideClassInfo_Release(IProvideClassInfo *iface)
+{
+    return 1;
+}
+
+static BOOL testobj_classinfo;
+static int testobj_gettypeinfo_cnt;
+
+static HRESULT WINAPI ProvideClassInfo_GetClassInfo(IProvideClassInfo *iface, ITypeInfo **ppTI)
+{
+    CHECK_EXPECT(testobj_getclassinfo);
+    *ppTI = NULL;
+    return E_NOTIMPL;
+}
+
+static const IProvideClassInfoVtbl ProvideClassInfoVtbl = {
+    ProvideClassInfo_QueryInterface,
+    ProvideClassInfo_AddRef,
+    ProvideClassInfo_Release,
+    ProvideClassInfo_GetClassInfo
+};
+
+static IProvideClassInfo testObjClassInfo = { &ProvideClassInfoVtbl };
+
+static HRESULT WINAPI testObj_QueryInterface(IDispatchEx *iface, REFIID riid, void **ppv)
+{
+    if(testobj_classinfo && IsEqualGUID(riid, &IID_IProvideClassInfo)) {
+        *ppv = &testObjClassInfo;
+        return S_OK;
+    }
+
+    return DispatchEx_QueryInterface(iface, riid, ppv);
+}
+
+static HRESULT WINAPI testObj_GetTypeInfo(IDispatchEx *iface, UINT iTInfo, LCID lcid, ITypeInfo **ppTInfo)
+{
+    testobj_gettypeinfo_cnt++;
+    *ppTInfo = NULL;
+    return E_NOTIMPL;
+}
+
 static IDispatchExVtbl testObjVtbl = {
-    DispatchEx_QueryInterface,
+    testObj_QueryInterface,
     DispatchEx_AddRef,
     DispatchEx_Release,
     DispatchEx_GetTypeInfoCount,
-    DispatchEx_GetTypeInfo,
+    testObj_GetTypeInfo,
     DispatchEx_GetIDsOfNames,
     DispatchEx_Invoke,
     testObj_GetDispID,
@@ -1237,7 +1296,11 @@ static HRESULT WINAPI Global_GetDispID(IDispatchEx *iface, BSTR bstrName, DWORD 
         { L"MaxCharSize",     DISPID_GLOBAL_MAXCHARSIZE },
         { L"firstDayOfWeek",  DISPID_GLOBAL_WEEKSTARTDAY },
         { L"globalCallback",  DISPID_GLOBAL_GLOBALCALLBACK },
+        { L"invokeDisp",      DISPID_GLOBAL_INVOKEDISP },
+        { L"invokeMethod",    DISPID_GLOBAL_INVOKEMETHOD },
         { L"testObj",         DISPID_GLOBAL_TESTOBJ },
+        /* host property sharing its name with a builtin function */
+        { L"InputBox",        DISPID_GLOBAL_TESTOBJ },
         { L"collectionObj" ,  DISPID_GLOBAL_COLLOBJ },
         { L"vbvar",           DISPID_GLOBAL_VBVAR, REF_EXPECT(global_vbvar_d) },
         { L"letobj",          DISPID_GLOBAL_LETOBJ },
@@ -1361,6 +1424,63 @@ static HRESULT WINAPI Global_InvokeEx(IDispatchEx *iface, DISPID id, LCID lcid, 
         V_VT(pvarRes) = VT_I4;
         V_I4(pvarRes) = MaxCharSize;
         return S_OK;
+
+    case DISPID_GLOBAL_INVOKEDISP: {
+        DISPPARAMS params = { NULL, NULL, 0, 0 };
+        VARIANT *arg = pdp->rgvarg;
+        EXCEPINFO ei;
+        HRESULT hr;
+
+        ok(wFlags == INVOKE_FUNC || wFlags == (INVOKE_FUNC|INVOKE_PROPERTYGET), "wFlags = %x\n", wFlags);
+        ok(pdp != NULL, "pdp == NULL\n");
+        ok(pdp->cArgs == 1, "cArgs = %d\n", pdp->cArgs);
+        if(V_VT(arg) == (VT_VARIANT|VT_BYREF))
+            arg = V_VARIANTREF(arg);
+        ok(V_VT(arg) == VT_DISPATCH, "V_VT(arg) = %d\n", V_VT(arg));
+
+        /* Mimic an external object invoking a function reference back into the
+         * engine while a script frame is on the stack. With the host leaving
+         * the error unhandled, native returns SCRIPT_E_RECORDED to the caller;
+         * Wine returns the raw error code instead. */
+        memset(&ei, 0, sizeof(ei));
+        hr = IDispatch_Invoke(V_DISPATCH(arg), DISPID_VALUE, &IID_NULL, 0,
+                              DISPATCH_METHOD, &params, NULL, &ei, NULL);
+        todo_wine ok(hr == SCRIPT_E_RECORDED, "inner Invoke returned %08lx\n", hr);
+        return S_OK;
+    }
+
+    case DISPID_GLOBAL_INVOKEMETHOD: {
+        DISPPARAMS params = { NULL, NULL, 0, 0 };
+        VARIANT *arg = pdp->rgvarg;
+        IDispatchEx *dispex;
+        EXCEPINFO ei;
+        VARIANT v;
+        DISPID did;
+        BSTR str;
+        HRESULT hr;
+
+        ok(pdp->cArgs == 1, "cArgs = %d\n", pdp->cArgs);
+        if(V_VT(arg) == (VT_VARIANT|VT_BYREF))
+            arg = V_VARIANTREF(arg);
+        ok(V_VT(arg) == VT_DISPATCH, "V_VT(arg) = %d\n", V_VT(arg));
+
+        hr = IDispatch_QueryInterface(V_DISPATCH(arg), &IID_IDispatchEx, (void**)&dispex);
+        ok(hr == S_OK, "QueryInterface(IDispatchEx) returned %08lx\n", hr);
+        str = SysAllocString(L"raiser");
+        hr = IDispatchEx_GetDispID(dispex, str, fdexNameCaseInsensitive, &did);
+        ok(hr == S_OK, "GetDispID(raiser) returned %08lx\n", hr);
+        SysFreeString(str);
+
+        /* As above, but for a class method invoked by an external object. With
+         * the host leaving the error unhandled, native returns DISP_E_EXCEPTION
+         * to the caller; Wine returns the raw error code instead. */
+        memset(&ei, 0, sizeof(ei));
+        V_VT(&v) = VT_EMPTY;
+        hr = IDispatchEx_InvokeEx(dispex, did, 0, DISPATCH_METHOD, &params, &v, &ei, NULL);
+        todo_wine ok(hr == DISP_E_EXCEPTION, "inner InvokeEx returned %08lx\n", hr);
+        IDispatchEx_Release(dispex);
+        return S_OK;
+    }
 
     case DISPID_GLOBAL_WEEKSTARTDAY:
         V_VT(pvarRes) = VT_I4;
@@ -2018,6 +2138,8 @@ static HRESULT WINAPI ActiveScriptSite_GetItemInfo(IActiveScriptSite *iface, LPC
         *ppiunkItem = (IUnknown*)&Global;
     }else if(!lstrcmpW(pstrName, L"indexedObj")) {
         *ppiunkItem = (IUnknown*)&indexedObj;
+    }else if(!lstrcmpW(pstrName, L"Trim")) {
+        *ppiunkItem = (IUnknown*)&testObj;
     }else {
         ok(0, "unexpected pstrName %s\n", wine_dbgstr_w(pstrName));
         *ppiunkItem = NULL;
@@ -2268,9 +2390,8 @@ static void test_option_explicit_errors(void)
     hres = IActiveScriptError_GetExceptionInfo(error, &ei);
     ok(hres == S_OK, "GetExceptionInfo returned %08lx\n", hres);
     ok(ei.scode == MAKE_VBSERROR(500), "scode = %lx\n", ei.scode);
-    if(is_english)
-        ok(ei.bstrDescription && !wcscmp(ei.bstrDescription, L"Variable is undefined: 'x'"),
-           "bstrDescription = %s\n", wine_dbgstr_w(ei.bstrDescription));
+    ok(ei.bstrDescription && !wcscmp(ei.bstrDescription, L"Variable is undefined: 'x'"),
+        "bstrDescription = %s\n", wine_dbgstr_w(ei.bstrDescription));
     SysFreeString(ei.bstrSource);
     SysFreeString(ei.bstrDescription);
     SysFreeString(ei.bstrHelpFile);
@@ -2381,6 +2502,7 @@ static void test_procedures(void)
     IDispatch *disp;
     EXCEPINFO ei = {0};
     VARIANT v;
+    BSTR str;
     HRESULT hres;
 
     strict_enter_script = TRUE;
@@ -2392,6 +2514,21 @@ static void test_procedures(void)
     hres = IActiveScriptParseProcedure2_ParseProcedureText(parse_proc, NULL, NULL, L"", NULL, NULL, NULL, 0, 0, 0, &disp);
     ok(hres == S_OK, "ParseProcedureText failed: %08lx\n", hres);
     IDispatch_Release(disp);
+
+    /* Unlike script text, procedure text does not skip a leading BOM */
+    str = SysAllocString(L"\xfeff""dim x\n");
+    SET_EXPECT(OnScriptError);
+    hres = IActiveScriptParseProcedure2_ParseProcedureText(parse_proc, str, NULL, L"", NULL, NULL, NULL, 0, 0, 0, &disp);
+    ok(hres == MAKE_VBSERROR(1032), "ParseProcedureText returned: %08lx\n", hres);
+    CHECK_CALLED(OnScriptError);
+    SysFreeString(str);
+
+    str = SysAllocString(L"\xfffe""dim x\n");
+    SET_EXPECT(OnScriptError);
+    hres = IActiveScriptParseProcedure2_ParseProcedureText(parse_proc, str, NULL, L"", NULL, NULL, NULL, 0, 0, 0, &disp);
+    ok(hres == MAKE_VBSERROR(1032), "ParseProcedureText returned: %08lx\n", hres);
+    CHECK_CALLED(OnScriptError);
+    SysFreeString(str);
 
     proc = parse_procedure(parse_proc, L"dim x\nif true then x=false", 0);
 
@@ -2523,12 +2660,10 @@ static void test_callbacks(void)
     ok(hres == S_OK, "GetExceptionInfo returned %08lx\n", hres);
     ok(!ei.wCode, "wCode = %x\n", ei.wCode);
     ok(!ei.wReserved, "wReserved = %x\n", ei.wReserved);
-    if(is_english) {
-        ok(!wcscmp(ei.bstrSource, L"Microsoft VBScript runtime error"),
-           "bstrSource = %s\n", wine_dbgstr_w(ei.bstrSource));
-        ok(!wcscmp(ei.bstrDescription, L"Unknown runtime error"),
-           "bstrDescription = %s\n", wine_dbgstr_w(ei.bstrDescription));
-    }
+    ok(!wcscmp(ei.bstrSource, L"Microsoft VBScript runtime error"),
+        "bstrSource = %s\n", wine_dbgstr_w(ei.bstrSource));
+    ok(!wcscmp(ei.bstrDescription, L"Unknown runtime error"),
+        "bstrDescription = %s\n", wine_dbgstr_w(ei.bstrDescription));
     ok(!ei.bstrHelpFile, "bstrHelpFile = %s\n", wine_dbgstr_w(ei.bstrHelpFile));
     ok(!ei.dwHelpContext, "dwHelpContext = %lx\n", ei.dwHelpContext);
     ok(!ei.pvReserved, "pvReserved = %p\n", ei.pvReserved);
@@ -2604,12 +2739,10 @@ static void test_callbacks(void)
     ok(hres == S_OK, "GetExceptionInfo returned %08lx\n", hres);
     ok(!ei.wCode, "wCode = %x\n", ei.wCode);
     ok(!ei.wReserved, "wReserved = %x\n", ei.wReserved);
-    if(is_english) {
-        ok(!wcscmp(ei.bstrSource, L"Microsoft VBScript runtime error"),
-           "bstrSource = %s\n", wine_dbgstr_w(ei.bstrSource));
-        ok(!wcscmp(ei.bstrDescription, L"Class doesn't support Automation"),
-           "bstrDescription = %s\n", wine_dbgstr_w(ei.bstrDescription));
-    }
+    ok(!wcscmp(ei.bstrSource, L"Microsoft VBScript runtime error"),
+        "bstrSource = %s\n", wine_dbgstr_w(ei.bstrSource));
+    ok(!wcscmp(ei.bstrDescription, L"Class doesn't support Automation"),
+        "bstrDescription = %s\n", wine_dbgstr_w(ei.bstrDescription));
     ok(!ei.bstrHelpFile, "bstrHelpFile = %s\n", wine_dbgstr_w(ei.bstrHelpFile));
     ok(!ei.dwHelpContext, "dwHelpContext = %lx\n", ei.dwHelpContext);
     ok(!ei.pvReserved, "pvReserved = %p\n", ei.pvReserved);
@@ -2630,11 +2763,9 @@ static void test_callbacks(void)
     ok(hres == S_OK, "GetExceptionInfo returned %08lx\n", hres);
     ok(!ei.wCode, "wCode = %x\n", ei.wCode);
     ok(!ei.wReserved, "wReserved = %x\n", ei.wReserved);
-    if(is_english) {
-        ok(!wcscmp(ei.bstrSource, L"test src"), "bstrSource = %s\n", wine_dbgstr_w(ei.bstrSource));
-        ok(!wcscmp(ei.bstrDescription, L"Class doesn't support Automation"),
-           "bstrDescription = %s\n", wine_dbgstr_w(ei.bstrDescription));
-    }
+    ok(!wcscmp(ei.bstrSource, L"test src"), "bstrSource = %s\n", wine_dbgstr_w(ei.bstrSource));
+    ok(!wcscmp(ei.bstrDescription, L"Class doesn't support Automation"),
+        "bstrDescription = %s\n", wine_dbgstr_w(ei.bstrDescription));
     ok(!ei.bstrHelpFile, "bstrHelpFile = %s\n", wine_dbgstr_w(ei.bstrHelpFile));
     ok(!ei.dwHelpContext, "dwHelpContext = %lx\n", ei.dwHelpContext);
     ok(!ei.pvReserved, "pvReserved = %p\n", ei.pvReserved);
@@ -2655,11 +2786,9 @@ static void test_callbacks(void)
     ok(hres == S_OK, "GetExceptionInfo returned %08lx\n", hres);
     ok(!ei.wCode, "wCode = %x\n", ei.wCode);
     ok(!ei.wReserved, "wReserved = %x\n", ei.wReserved);
-    if(is_english) {
-        ok(!ei.bstrSource, "bstrSource = %s\n", wine_dbgstr_w(ei.bstrSource));
-        ok(!wcscmp(ei.bstrDescription, L"test desc"),
-           "bstrDescription = %s\n", wine_dbgstr_w(ei.bstrDescription));
-    }
+    ok(!ei.bstrSource, "bstrSource = %s\n", wine_dbgstr_w(ei.bstrSource));
+    ok(!wcscmp(ei.bstrDescription, L"test desc"),
+        "bstrDescription = %s\n", wine_dbgstr_w(ei.bstrDescription));
     ok(!ei.bstrHelpFile, "bstrHelpFile = %s\n", wine_dbgstr_w(ei.bstrHelpFile));
     ok(!ei.dwHelpContext, "dwHelpContext = %lx\n", ei.dwHelpContext);
     ok(!ei.pvReserved, "pvReserved = %p\n", ei.pvReserved);
@@ -2680,11 +2809,9 @@ static void test_callbacks(void)
     ok(hres == S_OK, "GetExceptionInfo returned %08lx\n", hres);
     ok(!ei.wCode, "wCode = %x\n", ei.wCode);
     ok(!ei.wReserved, "wReserved = %x\n", ei.wReserved);
-    if(is_english) {
-        ok(!wcscmp(ei.bstrSource, L"test src"), "bstrSource = %s\n", wine_dbgstr_w(ei.bstrSource));
-        ok(!wcscmp(ei.bstrDescription, L"test desc"),
-           "bstrDescription = %s\n", wine_dbgstr_w(ei.bstrDescription));
-    }
+    ok(!wcscmp(ei.bstrSource, L"test src"), "bstrSource = %s\n", wine_dbgstr_w(ei.bstrSource));
+    ok(!wcscmp(ei.bstrDescription, L"test desc"),
+        "bstrDescription = %s\n", wine_dbgstr_w(ei.bstrDescription));
     ok(!ei.bstrHelpFile, "bstrHelpFile = %s\n", wine_dbgstr_w(ei.bstrHelpFile));
     ok(!ei.dwHelpContext, "dwHelpContext = %lx\n", ei.dwHelpContext);
     ok(!ei.pvReserved, "pvReserved = %p\n", ei.pvReserved);
@@ -2705,12 +2832,10 @@ static void test_callbacks(void)
     ok(hres == S_OK, "GetExceptionInfo returned %08lx\n", hres);
     ok(!ei.wCode, "wCode = %x\n", ei.wCode);
     ok(!ei.wReserved, "wReserved = %x\n", ei.wReserved);
-    if(is_english) {
-        ok(!ei.bstrSource,
-           "bstrSource = %s\n", wine_dbgstr_w(ei.bstrSource));
-        ok(!ei.bstrDescription,
-           "bstrDescription = %s\n", wine_dbgstr_w(ei.bstrDescription));
-    }
+    ok(!ei.bstrSource,
+        "bstrSource = %s\n", wine_dbgstr_w(ei.bstrSource));
+    ok(!ei.bstrDescription,
+        "bstrDescription = %s\n", wine_dbgstr_w(ei.bstrDescription));
     ok(!ei.bstrHelpFile, "bstrHelpFile = %s\n", wine_dbgstr_w(ei.bstrHelpFile));
     ok(!ei.dwHelpContext, "dwHelpContext = %lx\n", ei.dwHelpContext);
     ok(!ei.pvReserved, "pvReserved = %p\n", ei.pvReserved);
@@ -2945,7 +3070,19 @@ static void test_parse_errors(void)
             /* Hex literal overflow */
             L"x = &H100000001\n",
             0, 4,
-            L"x = &H100000001", S_OK
+            L"x = &H100000001", S_OK, 1002
+        },
+        {
+            /* Octal literal overflow */
+            L"x = &O40000000000\n",
+            0, 4,
+            L"x = &O40000000000", S_OK, 1002
+        },
+        {
+            /* Overflowing literal at the start of a statement */
+            L"x = 1\n&H100000000\n",
+            1, 0,
+            L"&H100000000", S_OK, -1024
         },
         {
             /* Unterminated string constant - error 1033 */
@@ -2962,6 +3099,12 @@ static void test_parse_errors(void)
         {
             /* Name redefined - error 1041 */
             L"Dim a\nDim a\n",
+            1, 4,
+            NULL, S_OK, 1041
+        },
+        {
+            /* A global Sub collides with a global Dim of the same name - error 1041 */
+            L"Dim s\nSub S\nEnd Sub\n",
             1, 4,
             NULL, S_OK, 1041
         },
@@ -3120,6 +3263,41 @@ static void test_parse_errors(void)
             L"Class C\nDefault Private Function f()\nf = 1\nEnd Function\nEnd Class\n",
             1, 0,
             NULL, S_OK, 1057
+        },
+        {
+            L"Class C\nDefault Sub f\nEnd Sub\nEnd Class\n",
+            1, 0,
+            NULL, S_OK, 1057
+        },
+        {
+            L"Class C\nDefault x\nEnd Class\n",
+            1, 0,
+            NULL, S_OK, 1057
+        },
+        {
+            L"Class C\nPublic Default Property x\nEnd Class\n",
+            1, 24,
+            NULL, S_OK, 1049
+        },
+        {
+            L"Class C\nPublic Default Property\nEnd Class\n",
+            1, 23,
+            NULL, S_OK, 1049
+        },
+        {
+            L"Public Property Get x\nEnd Property\n",
+            0, 16,
+            NULL, S_OK, 1048
+        },
+        {
+            L"Class C\n"
+            "Public Default Function f\n"
+            "End Function\n"
+            "Public Default Property Get p\n"
+            "End Property\n"
+            "End Class\n",
+            3, 15,
+            NULL, S_OK, 1052
         },
         {
             /* Unterminated date literal */
@@ -3476,6 +3654,213 @@ static void test_parse_errors(void)
             L"Dim x\nFor Each x.y In Array(1)\nNext\n",
             1, 13,
             NULL, S_OK, 1040
+        },
+        {
+            /* Assignment to an expression in parentheses - error 1024 */
+            L"Dim x\n  (x) = 1\n",
+            1, 2,
+            L"  (x) = 1", S_OK, 1024
+        },
+        {
+            /* Duplicate parameter name - error 1041 */
+            L"Sub S(a, A)\nEnd Sub\n",
+            0, 9,
+            L"Sub S(a, A)", S_OK, 1041
+        },
+        {
+            L"Sub S(ByVal a, ByRef a)\nEnd Sub\n",
+            0, 21,
+            L"Sub S(ByVal a, ByRef a)", S_OK, 1041
+        },
+        {
+            /* Parameter named like its procedure - error 1041 */
+            L"Function F(F)\nEnd Function\n",
+            0, 11,
+            L"Function F(F)", S_OK, 1041
+        },
+        {
+            L"Sub S(a, b, s)\nEnd Sub\n",
+            0, 12,
+            L"Sub S(a, b, s)", S_OK, 1041
+        },
+        {
+            L"Class C\n  Public Property Let P(a, P)\n  End Property\nEnd Class\n",
+            1, 27,
+            L"  Public Property Let P(a, P)", S_OK, 1041
+        },
+        {
+            /* Variable declared twice in one Dim statement - error 1041 */
+            L"Sub S\n  Dim a, b, A\nEnd Sub\n",
+            1, 12,
+            L"  Dim a, b, A", S_OK, 1041
+        },
+        {
+            L"Dim a(1), a\n",
+            0, 10,
+            L"Dim a(1), a", S_OK, 1041
+        },
+        {
+            /* Local variable named like its function - error 1041 */
+            L"Function F\n  Dim F\nEnd Function\n",
+            1, 6,
+            L"  Dim F", S_OK, 1041
+        },
+        {
+            L"Function F\n  Const F = 1\nEnd Function\n",
+            1, 8,
+            L"  Const F = 1", S_OK, 1041
+        },
+        {
+            L"Class C\n  Property Let P(v)\n    Dim P\n  End Property\nEnd Class\n",
+            2, 8,
+            L"    Dim P", S_OK, 1041
+        },
+        {
+            /* Class variable declared twice - error 1041 */
+            L"Class C\n  Public a\n  Public A\nEnd Class\n",
+            2, 9,
+            L"  Public A", S_OK, 1041
+        },
+        {
+            L"Class C\n  Public a\n  Dim a\nEnd Class\n",
+            2, 6,
+            L"  Dim a", S_OK, 1041
+        },
+        {
+            L"Class C\n  Dim a, a\nEnd Class\n",
+            1, 9,
+            L"  Dim a, a", S_OK, 1041
+        },
+        {
+            L"Class C\n  Public a(2)\n  Private a\nEnd Class\n",
+            2, 10,
+            L"  Private a", S_OK, 1041
+        },
+        {
+            /* Declaration of a name that a ReDim declared - error 1041 */
+            L"Sub S\n  ReDim a(2)\n  Dim a\nEnd Sub\n",
+            2, 6,
+            L"  Dim a", S_OK, 1041
+        },
+        {
+            L"Sub S\n  ReDim Preserve a(2), b(3)\n  Dim B\nEnd Sub\n",
+            2, 6,
+            L"  Dim B", S_OK, 1041
+        },
+        {
+            L"Sub S\n  ReDim a(1)\n  ReDim a(2)\n  Const a = 1\nEnd Sub\n",
+            3, 8,
+            L"  Const a = 1", S_OK, 1041
+        },
+        {
+            L"Dim g\nSub S\n  ReDim g(2)\n  Dim g\nEnd Sub\n",
+            3, 6,
+            L"  Dim g", S_OK, 1041
+        },
+        {
+            L"Class C\n  Public a\n  Sub S\n    ReDim a(2)\n    Dim a\n  End Sub\nEnd Class\n",
+            4, 8,
+            L"    Dim a", S_OK, 1041
+        },
+        {
+            L"ReDim a(2)\nDim a\n",
+            1, 4,
+            L"Dim a", S_OK, 1041
+        },
+        {
+            L"ReDim a(2)\nConst a = 1\n",
+            1, 6,
+            L"Const a = 1", S_OK, 1041
+        },
+        {
+            L"ReDim a(2)\nSub a\nEnd Sub\n",
+            1, 4,
+            L"Sub a", S_OK, 1041
+        },
+        {
+            L"Sub a\nEnd Sub\nReDim a(2)\n",
+            2, 6,
+            L"ReDim a(2)", S_OK, 1041
+        },
+        {
+            L"ReDim a(2)\nClass a\nEnd Class\n",
+            1, 6,
+            L"Class a", S_OK, 1041
+        },
+        {
+            L"Class a\nEnd Class\nReDim a(2)\n",
+            2, 6,
+            L"ReDim a(2)", S_OK, 1041
+        },
+        {
+            /* A dot separated from a literal is not a member access */
+            L"Dim x, y\nWith x\ny = \"s\" .p\nEnd With\n",
+            2, 8,
+            L"y = \"s\" .p", S_OK
+        },
+        {
+            /* Member access on a literal can't start a statement - error 1024 */
+            L"Dim x\n  \"s\".p = 1\n",
+            1, 2,
+            L"  \"s\".p = 1", S_OK, 1024
+        },
+        {
+            /* Arguments after a call with empty parentheses - error 1025 */
+            L"Sub f\nEnd Sub\nf(),0\n",
+            2, 3,
+            L"f(),0", S_OK, 1025
+        },
+        {
+            L"Sub f\nEnd Sub\nf() 0\n",
+            2, 4,
+            L"f() 0", S_OK, 1025
+        },
+        {
+            /* An operator after a call with empty parentheses - error 1025 */
+            L"Sub f\nEnd Sub\nf() + 1\n",
+            2, 4,
+            L"f() + 1", S_OK, 1025
+        },
+        {
+            /* Missing comma after a parenthesized first argument - error 1025 */
+            L"Sub f(a, b)\nEnd Sub\nf(1) 0\n",
+            2, 5,
+            L"f(1) 0", S_OK, 1025
+        },
+        {
+            L"Dim o\no.M(),0\n",
+            1, 5,
+            L"o.M(),0", S_OK, 1025
+        },
+        {
+            /* Whitespace between a with-statement dot and the member name */
+            L"With x\n. y = 1\nEnd With\n",
+            1, 2,
+            L". y = 1", S_OK, 1002
+        },
+        {
+            /* Only a single leading BOM is skipped */
+            L"\xfeff\xfeff""x = 1\n",
+            0, 0,
+            NULL, S_OK, 1032
+        },
+        {
+            /* A byte-swapped BOM after a BOM */
+            L"\xfeff\xfffe""x = 1\n",
+            0, 0,
+            NULL, S_OK, 1032
+        },
+        {
+            /* BOM after leading whitespace */
+            L" \xfeff""x = 1\n",
+            0, 1,
+            NULL, S_OK, 1032
+        },
+        {
+            /* BOM at the start of a later line */
+            L"x = 1\n\xfeff""y = 2\n",
+            1, 0,
+            NULL, S_OK, 1032
         }
     };
     HRESULT hres;
@@ -3512,6 +3897,251 @@ static void test_parse_errors(void)
     }
     SysFreeString(error_source_line);
     error_source_line = NULL;
+}
+
+static void test_redefine_scope(void)
+{
+    static const WCHAR *valid[] = {
+        /* a local Dim may shadow a global Sub */
+        L"Sub S\nEnd Sub\nSub Other\nDim s\nEnd Sub\n",
+        /* a local Const may shadow a global Sub */
+        L"Sub S\nEnd Sub\nSub Other\nConst s = 1\nEnd Sub\n",
+        /* a Class name does not collide with a local Dim of another Sub */
+        L"Class S\nEnd Class\nSub Other\nDim s\nEnd Sub\n",
+        L"Sub Other\nDim s\nEnd Sub\nClass S\nEnd Class\n",
+        /* a class method may be named like a local of another method */
+        L"Class C\nSub A\nDim b\nConst c = 1\nEnd Sub\nSub b\nEnd Sub\nSub c\nEnd Sub\nEnd Class\n",
+        L"Class C\nSub A\nReDim b(1)\nEnd Sub\nSub b\nEnd Sub\nEnd Class\n",
+        /* a ReDim of a declared name does not declare it again */
+        L"Sub S\nDim a()\nReDim a(2)\nReDim a(3), a(4)\nEnd Sub\n",
+        L"Sub S(a)\nReDim a(2)\nEnd Sub\n",
+        L"Sub S\nConst a = 1\nReDim a(2)\nEnd Sub\n",
+        L"Function F\nReDim F(2)\nEnd Function\nSub S\nDim F\nEnd Sub\n",
+        L"Sub S\nReDim S(2)\nEnd Sub\n",
+        /* a class property may follow a method of the same name */
+        L"Class C\nSub a\nEnd Sub\nProperty Get a\nEnd Property\nProperty Let a(v)\nEnd Property\nEnd Class\n",
+        L"Class C\nFunction a(x, y)\nEnd Function\nProperty Get a\nEnd Property\nEnd Class\n",
+        L"Class C\nSub a\nEnd Sub\nProperty Set a(v)\nEnd Property\nEnd Class\n",
+    };
+    /* A class member lives in a separate namespace, so its name may collide
+     * with a global Dim or Const. Each script also calls the member to prove
+     * it stays usable. */
+    static const WCHAR *valid_class_member[] = {
+        L"Class C\nPublic Function M\nM = 42\nEnd Function\nEnd Class\n"
+        L"Dim M\nDim o : Set o = New C\nCall ok(o.M = 42, \"o.M = \" & o.M)\n",
+        L"Class C\nPublic Function M\nM = 42\nEnd Function\nEnd Class\n"
+        L"Const M = 7\nDim o : Set o = New C\nCall ok(o.M = 42, \"o.M = \" & o.M)\n",
+    };
+    HRESULT hres;
+    unsigned i;
+
+    for (i = 0; i < ARRAY_SIZE(valid); i++) {
+        hres = parse_script_wr(valid[i]);
+        ok(hres == S_OK, "[%u] parse returned %08lx\n", i, hres);
+    }
+
+    for (i = 0; i < ARRAY_SIZE(valid_class_member); i++) {
+        hres = parse_script_wr(valid_class_member[i]);
+        ok(hres == S_OK, "[%u] class member parse returned %08lx\n", i, hres);
+    }
+}
+
+static void test_getref_error_reporting(void)
+{
+    /* An error raised inside a function reference obtained from GetRef, when
+     * the reference is called from script under the caller's On Error Resume
+     * Next, must propagate to that caller rather than be reported to the host. */
+    static const WCHAR *src =
+        L"Dim cb : Set cb = GetRef(\"RaisesError\")\n"
+        L"Sub CallIndirect\n"
+        L"    On Error Resume Next\n"
+        L"    cb\n"
+        L"    On Error Goto 0\n"
+        L"End Sub\n"
+        L"Sub RaisesError\n"
+        L"    Err.Raise 5\n"
+        L"End Sub\n"
+        L"CallIndirect\n";
+    HRESULT hres;
+
+    SET_EXPECT(OnScriptError);
+    hres = parse_script_wr(src);
+    ok(hres == S_OK, "parse_script_wr returned %08lx\n", hres);
+    ok(!called_OnScriptError,
+        "error in a GetRef reference under the caller's On Error Resume Next was reported to the host\n");
+    CLEAR_CALLED(OnScriptError);
+}
+
+static void test_getref_external_caller_error(void)
+{
+    static const WCHAR *src =
+        L"Dim cb : Set cb = GetRef(\"RaisesError\")\n"
+        L"Sub RaisesError\n"
+        L"    Err.Raise 5\n"
+        L"End Sub\n"
+        L"Call invokeDisp(cb)\n";
+    HRESULT hres;
+
+    SET_EXPECT(OnScriptError);
+    hres = parse_script_wr(src);
+    ok(hres == S_OK, "parse_script_wr returned %08lx\n", hres);
+    CHECK_CALLED(OnScriptError);
+}
+
+static void test_external_caller_method_error(void)
+{
+    static const WCHAR *src =
+        L"Class C\n"
+        L"    Public Sub raiser\n"
+        L"        Err.Raise 5\n"
+        L"    End Sub\n"
+        L"End Class\n"
+        L"Call invokeMethod(new C)\n";
+    HRESULT hres;
+
+    SET_EXPECT(OnScriptError);
+    hres = parse_script_wr(src);
+    ok(hres == S_OK, "parse_script_wr returned %08lx\n", hres);
+    CHECK_CALLED(OnScriptError);
+}
+
+static void test_class_decl_scope(void)
+{
+    static const struct {
+        const WCHAR *src;
+        BOOL expect_ok;     /* whether the script should compile */
+        USHORT error_code;  /* expected error number when it should not */
+        ULONG error_line;   /* expected 0-based error line when it should not */
+    } tests[] = {
+        { L"Dim x : Class C\nPublic v\nEnd Class\n", TRUE },
+        { L"Sub S\nClass C\nEnd Class\nEnd Sub\n", FALSE, 1002, 1 },
+        { L"If True Then\nClass C\nEnd Class\nEnd If\n", FALSE, 1002, 1 },
+        { L"Class C\nEnd Class\nDim x : Class C\nEnd Class\n", FALSE, 1041, 2 },
+    };
+    HRESULT hres;
+    unsigned i;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++) {
+        error_line = ~0;
+        error_code = 0;
+        onerror_hres = S_OK;
+        SET_EXPECT(OnScriptError);
+        hres = parse_script_wr(tests[i].src);
+        CLEAR_CALLED(OnScriptError);
+
+        if (tests[i].expect_ok)
+            ok(hres == S_OK, "[%u] %s: hres=%08lx\n", i, wine_dbgstr_w(tests[i].src), hres);
+        else
+            ok(FAILED(hres) && error_code == tests[i].error_code && error_line == tests[i].error_line,
+               "[%u] %s: hres=%08lx code=%u line=%lu\n", i, wine_dbgstr_w(tests[i].src),
+               hres, error_code, error_line);
+    }
+}
+
+/* Like a Class, a Sub or Function is only valid at script global scope (a
+   global If/Select block hoists it, a loop or procedure body does not). Native
+   rejects the disallowed cases; the parser does not yet, so these are todo. */
+static void test_sub_decl_scope(void)
+{
+    static const struct {
+        const WCHAR *src;
+        BOOL expect_ok;     /* whether the script should compile */
+        USHORT error_code;  /* expected native error number when it should not */
+        ULONG error_line;   /* expected 0-based native error line when it should not */
+        BOOL todo;          /* the parser does not yet reject this case */
+    } tests[] = {
+        { L"If False Then\nSub S\nEnd Sub\nEnd If\nCall S\n", TRUE, 0, 0, FALSE },
+        { L"Select Case 1\nCase 1\nSub S\nEnd Sub\nEnd Select\nCall S\n", TRUE, 0, 0, FALSE },
+        { L"Sub S\nSub T\nEnd Sub\nEnd Sub\n", FALSE, 1002, 1, TRUE },
+        { L"For i = 1 To 1\nSub S\nEnd Sub\nNext\n", FALSE, 1002, 1, TRUE },
+    };
+    HRESULT hres;
+    unsigned i;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++) {
+        error_line = ~0;
+        error_code = 0;
+        onerror_hres = S_OK;
+        SET_EXPECT(OnScriptError);
+        hres = parse_script_wr(tests[i].src);
+        CLEAR_CALLED(OnScriptError);
+
+        if (tests[i].expect_ok)
+            ok(hres == S_OK, "[%u] %s: hres=%08lx\n", i, wine_dbgstr_w(tests[i].src), hres);
+        else
+            todo_wine_if(tests[i].todo)
+            ok(FAILED(hres) && error_code == tests[i].error_code && error_line == tests[i].error_line,
+               "[%u] %s: hres=%08lx code=%u line=%lu\n", i, wine_dbgstr_w(tests[i].src),
+               hres, error_code, error_line);
+    }
+}
+
+static void test_named_item_builtin_shadowing(void)
+{
+    IActiveScriptParse *parser;
+    IActiveScript *engine;
+    BSTR str;
+    HRESULT hres;
+
+    strict_dispid_check = FALSE;
+
+    engine = create_and_init_script(SCRIPTITEM_GLOBALMEMBERS, TRUE);
+    if(!engine)
+        return;
+
+    hres = IActiveScript_QueryInterface(engine, &IID_IActiveScriptParse, (void**)&parser);
+    ok(hres == S_OK, "Could not get IActiveScriptParse: %08lx\n", hres);
+
+    hres = IActiveScript_AddNamedItem(engine, L"Trim", SCRIPTITEM_ISVISIBLE);
+    ok(hres == S_OK, "AddNamedItem failed: %08lx\n", hres);
+
+    str = SysAllocString(L"Call ok(getVT(Trim) = \"VT_DISPATCH\", \"getVT(Trim) = \" & getVT(Trim))\n"
+                         L"Trim.propput = 1\n");
+    SET_EXPECT(testobj_propput_d);
+    SET_EXPECT(testobj_propput_i);
+    hres = IActiveScriptParse_ParseScriptText(parser, str, NULL, NULL, NULL, 0, 0, 0, NULL, NULL);
+    ok(hres == S_OK, "ParseScriptText failed: %08lx\n", hres);
+    CHECK_CALLED(testobj_propput_d);
+    CHECK_CALLED(testobj_propput_i);
+    SysFreeString(str);
+
+    IActiveScriptParse_Release(parser);
+    close_script(engine);
+}
+
+/* Native counts '\n', '\r' and '\r\n' as line endings, so a '\n\r' pair is
+   two. Each script ends with a failing statement preceded by two separators,
+   and the reported 0-based error line is the number of line endings before
+   it: 2 for the single-break styles, 4 for the doubled '\n\r' and '\r\r'. */
+static void test_error_line_endings(void)
+{
+    static const struct {
+        const WCHAR *src;
+        ULONG error_line;
+    } tests[] = {
+        { L"' a\n' b\nx = 1 \\ 0\n",             2 },
+        { L"' a\r\n' b\r\nx = 1 \\ 0\r\n",       2 },
+        { L"' a\r' b\rx = 1 \\ 0\r",             2 },
+        { L"' a\n' b\rx = 1 \\ 0\r",             2 },
+        { L"' a\r' b\nx = 1 \\ 0\n",             2 },
+        { L"' a\n\r' b\n\rx = 1 \\ 0\n\r",       4 },
+        { L"' a\r\r' b\r\rx = 1 \\ 0\r\r",       4 },
+        { L"' a\r\n' b\rx = 1 \\ 0\r\n",         2 },
+    };
+    HRESULT hres;
+    unsigned i;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++) {
+        error_line = ~0;
+        error_code = 0;
+        onerror_hres = S_OK;
+        SET_EXPECT(OnScriptError);
+        hres = parse_script_wr(tests[i].src);
+        CLEAR_CALLED(OnScriptError);
+        ok(hres == 0x80020101 && error_code == 11 && error_line == tests[i].error_line,
+           "[%u] %s: hres=%08lx code=%u line=%lu\n", i, wine_dbgstr_w(tests[i].src),
+           hres, error_code, error_line);
+    }
 }
 
 static void test_msgbox(void)
@@ -3680,6 +4310,15 @@ static void test_isexpression(void)
     hres = IActiveScriptParse_ParseScriptText(parser, str, NULL, NULL, NULL, 0, 0, SCRIPTTEXT_ISEXPRESSION, NULL, NULL);
     ok(hres == S_OK, "ParseScriptText failed: %08lx\n", hres);
 
+    hres = IActiveScriptParse_ParseScriptText(parser, str, NULL, NULL, NULL, 0, 0, SCRIPTTEXT_ISEXPRESSION, &var, NULL);
+    ok(hres == S_OK, "ParseScriptText failed: %08lx\n", hres);
+    ok(V_VT(&var) == VT_I2, "Expected VT_I2, got %s\n", vt2a(&var));
+    ok(V_I2(&var) == 13, "Expected 13, got %d\n", V_I2(&var));
+    VariantClear(&var);
+    SysFreeString(str);
+
+    /* A leading BOM is skipped in expressions */
+    str = SysAllocString(L"\xfeff""(1 + 7) * 2 - 3");
     hres = IActiveScriptParse_ParseScriptText(parser, str, NULL, NULL, NULL, 0, 0, SCRIPTTEXT_ISEXPRESSION, &var, NULL);
     ok(hres == S_OK, "ParseScriptText failed: %08lx\n", hres);
     ok(V_VT(&var) == VT_I2, "Expected VT_I2, got %s\n", vt2a(&var));
@@ -3936,6 +4575,12 @@ static void run_tests(void)
     parse_script_w(L"x\x0b""=\x0b""1\n");
     parse_script_w(L"x\x0c""=\x0c""1\n");
 
+    /* A single BOM at the start of the script text is skipped */
+    parse_script_w(L"\xfeff");
+    parse_script_w(L"\xfeff""dim x\n");
+    parse_script_w(L"\xfeff\n""dim x\n");
+    parse_script_w(L"\xfffe""dim x\n");
+
     SET_EXPECT(global_success_d);
     SET_EXPECT(global_success_i);
     parse_script_w(L"reportSuccess");
@@ -3995,7 +4640,7 @@ static void run_tests(void)
     CHECK_CALLED(global_setobj_i);
 
     hres = parse_script_wr(L"dim x\nx = testObj.rem");
-    ok(hres == S_OK, "use of 'rem' as dot identifier failed: %lx08\n", hres);
+    ok(hres == S_OK, "use of 'rem' as dot identifier failed: %08lx\n", hres);
 
     SET_EXPECT(testobj_propget_d);
     SET_EXPECT(testobj_propget_i);
@@ -4008,6 +4653,12 @@ static void run_tests(void)
     parse_script_w(L"testObj.propput = 1");
     CHECK_CALLED(testobj_propput_d);
     CHECK_CALLED(testobj_propput_i);
+
+    /* the builtin function wins over a global-members host property of the same name */
+    SET_EXPECT(OnScriptError);
+    hres = parse_script_wr(L"InputBox.propput = 1");
+    ok(hres == MAKE_VBSERROR(450), "InputBox.propput = 1 returned: %08lx\n", hres);
+    CHECK_CALLED(OnScriptError);
 
     SET_EXPECT(global_propargput_d);
     SET_EXPECT(global_propargput_i);
@@ -4063,6 +4714,7 @@ static void run_tests(void)
     parse_htmlscript(L" -->");
     parse_htmlscript(L"<!--\ndim x\nx=1\n-->\n");
     parse_htmlscript(L"<!--\ndim x\n-->\n<!--\nx=1\n-->\n");
+    parse_htmlscript(L"\xfeff""dim x\n");
 
     SET_EXPECT(OnScriptError);
     hres = parse_script_wr(L"<!--");
@@ -4082,6 +4734,18 @@ static void run_tests(void)
     CHECK_CALLED(collectionobj_newenum_i);
     CHECK_CALLED(Next);
     ok(next_cnt == 4, "next_cnt = %d\n", next_cnt);
+
+    testobj_classinfo = TRUE;
+    testobj_gettypeinfo_cnt = 0;
+    SET_EXPECT(testobj_getclassinfo);
+    parse_script_w(L"x = TypeName(testObj)\nCall ok(x = \"Object\", \"TypeName(testObj) = \" & x)");
+    CHECK_CALLED(testobj_getclassinfo);
+    ok(!testobj_gettypeinfo_cnt, "GetTypeInfo called %d times\n", testobj_gettypeinfo_cnt);
+
+    testobj_classinfo = FALSE;
+    testobj_gettypeinfo_cnt = 0;
+    parse_script_w(L"x = TypeName(testObj)\nCall ok(x = \"Object\", \"TypeName(testObj) = \" & x)");
+    ok(testobj_gettypeinfo_cnt == 1, "GetTypeInfo called %d times\n", testobj_gettypeinfo_cnt);
 
     parse_script_w(L"x = 1\n Call ok(x = 1, \"x = \" & x)");
 
@@ -4207,9 +4871,17 @@ static void run_tests(void)
     test_procedures();
     test_gc();
     test_msgbox();
+    test_named_item_builtin_shadowing();
     test_isexpression();
     test_option_explicit_errors();
     test_parse_errors();
+    test_class_decl_scope();
+    test_sub_decl_scope();
+    test_error_line_endings();
+    test_redefine_scope();
+    test_getref_error_reporting();
+    test_getref_external_caller_error();
+    test_external_caller_method_error();
     test_parse_context();
     test_callbacks();
     test_multiple_parse();

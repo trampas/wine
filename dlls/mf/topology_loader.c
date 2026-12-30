@@ -341,13 +341,8 @@ static HRESULT update_media_type_from_upstream(IMFMediaType *media_type, IMFMedi
 
     /* propagate common audio attributes */
     media_type_try_copy_attr(media_type, upstream_type, &MF_MT_AUDIO_NUM_CHANNELS, &hr);
-    media_type_try_copy_attr(media_type, upstream_type, &MF_MT_AUDIO_BLOCK_ALIGNMENT, &hr);
     media_type_try_copy_attr(media_type, upstream_type, &MF_MT_AUDIO_BITS_PER_SAMPLE, &hr);
     media_type_try_copy_attr(media_type, upstream_type, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &hr);
-    media_type_try_copy_attr(media_type, upstream_type, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &hr);
-    media_type_try_copy_attr(media_type, upstream_type, &MF_MT_AUDIO_CHANNEL_MASK, &hr);
-    media_type_try_copy_attr(media_type, upstream_type, &MF_MT_AUDIO_SAMPLES_PER_BLOCK, &hr);
-    media_type_try_copy_attr(media_type, upstream_type, &MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, &hr);
 
     return hr;
 }
@@ -806,6 +801,7 @@ static HRESULT topology_branch_connect_optional_chain(IMFTopology *topology, str
     while (SUCCEEDED(hr) && node != branch->down.node)
     {
         IMFTopologyNode *tmp = node;
+        IMFMediaType *orig;
         UINT32 method;
 
         if (FAILED(IMFTopologyNode_GetUINT32(node, &MF_TOPONODE_CONNECT_METHOD, &method)))
@@ -816,18 +812,25 @@ static HRESULT topology_branch_connect_optional_chain(IMFTopology *topology, str
          * downstream of them. Support for upstream insertion is untested in native, but seems unlikely to work. */
         if (FAILED(hr = topology_branch_create_for_input(down_node, down_stream, &current)))
             break;
+        if (FAILED(hr = IMFMediaTypeHandler_GetCurrentMediaType(current->up.handler, &orig)))
+        {
+            topology_branch_destroy(current);
+            break;
+        }
+
         if (SUCCEEDED(hr = topology_branch_create_optional(topology, current, node, stream, &up_branch, &down_branch)))
         {
             if (FAILED(hr = topology_branch_connect(topology, CONNECT_DIRECT, up_branch, NULL, !!method))
                     || FAILED(hr = topology_branch_connect(topology, CONNECT_DIRECT, down_branch, NULL, FALSE)))
             {
-                if (FAILED(hr = topology_branch_connect(topology, CONNECT_DIRECT, current, NULL, FALSE)))
+                if (FAILED(hr = topology_branch_connect_with_type(topology, current, orig)))
                     WARN("Failed to restore previous branch %s\n", debugstr_topology_branch(current));
                 IMFTopology_RemoveNode(topology, down_branch->up.node);
             }
             topology_branch_destroy(down_branch);
             topology_branch_destroy(up_branch);
         }
+        IMFMediaType_Release(orig);
         topology_branch_destroy(current);
 
         hr = IMFTopologyNode_GetOutput(tmp, 0, &node, &stream);
@@ -888,7 +891,7 @@ static BOOL topology_node_get_object_attributes(IMFTopologyNode *node, IMFAttrib
         return hr;
     }
 
-    return topology_node_get_object(node, &IID_IMFAttributes, (void **)&attributes);
+    return topology_node_get_object(node, &IID_IMFAttributes, (void **)attributes);
 }
 
 BOOL topology_node_is_d3d_aware(IMFTopologyNode *node)
@@ -995,7 +998,7 @@ HRESULT topology_node_set_device_manager(IMFTopologyNode *node, IUnknown *device
 
         for (i = 0; SUCCEEDED(hr) && i < count; i++)
         {
-            if (FAILED(IMFTopologyNode_GetInput(node, 0, &upstream, &output)))
+            if (FAILED(IMFTopologyNode_GetInput(node, i, &upstream, &output)))
                 continue;
 
             if (topology_node_is_d3d_aware(upstream))

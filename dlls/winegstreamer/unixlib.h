@@ -192,7 +192,7 @@ struct wg_sample
     UINT32 flags;
     UINT32 max_size;
     UINT32 size;
-    UINT32 stride;
+    INT32 stride;
     UINT64 data; /* pointer to user memory */
 };
 
@@ -218,10 +218,17 @@ struct wg_init_gstreamer_params
     UINT8 err_on;
 };
 
+enum wg_parser_create_flag
+{
+    WG_PARSER_CREATE_FLAG_NONE = 0,
+    WG_PARSER_CREATE_FLAG_OUTPUT_COMPRESSED = 1,
+    WG_PARSER_CREATE_FLAG_PTS_REBASED = 2,
+};
+
 struct wg_parser_create_params
 {
     wg_parser_t parser;
-    UINT8 output_compressed;
+    UINT32 flags;
     UINT8 err_on;
     UINT8 warn_on;
 };
@@ -335,7 +342,7 @@ struct wg_parser_stream_seek_params
 struct wg_transform_attrs
 {
     UINT32 output_plane_align;
-    UINT32 output_plane_stride;
+    INT32 output_plane_stride;
     UINT32 input_queue_length;
     BOOL allow_format_change;
     BOOL low_latency;

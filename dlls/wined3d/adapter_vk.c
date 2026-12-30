@@ -221,7 +221,6 @@ static void wined3d_disable_vulkan_features(struct wined3d_physical_device_info 
     dynamic_state3->extendedDynamicState3LineRasterizationMode = VK_FALSE;
     dynamic_state3->extendedDynamicState3LineStippleEnable = VK_FALSE;
     dynamic_state3->extendedDynamicState3LogicOpEnable = VK_FALSE;
-    dynamic_state3->extendedDynamicState3PolygonMode = VK_FALSE;
     dynamic_state3->extendedDynamicState3ProvokingVertexMode = VK_FALSE;
     dynamic_state3->extendedDynamicState3RasterizationStream = VK_FALSE;
     dynamic_state3->extendedDynamicState3RepresentativeFragmentTestEnable = VK_FALSE;
@@ -1394,13 +1393,23 @@ static HRESULT adapter_vk_create_rendertarget_view(const struct wined3d_view_des
         struct wined3d_rendertarget_view **view)
 {
     struct wined3d_rendertarget_view_vk *view_vk;
+    unsigned int view_count = 1;
     HRESULT hr;
 
     TRACE("desc %s, resource %p, parent %p, parent_ops %p, view %p.\n",
             wined3d_debug_view_desc(desc, resource), resource, parent, parent_ops, view);
 
-    if (!(view_vk = calloc(1, sizeof(*view_vk))))
+    if (resource->type != WINED3D_RTYPE_BUFFER)
+    {
+        struct wined3d_texture_vk *texture_vk = wined3d_texture_vk(texture_from_resource(resource));
+        if (texture_vk->t.swapchain)
+            view_count = texture_vk->t.swapchain->state.desc.backbuffer_count;
+    }
+
+    if (!(view_vk = calloc(1, offsetof(struct wined3d_rendertarget_view_vk, vk_image_view[view_count]))))
         return E_OUTOFMEMORY;
+
+    view_vk->view_count = view_count;
 
     if (FAILED(hr = wined3d_rendertarget_view_vk_init(view_vk, desc, resource, parent, parent_ops)))
     {
@@ -1519,11 +1528,17 @@ static void adapter_vk_destroy_rendertarget_view(struct wined3d_rendertarget_vie
 {
     struct wined3d_rendertarget_view_vk *view_vk = wined3d_rendertarget_view_vk(view);
     struct wined3d_resource *resource = view_vk->v.resource;
+    unsigned int i;
 
     TRACE("view_vk %p.\n", view_vk);
 
     wined3d_rendertarget_view_cleanup(&view_vk->v);
-    wined3d_view_vk_destroy(resource->device, NULL, &view_vk->vk_image_view,
+    for (i = view_vk->view_count - 1; i; --i)
+    {
+        wined3d_view_vk_destroy(resource->device, NULL, &view_vk->vk_image_view[i],
+                NULL, NULL, NULL, &view_vk->command_buffer_id, NULL);
+    }
+    wined3d_view_vk_destroy(resource->device, NULL, &view_vk->vk_image_view[0],
             NULL, NULL, NULL, &view_vk->command_buffer_id, view_vk);
 }
 
@@ -1933,7 +1948,7 @@ static const struct
 vulkan_instance_extensions[] =
 {
     {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME, VK_API_VERSION_1_1, FALSE},
-    {VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,                  VK_API_VERSION_1_1, FALSE},
+    {VK_KHR_EXTERNAL_FENCE_CAPABILITIES_EXTENSION_NAME,      VK_API_VERSION_1_1, FALSE},
     {VK_KHR_SURFACE_EXTENSION_NAME,                          ~0u,                TRUE},
     {VK_KHR_WIN32_SURFACE_EXTENSION_NAME,                    ~0u,                TRUE},
 };
@@ -2415,6 +2430,12 @@ static bool wined3d_adapter_vk_init_device_extensions(struct wined3d_adapter_vk 
         {VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME,       ~0u},
         {VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME,          ~0u},
         {VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,    ~0u},
+        {VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME,        ~0u},
+        /* FIXME: We don't use KHR_external_memory_win32 yet, but we do use
+         * KHR_external_memory_fd for VA support, and we need to enable the
+         * fd extension by enabling the win32 extension. */
+        {VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,             ~0u},
+        {VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,       ~0u},
         {VK_KHR_MAINTENANCE1_EXTENSION_NAME,                VK_API_VERSION_1_1, true},
         {VK_KHR_MAINTENANCE2_EXTENSION_NAME,                VK_API_VERSION_1_1},
         {VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME,VK_API_VERSION_1_2},
@@ -2609,7 +2630,15 @@ static BOOL wined3d_adapter_vk_init(struct wined3d_adapter_vk *adapter_vk,
     adapter->fragment_pipe = wined3d_spirv_fragment_pipe_init_vk();
     adapter->misc_state_template = misc_state_template_vk;
     adapter->shader_backend = wined3d_spirv_shader_backend_init_vk();
-    adapter->decoder_ops = &wined3d_decoder_vk_ops;
+
+    if (wined3d_settings.decoder_backend == WINED3D_DECODER_BACKEND_NONE)
+        adapter->decoder_ops = &wined3d_null_decoder_ops;
+    else if (wined3d_settings.decoder_backend == WINED3D_DECODER_BACKEND_VA
+            || (wined3d_settings.decoder_backend == WINED3D_DECODER_BACKEND_AUTO
+                    && !vk_info->supported[WINED3D_VK_KHR_VIDEO_DECODE_H264]))
+        adapter->decoder_ops = &wined3d_decoder_va_vk_ops;
+    else
+        adapter->decoder_ops = &wined3d_decoder_vk_ops;
 
     wined3d_adapter_vk_init_d3d_info(adapter_vk, wined3d_creation_flags);
 

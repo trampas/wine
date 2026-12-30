@@ -67,6 +67,7 @@ SOURCES = \
 	bthsdpdef.h \
 	cderr.h \
 	cdosys.idl \
+	cfapi.h \
 	cfg.h \
 	cfgmgr32.h \
 	cguid.h \
@@ -108,6 +109,7 @@ SOURCES = \
 	cryptdlg.h \
 	cryptuiapi.h \
 	cryptxml.h \
+	ctffunc.idl \
 	ctfutb.idl \
 	ctxtcall.idl \
 	custcntl.h \
@@ -121,12 +123,13 @@ SOURCES = \
 	d2d1effects.idl \
 	d2d1effects_1.idl \
 	d2d1effects_2.idl \
+	d2d1svg.idl \
 	d2dbasetypes.h \
 	d2derr.h \
 	d3d.h \
 	d3d10.idl \
 	d3d10_1.idl \
-	d3d10_1shader.h \
+	d3d10_1shader.idl \
 	d3d10effect.idl \
 	d3d10misc.h \
 	d3d10sdklayers.idl \
@@ -317,6 +320,7 @@ SOURCES = \
 	dxgidebug.idl \
 	dxgiformat.idl \
 	dxgitype.idl \
+	dxprogrammablecapture.idl \
 	dxva.h \
 	dxva2api.idl \
 	dxvahd.idl \
@@ -344,6 +348,8 @@ SOURCES = \
 	fileapi.h \
 	filter.idl \
 	fltdefs.h \
+	fltuser.h \
+	fltuserstructures.h \
 	fontsub.h \
 	fusion.idl \
 	gameinput.idl \
@@ -730,6 +736,8 @@ SOURCES = \
 	natupnp.idl \
 	nb30.h \
 	ncrypt.h \
+	ndattrib.idl \
+	ndfapi.h \
 	ndrtypes.h \
 	netcfgx.idl \
 	netcon.idl \
@@ -740,6 +748,7 @@ SOURCES = \
 	netlistmgr.idl \
 	newdev.h \
 	nldef.h \
+	notificationactivationcallback.idl \
 	npapi.h \
 	nserror.h \
 	nspapi.h \
@@ -798,6 +807,7 @@ SOURCES = \
 	powersetting.h \
 	powrprof.h \
 	prntvpt.h \
+	processsnapshot.h \
 	processthreadsapi.h \
 	profinfo.h \
 	proofofpossessioncookieinfo.idl \
@@ -861,6 +871,7 @@ SOURCES = \
 	rstvw.idl \
 	rstxsc.idl \
 	rtlsupportapi.h \
+	rtscom.idl \
 	rtutils.h \
 	rtworkq.idl \
 	sal.h \
@@ -941,7 +952,7 @@ SOURCES = \
 	tlogstg.idl \
 	tmschema.h \
 	tom.idl \
-	tpcshrd.h \
+	tpcshrd.idl \
 	traffic.h \
 	transact.idl \
 	trnjoi.idl \
@@ -1123,6 +1134,7 @@ SOURCES = \
 	wine/irpcss.idl \
 	wine/itss.idl \
 	wine/list.h \
+	wine/lsass.idl \
 	wine/mfinternal.idl \
 	wine/mmsystem16.h \
 	wine/mscvpdb.h \

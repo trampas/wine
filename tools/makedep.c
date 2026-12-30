@@ -98,7 +98,8 @@ struct incl_file
 #define FLAG_C_IMPLIB       0x01000000  /* file is part of an import library */
 #define FLAG_C_UNIX         0x02000000  /* file is part of a Unix library */
 #define FLAG_C_CXX          0x04000000  /* file uses C++ */
-#define FLAG_ARM64EC_X64    0x08000000  /* use x86_64 object on ARM64EC */
+#define FLAG_C_ASM          0x08000000  /* file uses assembly */
+#define FLAG_ARM64EC_X64    0x10000000  /* use x86_64 object on ARM64EC */
 
 static const struct
 {
@@ -137,6 +138,7 @@ static struct strarray lddll_flags;
 static struct strarray libs;
 static struct strarray enable_tests;
 static struct strarray external_dirs;
+static struct strarray disabled_dirs;
 static struct strarray cmdline_vars;
 static struct strarray subdirs;
 static struct strarray delay_import_libs;
@@ -150,6 +152,7 @@ static const char *fontforge;
 static const char *convert;
 static const char *flex;
 static const char *bison;
+static const char *nasm;
 static const char *rsvg;
 static const char *icotool;
 static const char *msgfmt;
@@ -157,6 +160,8 @@ static const char *ln_s;
 static const char *sed_cmd;
 static const char *wayland_scanner;
 static const char *sarif_converter;
+static const char *provisioning_profile;
+static const char *codesign;
 static const char *buildimage;
 static const char *runtest;
 static const char *install;
@@ -183,7 +188,6 @@ static struct strarray debug_flags[MAX_ARCHS];
 static struct strarray target_flags[MAX_ARCHS];
 static struct strarray extra_cflags[MAX_ARCHS];
 static struct strarray extra_cxxflags[MAX_ARCHS];
-static struct strarray disabled_dirs[MAX_ARCHS];
 static unsigned int native_archs[MAX_ARCHS];
 static unsigned int hybrid_archs[MAX_ARCHS];
 static struct strarray hybrid_target_flags[MAX_ARCHS];
@@ -218,6 +222,8 @@ struct makefile
     bool            external;
     bool            is_win16;
     bool            is_exe;
+    bool            noentry;
+    bool            nodefaultlibs;
     bool            disabled[MAX_ARCHS];
 
     /* values generated at output time */
@@ -487,6 +493,22 @@ static const char *get_base_name( const char *name )
 
 
 /*******************************************************************
+ *         skip_initial_dir
+ */
+static const char *skip_initial_dir( const char *name, const char *dir )
+{
+    unsigned int len = strlen( dir );
+
+    if (!strncmp( name, dir, len ) && (!name[len] || name[len] == '/'))
+    {
+        while (name[len] == '/') len++;
+        return name + len;
+    }
+    return NULL;
+}
+
+
+/*******************************************************************
  *         replace_filename
  */
 static char *replace_filename( const char *path, const char *name )
@@ -552,6 +574,7 @@ static char *concat_paths( const char *base, const char *path )
 {
     int i, len;
     char *ret;
+    const char *p;
 
     if (!base || !base[0]) return xstrdup( path && path[0] ? path : "." );
     if (!path || !path[0]) return xstrdup( base );
@@ -559,15 +582,11 @@ static char *concat_paths( const char *base, const char *path )
 
     len = strlen( base );
     while (len && base[len - 1] == '/') len--;
-    while (len && !strncmp( path, "..", 2 ) && (!path[2] || path[2] == '/'))
+    while (len && (p = skip_initial_dir( path, ".." )))
     {
         for (i = len; i > 0; i--) if (base[i - 1] == '/') break;
         if (i == len - 2 && !memcmp( base + i, "..", 2 )) break;  /* we can't go up if we already have ".." */
-        if (i != len - 1 || base[i] != '.')
-        {
-            path += 2;
-            while (*path == '/') path++;
-        }
+        if (i != len - 1 || base[i] != '.') path = p;
         /* else ignore "." element */
         while (i > 0 && base[i - 1] == '/') i--;
         len = i;
@@ -602,21 +621,27 @@ static const char *escape_cstring( const char *str )
 
 
 /*******************************************************************
+ *         find_pe_arch
+ */
+static unsigned int find_pe_arch( const char *arch )
+{
+    for (unsigned int i = 1; i < archs.count; i++) if (!strcmp( archs.str[i], arch )) return i;
+    return 0;
+}
+
+
+/*******************************************************************
  *         is_native_arch_disabled
  *
  * Check if the makefile was disabled for a PE arch that matches the native arch.
  */
 static bool is_native_arch_disabled( struct makefile *make )
 {
-    unsigned int arch;
+    unsigned int native_arch;
 
     if (archs.count == 1) return false;
-    if (!so_dll_supported) return true;
-
-    for (arch = 1; arch < archs.count; arch++)
-        if (make->disabled[arch] && !strcmp( archs.str[0], archs.str[arch] ))
-            return true;
-    return false;
+    if ((native_arch = find_pe_arch( archs.str[0] ))) return make->disabled[native_arch];
+    return !find_pe_arch( "none" );
 }
 
 
@@ -634,7 +659,6 @@ static bool is_subdir_other_arch( const char *name, unsigned int arch )
     if (!p || p == name) return false;
     dir = get_basename( strmake( "%.*s", (int)(p - name), name ));
     if ((cpu = get_cpu_from_name( dir )) == -1) return false;
-    if (native_archs[arch] && cpu == get_cpu_from_name( archs.str[native_archs[arch]] )) return false;
     return cpu != get_cpu_from_name( archs.str[arch] );
 }
 
@@ -1142,12 +1166,53 @@ static void parse_c_file( struct file *source, FILE *file )
 
 
 /*******************************************************************
+ *         parse_asm_file
+ */
+static void parse_asm_file( struct file *source, FILE *file )
+{
+    source->flags |= FLAG_C_ASM;
+    parse_c_file( source, file );
+}
+
+
+/*******************************************************************
  *         parse_cxx_file
  */
 static void parse_cxx_file( struct file *source, FILE *file )
 {
     source->flags |= FLAG_C_CXX;
     parse_c_file( source, file );
+}
+
+
+/*******************************************************************
+ *         parse_nasm_directive
+ */
+static void parse_nasm_directive( struct file *source, char *str )
+{
+    str = skip_spaces( str );
+    if (*str++ != '%') return;
+    str = skip_spaces( str );
+
+    if (!strncmp( str, "include", 7 ))
+        parse_include_directive( source, str + 7 );
+    else if (!strncmp( str, "pragma", 6 ))
+        parse_pragma_directive( source, str + 6 );
+}
+
+
+/*******************************************************************
+ *         parse_nasm_file
+ */
+static void parse_nasm_file( struct file *source, FILE *file )
+{
+    char *buffer;
+
+    input_line = 0;
+    while ((buffer = get_line( file )))
+    {
+        parse_nasm_directive( source, buffer );
+    }
 }
 
 
@@ -1260,12 +1325,15 @@ static const struct
 {
     { ".c",   parse_c_file },
     { ".h",   parse_c_file },
+    { ".inc", parse_c_file },
     { ".inl", parse_c_file },
     { ".l",   parse_c_file },
     { ".m",   parse_c_file },
     { ".rh",  parse_c_file },
     { ".x",   parse_c_file },
     { ".y",   parse_c_file },
+    { ".S",   parse_asm_file },
+    { ".asm", parse_nasm_file },
     { ".idl", parse_idl_file },
     { ".cpp", parse_cxx_file },
     { ".hpp", parse_cxx_file },
@@ -1526,12 +1594,37 @@ static struct makefile *find_importlib_module( const char *name )
 
     for (i = 0; i < subdirs.count; i++)
     {
-        if (strncmp( submakes[i]->obj_dir, "dlls/", 5 )) continue;
-        len = strlen(submakes[i]->obj_dir);
-        if (strncmp( submakes[i]->obj_dir + 5, name, len - 5 )) continue;
-        if (!name[len - 5] || !strcmp( name + len - 5, ".dll" )) return submakes[i];
+        const char *dir = skip_initial_dir( submakes[i]->obj_dir, "dlls" );
+        if (!dir) continue;
+        len = strlen(dir);
+        if (strncmp( dir, name, len )) continue;
+        if (!name[len] || !strcmp( name + len, ".dll" )) return submakes[i];
     }
     return NULL;
+}
+
+
+/*******************************************************************
+ *         is_external_header
+ */
+static bool is_external_header( struct incl_file *file )
+{
+    const char *filename = file->sourcename ? file->sourcename : file->file->name;
+    char *p, *name;
+
+    if (root_src_dir)
+    {
+        const char *relpath = skip_initial_dir( filename, root_src_dir );
+        if (relpath) filename = relpath;
+    }
+
+    name = xstrdup( filename );
+    while ((p = strrchr( name, '/' )))
+    {
+        *p = 0;
+        if (strarray_exists( external_dirs, name )) return true;
+    }
+    return false;
 }
 
 
@@ -1541,7 +1634,6 @@ static struct makefile *find_importlib_module( const char *name )
 static struct file *open_include_file( const struct makefile *make, struct incl_file *source )
 {
     struct file *file = NULL;
-    unsigned int len;
 
     errno = ENOENT;
 
@@ -1599,12 +1691,8 @@ static struct file *open_include_file( const struct makefile *make, struct incl_
     {
         if (root_src_dir)
         {
-            len = strlen( root_src_dir );
-            if (!strncmp( dir, root_src_dir, len ) && (!dir[len] || dir[len] == '/'))
-            {
-                while (dir[len] == '/') len++;
-                file = open_global_file( concat_paths( dir + len, source->name ), &source->filename );
-            }
+            const char *relpath = skip_initial_dir( dir, root_src_dir );
+            if (relpath) file = open_global_file( concat_paths( relpath, source->name ), &source->filename );
         }
         else
         {
@@ -1621,7 +1709,9 @@ static struct file *open_include_file( const struct makefile *make, struct incl_
     if ((file = open_same_dir_generated_file( make, source->included_by, source, ".h", ".idl" ))) return file;
     if ((file = open_file_same_dir( source->included_by, source->name, &source->filename ))) return file;
 
-    if (make->external) return NULL; /* ignore missing files in external libs */
+    /* ignore missing files in external libs */
+    if (make->external) return NULL;
+    if (source->included_by && is_external_header( source->included_by )) return NULL;
 
     fprintf( stderr, "%s:%d: error: ", source->included_by->file->name, source->included_line );
     perror( source->name );
@@ -1837,14 +1927,24 @@ static struct strarray get_expanded_make_var_array( const struct makefile *make,
 
 
 /*******************************************************************
+ *         get_file_local_var
+ */
+static char *get_file_local_var( const char *file, const char *name )
+{
+    char *p, *var = strmake( "%s_%s", file, name );
+
+    for (p = var; *p; p++) if (!isalnum( *p )) *p = '_';
+    return var;
+}
+
+
+/*******************************************************************
  *         get_expanded_file_local_var
  */
 static struct strarray get_expanded_file_local_var( const struct makefile *make, const char *file,
                                                     const char *name )
 {
-    char *p, *var = strmake( "%s_%s", file, name );
-
-    for (p = var; *p; p++) if (!isalnum( *p )) *p = '_';
+    char *var = get_file_local_var( file, name );
     return get_expanded_make_var_array( make, var );
 }
 
@@ -2347,7 +2447,7 @@ static const char *get_crt_define( const struct makefile *make )
 
     if (!crt_dll)
     {
-        if (strarray_exists( make->extradllflags, "-nodefaultlibs" )) return "-D_MSVCR_VER=0";
+        if (make->nodefaultlibs) return "-D_MSVCR_VER=0";
         if (!(crt_dll = get_default_crt( make ))) crt_dll = make->module;
     }
     if (!strncmp( crt_dll, "ucrt", 4 )) return "-D_UCRT";
@@ -2385,6 +2485,24 @@ static struct strarray get_default_imports( const struct makefile *make, struct 
     strarray_add( &ret, "ntdll" );
     return ret;
 }
+
+
+/*******************************************************************
+ *         get_all_objects
+ */
+static struct strarray get_all_objects( const struct makefile *make, unsigned int arch )
+{
+    struct strarray ret = empty_strarray;
+    unsigned int link_arch;
+
+    strarray_addall( &ret, make->object_files[arch] );
+    if (get_link_arch( make, arch, &link_arch ) && link_arch != arch)
+        strarray_addall( &ret, make->object_files[link_arch] );
+    strarray_addall( &ret, make->res_files[0] );
+    if (arch) strarray_addall( &ret, make->res_files[arch] );
+    return ret;
+}
+
 
 enum import_type
 {
@@ -2461,6 +2579,7 @@ static struct install_command *find_install_command( enum install_rules rules, s
 
     ARRAY_FOR_EACH( cmd, &install_commands[rules], struct install_command )
     {
+        if (cmd->dest) continue;
         if (strcmp( cmd->dir, dir )) continue;
         if (args.count != cmd->args.count) continue;
         for (i = 0; i < args.count; i++) if (strcmp( args.str[i], cmd->args.str[i] )) break;
@@ -3059,9 +3178,8 @@ static void output_source_ver( struct makefile *make, struct incl_file *source, 
         return;
     }
 
-    for (unsigned int arch = 0; arch < archs.count; arch++)
-        if (!make->disabled[arch]) strarray_add( &make->res_files[arch], res_file );
-
+    if (make->disabled[0]) return;
+    strarray_add( &make->res_files[0], res_file );
     output( "%s: %s", obj_dir_path( make, res_file ), src_dir_path( make, "Makefile.in" ));
     output_filename( wrc );
     if (make->src_dir) output_filename( "nls/locale.nls" );
@@ -3084,25 +3202,29 @@ static void output_source_ver( struct makefile *make, struct incl_file *source, 
 static void output_source_rc( struct makefile *make, struct incl_file *source, const char *obj )
 {
     struct strarray defines = get_source_defines( make, source, obj );
-    const char *po_dir = NULL, *res_file = strmake( "%s.res", obj );
-    unsigned int arch;
+    struct strarray targets = empty_strarray;
+    const char *po_dir = NULL, *res_file = NULL;
 
     if (source->file->flags & FLAG_RC_HEADER) return;
     if (source->file->flags & FLAG_GENERATED) strarray_add( &make->clean_files, source->name );
-    if (linguas.count && (source->file->flags & FLAG_RC_PO)) po_dir = "po";
-    if (!(source->file->flags & FLAG_TESTDLL))
-    {
-        for (arch = 0; arch < archs.count; arch++)
-            if (!make->disabled[arch]) strarray_add( &make->res_files[arch], res_file );
-    }
-    else strarray_add( &make->clean_files, res_file );
+    if (!make->disabled[0]) res_file = strmake( "%s.res", obj );
 
     if (source->file->flags & FLAG_RC_PO)
     {
-        strarray_add( &make->pot_files, strmake( "%s.pot", obj ));
-        output( "%s.pot ", obj_dir_path( make, obj ) );
+        char *pot_file = strmake( "%s.pot", obj );
+        strarray_add( &make->pot_files, pot_file );
+        strarray_add( &targets, pot_file );
+        if (linguas.count) po_dir = "po";
     }
-    output( "%s: %s", obj_dir_path( make, res_file ), source->filename );
+    if (res_file)
+    {
+        if (!(source->file->flags & FLAG_TESTDLL)) strarray_add( &make->res_files[0], res_file );
+        else strarray_add( &make->clean_files, res_file );
+        strarray_add( &targets, res_file );
+    }
+    if (!targets.count) return;
+    output_filenames_obj_dir( make, targets );
+    output( ": %s", source->filename );
     output_filename( wrc );
     if (make->src_dir) output_filename( "nls/locale.nls" );
     output_filenames( source->dependencies );
@@ -3114,7 +3236,7 @@ static void output_source_rc( struct makefile *make, struct incl_file *source, c
     output_filenames( defines );
     output_filename( source->filename );
     output( "\n" );
-    if (po_dir)
+    if (po_dir && res_file)
     {
         output( "%s:", obj_dir_path( make, res_file ));
         STRARRAY_FOR_EACH( lang, &linguas ) output_filename( strmake( "%s/%s.mo", po_dir, lang ));
@@ -3128,12 +3250,10 @@ static void output_source_rc( struct makefile *make, struct incl_file *source, c
  */
 static void output_source_mc( struct makefile *make, struct incl_file *source, const char *obj )
 {
-    unsigned int arch;
     char *obj_path = obj_dir_path( make, obj );
     char *res_file = strmake( "%s.res", obj );
 
-    for (arch = 0; arch < archs.count; arch++)
-        if (!make->disabled[arch]) strarray_add( &make->res_files[arch], res_file );
+    strarray_add( &make->res_files[0], res_file );
     strarray_add( &make->pot_files, strmake( "%s.pot", obj ));
     output( "%s.pot %s.res: %s", obj_path, obj_path, source->filename );
     output_filename( wmc );
@@ -3529,6 +3649,45 @@ static void output_source_winmd( struct makefile *make, struct incl_file *source
 
 
 /*******************************************************************
+ *         output_source_nasm
+ */
+static void output_source_nasm( struct makefile *make, struct incl_file *source, const char *obj )
+{
+    struct strarray defines = get_source_defines( make, source, obj );
+    struct strarray targets = empty_strarray;
+    unsigned int arch;
+
+    if (!nasm) return;
+
+    for (arch = 1; arch < archs.count; arch++)
+    {
+        int cpu = get_cpu_from_name( archs.str[arch] );
+        const char *obj_name;
+
+        if (cpu != CPU_i386 && cpu != CPU_x86_64) continue;
+
+        obj_name = strmake( "%s%s.o", arch_dirs[arch], obj );
+        strarray_add( &targets, obj_name );
+        strarray_add( &make->object_files[arch], obj_name );
+
+        output( "%s: %s\n", obj_dir_path( make, obj_name ), source->filename );
+        output( "\t%s%s -o $@ %s", cmd_prefix( "AS" ), nasm, source->filename );
+        output_filename( cpu == CPU_i386 ? "-fwin32" : "-fwin64" );
+        output_filenames( defines );
+        output( "\n" );
+    }
+
+    if (targets.count && source->dependencies.count)
+    {
+        output_filenames_obj_dir( make, targets );
+        output( ":" );
+        output_filenames( source->dependencies );
+        output( "\n" );
+    }
+}
+
+
+/*******************************************************************
  *         output_source_one_arch
  */
 static void output_source_one_arch( struct makefile *make, struct incl_file *source, const char *obj,
@@ -3540,6 +3699,7 @@ static void output_source_one_arch( struct makefile *make, struct incl_file *sou
     struct strarray cflags = empty_strarray;
 
     if (make->disabled[arch] && !(source->file->flags & FLAG_C_IMPLIB)) return;
+    if (is_subdir_other_arch( source->name, arch )) return;
 
     if (arch)
     {
@@ -3552,7 +3712,7 @@ static void output_source_one_arch( struct makefile *make, struct incl_file *sou
     {
         if (!unix_lib_supported) return;
     }
-    else if (source->file->flags & FLAG_C_CXX)
+    else if (source->file->flags & (FLAG_C_CXX | FLAG_C_ASM))
     {
         return;
     }
@@ -3561,8 +3721,6 @@ static void output_source_one_arch( struct makefile *make, struct incl_file *sou
         if (!so_dll_supported) return;
         if (!(source->file->flags & FLAG_C_IMPLIB) && (!make->staticlib || make->external)) return;
     }
-
-    if (strendswith( source->name, ".S" ) && is_subdir_other_arch( source->name, arch )) return;
 
     obj_name = strmake( "%s%s.o", source->arch ? "" : arch_dirs[arch], obj );
     strarray_add( targets, obj_name );
@@ -3748,6 +3906,7 @@ static const struct
     { "l", output_source_l },
     { "h", output_source_h },
     { "rh", output_source_h },
+    { "inc", output_source_h },
     { "inl", output_source_h },
     { "ver", output_source_ver },
     { "rc", output_source_rc },
@@ -3765,6 +3924,7 @@ static const struct
     { "spec", output_source_spec },
     { "xml", output_source_xml },
     { "winmd", output_source_winmd },
+    { "asm", output_source_nasm },
     { NULL, output_source_default }
 };
 
@@ -3807,13 +3967,14 @@ static void output_module( struct makefile *make, unsigned int arch )
     struct strarray all_libs = empty_strarray;
     struct strarray dep_libs = empty_strarray;
     struct strarray imports = make->imports;
+    struct strarray objects = get_all_objects( make, arch );
     const char *p, *module_name;
     char *spec_file = NULL;
     unsigned int link_arch;
 
     if (!make->is_exe)
     {
-        if (make->data_only || strendswith( make->module, ".drv" ) ||
+        if (make->data_only || make->noentry || strendswith( make->module, ".drv" ) ||
             strarray_exists( make->extradllflags, "-Wl,--subsystem,native" ))
         {
             /* spec file is optional */
@@ -3823,13 +3984,12 @@ static void output_module( struct makefile *make, unsigned int arch )
         else spec_file = src_dir_path( make, replace_extension( make->module, ".dll", ".spec" ));
     }
 
-    if (!make->data_only)
+    if (!make->data_only && (arch || !make->noentry))
     {
         if (!get_link_arch( make, arch, &link_arch )) return;
 
         module_name = arch_module_name( make->module, arch );
-        default_imports = get_default_imports( make, imports,
-                                               strarray_exists( make->extradllflags, "-nodefaultlibs" ));
+        default_imports = get_default_imports( make, imports, make->nodefaultlibs );
 
         strarray_addall( &all_libs, add_import_libs( make, &dep_libs, imports, IMPORT_TYPE_DIRECT, arch ));
         strarray_addall( &all_libs, add_import_libs( make, &dep_libs, make->delayimports, IMPORT_TYPE_DELAYED, arch ));
@@ -3846,6 +4006,7 @@ static void output_module( struct makefile *make, unsigned int arch )
         }
         if (!make->disabled[link_arch]) install_program( make, make->module, arch,
                                                          module_name, arch_install_dirs[arch] );
+        if (!arch && unix_lib_supported) output_fake_module( make, spec_file );
     }
     else
     {
@@ -3861,9 +4022,7 @@ static void output_module( struct makefile *make, unsigned int arch )
     strarray_add( &make->all_targets[link_arch], module_name );
     output( "%s:", obj_dir_path( make, module_name ));
     if (spec_file) output_filename( spec_file );
-    output_filenames_obj_dir( make, make->object_files[arch] );
-    if (link_arch != arch) output_filenames_obj_dir( make, make->object_files[link_arch] );
-    output_filenames_obj_dir( make, make->res_files[arch] );
+    output_filenames_obj_dir( make, objects );
     output_filenames( dep_libs );
     output_filename( winebuild );
     output_filename( winegcc );
@@ -3881,15 +4040,11 @@ static void output_module( struct makefile *make, unsigned int arch )
     }
     output_filenames( make->extradllflags );
     if (link_arch) output_filenames( get_expanded_arch_var_array( make, "EXTRADLLFLAGS", link_arch ));
-    output_filenames_obj_dir( make, make->object_files[arch] );
-    if (link_arch != arch) output_filenames_obj_dir( make, make->object_files[link_arch] );
-    output_filenames_obj_dir( make, make->res_files[arch] );
+    output_filenames_obj_dir( make, objects );
     output_debug_files( make, module_name, link_arch );
     output_filenames( all_libs );
     output_filename( arch_make_variable( "LDFLAGS", link_arch ));
     output( "\n" );
-
-    if (!make->data_only && !arch && unix_lib_supported) output_fake_module( make, spec_file );
 }
 
 
@@ -3903,6 +4058,8 @@ static void output_import_lib( struct makefile *make, unsigned int arch )
     unsigned int hybrid_arch = hybrid_archs[arch];
 
     if (native_archs[arch]) return;
+    if (arch && !is_multiarch( arch )) return;
+    if (!arch && !so_dll_supported) return;
 
     strarray_add( &make->clean_files, name );
     if (needs_delay_lib( make, arch ))
@@ -3969,6 +4126,7 @@ static void output_static_lib( struct makefile *make, unsigned int arch )
     if (make->disabled[arch]) return;
     if (native_archs[arch]) return;
     if (arch && !is_multiarch( arch )) return;
+    if (!arch && !so_dll_supported) return;
 
     strarray_add( &make->clean_files, name );
     output( "%s: %s", obj_dir_path( make, name ), winebuild );
@@ -3996,6 +4154,7 @@ static void output_test_module( struct makefile *make, unsigned int arch )
     char *stripped = arch_module_name( strmake( "%s_test-stripped.exe", basemodule ), arch );
     char *testmodule = arch_module_name( strmake( "%s_test.exe", basemodule ), arch );
     struct strarray default_imports = get_default_imports( make, make->imports, false );
+    struct strarray objects = get_all_objects( make, arch );
     struct strarray dep_libs = empty_strarray;
     struct strarray all_libs = empty_strarray;
     struct makefile *parent = get_parent_makefile( make );
@@ -4011,9 +4170,7 @@ static void output_test_module( struct makefile *make, unsigned int arch )
     output( "%s:\n", obj_dir_path( make, testmodule ));
     output_winegcc_command( make, link_arch );
     output_filenames( make->extradllflags );
-    output_filenames_obj_dir( make, make->object_files[arch] );
-    if (link_arch != arch) output_filenames_obj_dir( make, make->object_files[link_arch] );
-    output_filenames_obj_dir( make, make->res_files[arch] );
+    output_filenames_obj_dir( make, objects );
     output_debug_files( make, testmodule, arch );
     output_filenames( all_libs );
     output_filename( arch_make_variable( "LDFLAGS", link_arch ));
@@ -4023,16 +4180,12 @@ static void output_test_module( struct makefile *make, unsigned int arch )
     output_filename( "-s" );
     output_filename( strmake( "-Wb,-F,%s_test.exe", basemodule ));
     output_filenames( make->extradllflags );
-    output_filenames_obj_dir( make, make->object_files[arch] );
-    if (link_arch != arch) output_filenames_obj_dir( make, make->object_files[link_arch] );
-    output_filenames_obj_dir( make, make->res_files[arch] );
+    output_filenames_obj_dir( make, objects );
     output_filenames( all_libs );
     output_filename( arch_make_variable( "LDFLAGS", link_arch ));
     output( "\n" );
     output( "%s %s:", obj_dir_path( make, testmodule ), obj_dir_path( make, stripped ));
-    output_filenames_obj_dir( make, make->object_files[arch] );
-    if (link_arch != arch) output_filenames_obj_dir( make, make->object_files[link_arch] );
-    output_filenames_obj_dir( make, make->res_files[arch] );
+    output_filenames_obj_dir( make, objects );
     output_filenames( dep_libs );
     output_filename( winebuild );
     output_filename( winegcc );
@@ -4043,11 +4196,6 @@ static void output_test_module( struct makefile *make, unsigned int arch )
     output( "\t%secho \"%s_test.exe TESTRES \\\"%s\\\"\" | %s -u -o $@\n", cmd_prefix( "WRC" ),
             basemodule, obj_dir_path( make, stripped ), wrc );
 
-    if (make->disabled[arch] || (parent && parent->disabled[arch]))
-    {
-        make->ok_files[arch] = empty_strarray;
-        return;
-    }
     output_filenames_obj_dir( make, make->ok_files[arch] );
     output( ": %s", obj_dir_path( make, testmodule ));
     if (parent)
@@ -4080,12 +4228,13 @@ static void output_programs( struct makefile *make )
 
     STRARRAY_FOR_EACH( name, &make->programs )
     {
-        const char *install_dir;
+        const char *install_dir = !strcmp( make->obj_dir, "loader" ) ? arch_install_dirs[arch] : "$(bindir)";
         char *program = strmake( "%s%s", name, exe_ext );
         struct strarray deps = get_local_dependencies( make, name, make->in_files );
         struct strarray ldflags  = get_expanded_file_local_var( make, name, "LDFLAGS" );
         struct strarray objs     = get_expanded_file_local_var( make, name, "OBJS" );
         struct strarray symlinks = get_expanded_file_local_var( make, name, "SYMLINKS" );
+        struct strarray codesign_flags = get_expanded_file_local_var( make, name, "CODESIGN_FLAGS" );
         struct strarray all_libs = get_expanded_make_var_array( make, "UNIX_LIBS" );
 
         if (!objs.count) objs = make->object_files[arch];
@@ -4094,6 +4243,39 @@ static void output_programs( struct makefile *make )
             strarray_add( &ldflags, "$(LDFLAGS)" );
             strarray_addall( &all_libs, libs );
         }
+
+        if (strendswith( name, ".app" ))  /* create a macOS app bundle */
+        {
+            struct strarray bundle_files = empty_strarray;
+            char *appdir = strmake( "%s/Contents", name );
+            char *info_plist = get_expanded_make_variable( make, get_file_local_var( name, "INFO_PLIST" ));
+
+            if (info_plist)
+            {
+                output( "%s/Info.plist:", obj_dir_path( make, appdir ) );
+                output_filename( obj_dir_path( make, info_plist ) );
+                output( "\n" );
+                output( "\t%scp %s $@\n", cmd_prefix( "GEN" ), obj_dir_path( make, info_plist ) );
+                strarray_add( &bundle_files, strmake( "%s/Info.plist", appdir ) );
+            }
+            if (provisioning_profile)
+            {
+                output( "%s/embedded.provisionprofile: %s\n", obj_dir_path( make, appdir ), provisioning_profile );
+                output( "\t%scp %s $@\n", cmd_prefix( "GEN" ), provisioning_profile );
+                strarray_add( &bundle_files, strmake( "%s/embedded.provisionprofile", appdir ) );
+            }
+            output( "%s/PkgInfo:\n", obj_dir_path( make, appdir ) );
+            output( "\t%secho -n \"APPL????\" >$@ || (rm -f $@ && false)\n", cmd_prefix( "GEN" ));
+            strarray_add( &bundle_files, strmake( "%s/PkgInfo", appdir ) );
+
+            strarray_addall( &make->all_targets[arch], bundle_files );
+            STRARRAY_FOR_EACH( file, &bundle_files )
+                install_data_file( make, name, file, strmake( "%s/%s", install_dir, appdir ), NULL );
+
+            program = strmake( "%s/MacOS/%s", appdir, replace_extension( name, ".app", "" ));
+            install_dir = strmake( "%s/%s/MacOS", install_dir, appdir );
+        }
+
         output( "%s:", obj_dir_path( make, program ) );
         output_filenames_obj_dir( make, objs );
         output_filenames( deps );
@@ -4103,6 +4285,13 @@ static void output_programs( struct makefile *make )
         output_filenames( all_libs );
         output_filenames( ldflags );
         output( "\n" );
+        if (codesign && codesign_flags.count)
+        {
+            output( "\t%s%s", cmd_prefix( "GEN" ), codesign );
+            output_filenames( codesign_flags );
+            output_filename( "$@" );
+            output( "\n" );
+        }
         strarray_add( &make->all_targets[arch], program );
 
         STRARRAY_FOR_EACH( link, &symlinks )
@@ -4112,7 +4301,6 @@ static void output_programs( struct makefile *make )
         }
         strarray_addall( &make->all_targets[arch], symlinks );
 
-        install_dir = !strcmp( make->obj_dir, "loader" ) ? arch_install_dirs[arch] : "$(bindir)";
         install_program( make, name, arch, program, install_dir );
         STRARRAY_FOR_EACH( link, &symlinks )
             install_program_symlink( make, link, obj_dir_path( make, program ),
@@ -4160,15 +4348,15 @@ static void output_subdirs( struct makefile *make )
         {
             if (submakes[i]->disabled[arch]) continue;
             strarray_addall_path( &all_targets, submakes[i]->obj_dir, submakes[i]->all_targets[arch] );
+            if (!submakes[i]->testdll) continue;
             strarray_addall_path( &testclean_files, submakes[i]->obj_dir, submakes[i]->ok_files[arch] );
+            strarray_addall_path( &buildtest_deps, submakes[i]->obj_dir, submakes[i]->all_targets[arch] );
         }
         if (submakes[i]->disabled[0]) continue;
 
         strarray_addall_path( &all_targets, submakes[i]->obj_dir, submakes[i]->font_files );
         if (!strcmp( submakes[i]->obj_dir, "tools" ) || !strncmp( submakes[i]->obj_dir, "tools/", 6 ))
-            strarray_add( &tooldeps_deps, obj_dir_path( submakes[i], "all" ));
-        if (submakes[i]->testdll)
-            strarray_add( &buildtest_deps, obj_dir_path( submakes[i], "all" ));
+            strarray_addall_path( &tooldeps_deps, submakes[i]->obj_dir, submakes[i]->all_targets[0] );
     }
     strarray_addall( &dependencies, makefile_deps );
     output( "all:" );
@@ -4230,9 +4418,10 @@ static void output_subdirs( struct makefile *make )
 
     if (tooldeps_deps.count)
     {
-        output( "__tooldeps__:" );
+        output( "tools __tooldeps__:" );
         output_filenames( tooldeps_deps );
         output( "\n" );
+        strarray_add_uniq( &make->phony_targets, "tools" );
         strarray_add_uniq( &make->phony_targets, "__tooldeps__" );
     }
 
@@ -4311,7 +4500,7 @@ static void output_sources( struct makefile *make )
     if (make->staticlib)
     {
         for (arch = 0; arch < archs.count; arch++)
-            if (is_multiarch( arch ) || (so_dll_supported && !make->external))
+            if (is_multiarch( arch ) || (!make->external && !is_native_arch_disabled( make )))
                 output_static_lib( make, arch );
     }
     else if (make->module)
@@ -4319,7 +4508,8 @@ static void output_sources( struct makefile *make )
         for (arch = 0; arch < archs.count; arch++)
         {
             if (is_multiarch( arch )) output_module( make, arch );
-            if (make->importlib && (is_multiarch( arch ) || (!arch && !is_native_arch_disabled( make ))))
+            if (!make->importlib) continue;
+            if (is_multiarch( arch ) || !is_native_arch_disabled( make ))
                 output_import_lib( make, arch );
         }
         if (make->is_exe && !make->is_win16 && unix_lib_supported && strendswith( make->module, ".exe" ))
@@ -4335,7 +4525,7 @@ static void output_sources( struct makefile *make )
     }
     else if (make->programs.count) output_programs( make );
 
-    if (make->unixlib) output_unix_lib( make );
+    if (make->unixlib && !is_native_arch_disabled( make )) output_unix_lib( make );
 
     STRARRAY_FOR_EACH( script, &make->scripts ) install_script( make, script );
 
@@ -4628,6 +4818,7 @@ static void output_silent_rules(void)
 {
     static const char *cmds[] =
     {
+        "AS",
         "BISON",
         "BUILD",
         "CC",
@@ -4704,7 +4895,7 @@ static void output_top_makefile( struct makefile *make )
             silent_rules ? " -S" : "" );
     strarray_add( &make->phony_targets, "depend" );
 
-    if (!strarray_exists( disabled_dirs[0], "tools/wine" ))
+    if (!strarray_exists( disabled_dirs, "tools/wine" ))
     {
         const char *loader = "tools/wine/wine";
         if (!strarray_exists( subdirs, "tools/wine" )) loader = tools_path( "wine" );
@@ -4771,7 +4962,7 @@ static void output_dependencies( struct makefile *make )
 static void load_sources( struct makefile *make )
 {
     unsigned int i, arch;
-    struct strarray value;
+    struct strarray value, enable_archs;
     struct incl_file *file;
 
     strarray_set_value( &make->vars, "top_srcdir", root_src_dir_path( "" ));
@@ -4790,22 +4981,47 @@ static void load_sources( struct makefile *make )
     make->delayimports  = get_expanded_make_var_array( make, "DELAYIMPORTS" );
     make->extradllflags = get_expanded_make_var_array( make, "EXTRADLLFLAGS" );
     make->extra_targets = get_expanded_make_var_array( make, "EXTRA_TARGETS" );
+    enable_archs        = get_expanded_make_var_array( make, "ENABLE_ARCHS" );
     for (i = 0; i < NB_INSTALL_RULES; i++)
         make->install[i] = get_expanded_make_var_array( make, install_variables[i] );
 
     if (make->staticlib) make->module = make->staticlib;
 
-    if (make->obj_dir)
-    {
-        make->disabled[0] = strarray_exists( disabled_dirs[0], make->obj_dir );
-        for (arch = 1; arch < archs.count; arch++)
-            make->disabled[arch] = make->disabled[0] || strarray_exists( disabled_dirs[arch], make->obj_dir );
-    }
     make->external   = make->obj_dir && strarray_exists( external_dirs, make->obj_dir );
     make->is_win16   = strarray_exists( make->extradllflags, "-m16" );
     make->data_only  = strarray_exists( make->extradllflags, "-Wb,--data-only" );
     make->is_exe     = strarray_exists( make->extradllflags, "-mconsole" ) ||
                        strarray_exists( make->extradllflags, "-mwindows" );
+    make->noentry       = strarray_exists( make->extradllflags, "-Wl,-noentry" );
+    make->nodefaultlibs = strarray_exists( make->extradllflags, "-nodefaultlibs" );
+
+    if (enable_archs.count)
+    {
+        for (arch = 0; arch < archs.count; arch++)
+        {
+            if (!is_multiarch( arch )) continue;
+            if (!strarray_exists( enable_archs, archs.str[arch] )) make->disabled[arch] = true;
+        }
+        if (strarray_exists( enable_archs, "none" )) make->disabled[0] = true;
+    }
+    else if (make->is_exe)  /* programs are disabled on arm64ec by default */
+    {
+        for (arch = 1; arch < archs.count; arch++) if (native_archs[arch]) make->disabled[arch] = true;
+    }
+
+    /* disable tests if the tested module is disabled */
+    if (make->testdll)
+    {
+        struct makefile *parent = get_parent_makefile( make );
+        for (arch = 0; arch < archs.count; arch++)
+        {
+            if (parent->disabled[arch]) make->disabled[arch] = true;
+            if (parent->is_exe && native_archs[arch]) make->disabled[arch] = true;
+        }
+    }
+
+    if (make->obj_dir && strarray_exists( disabled_dirs, make->obj_dir )) make->disabled[0] = true;
+    if (make->disabled[0]) for (arch = 1; arch < archs.count; arch++) make->disabled[arch] = true;
 
     /* add default install rules if nothing was specified */
     for (i = 0; i < NB_INSTALL_RULES; i++) if (make->install[i].count) break;
@@ -4829,12 +5045,8 @@ static void load_sources( struct makefile *make )
     {
         if (!strncmp( arg, "-I", 2 ))
         {
-            const char *dir = arg + 2;
-            if (!strncmp( dir, "./", 2 ))
-            {
-                dir += 2;
-                while (*dir == '/') dir++;
-            }
+            const char *dir = skip_initial_dir( arg + 2, "." );
+            if (!dir) dir = arg + 2;
             strarray_add_uniq( &make->include_paths, dir );
         }
         else if (!strncmp( arg, "-D", 2 ) || !strncmp( arg, "-U", 2 ))
@@ -4923,17 +5135,6 @@ static bool parse_option( const char *opt )
 
 
 /*******************************************************************
- *         find_pe_arch
- */
-static unsigned int find_pe_arch( const char *arch )
-{
-    unsigned int i;
-    for (i = 1; i < archs.count; i++) if (!strcmp( archs.str[i], arch )) return i;
-    return 0;
-}
-
-
-/*******************************************************************
  *         main
  */
 int main( int argc, char *argv[] )
@@ -4978,6 +5179,7 @@ int main( int argc, char *argv[] )
     lddll_flags        = get_expanded_make_var_array( top_makefile, "LDDLLFLAGS" );
     libs               = get_expanded_make_var_array( top_makefile, "LIBS" );
     enable_tests       = get_expanded_make_var_array( top_makefile, "ENABLE_TESTS" );
+    disabled_dirs      = get_expanded_make_var_array( top_makefile, "DISABLED_SUBDIRS" );
     external_dirs      = get_expanded_make_var_array( top_makefile, "EXTERNAL_SUBDIRS" );
     for (i = 0; i < NB_INSTALL_RULES; i++)
         top_install[i] = get_expanded_make_var_array( top_makefile, strmake( "TOP_%s", install_variables[i] ));
@@ -4992,6 +5194,7 @@ int main( int argc, char *argv[] )
     convert            = get_expanded_make_variable( top_makefile, "CONVERT" );
     flex               = get_expanded_make_variable( top_makefile, "FLEX" );
     bison              = get_expanded_make_variable( top_makefile, "BISON" );
+    nasm               = get_expanded_make_variable( top_makefile, "NASM" );
     rsvg               = get_expanded_make_variable( top_makefile, "RSVG" );
     icotool            = get_expanded_make_variable( top_makefile, "ICOTOOL" );
     msgfmt             = get_expanded_make_variable( top_makefile, "MSGFMT" );
@@ -4999,9 +5202,12 @@ int main( int argc, char *argv[] )
     ln_s               = get_expanded_make_variable( top_makefile, "LN_S" );
     wayland_scanner    = get_expanded_make_variable( top_makefile, "WAYLAND_SCANNER" );
     sarif_converter    = get_expanded_make_variable( top_makefile, "SARIF_CONVERTER" );
+    codesign           = get_expanded_make_variable( top_makefile, "CODESIGN" );
+    provisioning_profile = get_expanded_make_variable( top_makefile, "PROVISIONING_PROFILE" );
 
     if (root_src_dir && !strcmp( root_src_dir, "." )) root_src_dir = NULL;
     if (tools_dir && !strcmp( tools_dir, "." )) tools_dir = NULL;
+    if (nasm && !strcmp( nasm, "false" )) nasm = NULL;
     if (!exe_ext) exe_ext = "";
     if (!dll_ext[0]) dll_ext[0] = "";
     if (!tools_ext) tools_ext = "";
@@ -5054,7 +5260,6 @@ int main( int argc, char *argv[] )
         arch_pe_dirs[arch] = strmake( "%s-windows", archs.str[arch] );
         extra_cflags[arch] = get_expanded_arch_var_array( top_makefile, "EXTRACFLAGS", arch );
         extra_cxxflags[arch] = get_expanded_arch_var_array( top_makefile, "EXTRACXXFLAGS", arch );
-        disabled_dirs[arch] = get_expanded_arch_var_array( top_makefile, "DISABLED_SUBDIRS", arch );
         if (!is_multiarch( arch )) continue;
         delay_load_flags[arch] = get_expanded_arch_var( top_makefile, "DELAYLOADFLAG", arch );
         debug_flags[arch] = get_expanded_arch_var_array( top_makefile, "DEBUG", arch );

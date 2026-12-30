@@ -17,6 +17,7 @@ SOURCES = \
 	domdoc.c \
 	domimpl.c \
 	element.c \
+	entity.c \
 	entityref.c \
 	factory.c \
 	httprequest.c \
@@ -28,6 +29,7 @@ SOURCES = \
 	node.c \
 	nodelist.c \
 	nodemap.c \
+	notation.c \
 	parseerror.c \
 	pi.c \
 	rsrc.rc \
@@ -43,6 +45,6 @@ SOURCES = \
 	xmldoc.c \
 	xmlparser.c \
 	xmlparser.idl \
+	xmlregexp.c \
 	xmlview.c \
-	xslpattern.l \
-	xslpattern.y
+	xpath.c

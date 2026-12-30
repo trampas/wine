@@ -25,37 +25,23 @@
 #endif
 
 #include "config.h"
+#include "macdrv.h"
 
 #include <poll.h>
 
-#include "ntstatus.h"
-#include "macdrv.h"
-#include "oleidl.h"
-
 WINE_DEFAULT_DEBUG_CHANNEL(event);
-WINE_DECLARE_DEBUG_CHANNEL(imm);
-
-pthread_mutex_t ime_composition_rect_mutex = PTHREAD_MUTEX_INITIALIZER;
-CGRect ime_composition_rect;
 
 /* return the name of an Mac event */
 static const char *dbgstr_event(int type)
 {
     static const char * const event_names[] = {
-        "APP_ACTIVATED",
-        "APP_DEACTIVATED",
         "APP_QUIT_REQUESTED",
         "DISPLAYS_CHANGED",
         "HOTKEY_PRESS",
-        "IM_SET_TEXT",
         "KEY_PRESS",
         "KEY_RELEASE",
         "KEYBOARD_CHANGED",
         "LOST_PASTEBOARD_OWNERSHIP",
-        "MOUSE_BUTTON",
-        "MOUSE_MOVED_RELATIVE",
-        "MOUSE_MOVED_ABSOLUTE",
-        "MOUSE_SCROLL",
         "QUERY_EVENT",
         "QUERY_EVENT_NO_PREEMPT_WAIT",
         "REASSERT_WINDOW_POSITION",
@@ -64,15 +50,10 @@ static const char *dbgstr_event(int type)
         "STATUS_ITEM_MOUSE_MOVE",
         "WINDOW_BROUGHT_FORWARD",
         "WINDOW_CLOSE_REQUESTED",
-        "WINDOW_DID_MINIMIZE",
         "WINDOW_DID_UNMINIMIZE",
         "WINDOW_DRAG_BEGIN",
         "WINDOW_DRAG_END",
         "WINDOW_FRAME_CHANGED",
-        "WINDOW_GOT_FOCUS",
-        "WINDOW_LOST_FOCUS",
-        "WINDOW_MAXIMIZE_REQUESTED",
-        "WINDOW_MINIMIZE_REQUESTED",
         "WINDOW_RESIZE_ENDED",
         "WINDOW_RESTORE_REQUESTED",
     };
@@ -102,32 +83,15 @@ static macdrv_event_mask get_event_mask(DWORD mask)
         event_mask |= event_mask_for_type(KEYBOARD_CHANGED);
     }
 
-    if (mask & QS_MOUSEBUTTON)
-    {
-        event_mask |= event_mask_for_type(MOUSE_BUTTON);
-        event_mask |= event_mask_for_type(MOUSE_SCROLL);
-    }
-
-    if (mask & QS_MOUSEMOVE)
-    {
-        event_mask |= event_mask_for_type(MOUSE_MOVED_RELATIVE);
-        event_mask |= event_mask_for_type(MOUSE_MOVED_ABSOLUTE);
-    }
-
     if (mask & QS_POSTMESSAGE)
     {
-        event_mask |= event_mask_for_type(APP_ACTIVATED);
-        event_mask |= event_mask_for_type(APP_DEACTIVATED);
         event_mask |= event_mask_for_type(APP_QUIT_REQUESTED);
         event_mask |= event_mask_for_type(DISPLAYS_CHANGED);
-        event_mask |= event_mask_for_type(IM_SET_TEXT);
         event_mask |= event_mask_for_type(LOST_PASTEBOARD_OWNERSHIP);
         event_mask |= event_mask_for_type(STATUS_ITEM_MOUSE_BUTTON);
         event_mask |= event_mask_for_type(STATUS_ITEM_MOUSE_MOVE);
         event_mask |= event_mask_for_type(WINDOW_DID_UNMINIMIZE);
         event_mask |= event_mask_for_type(WINDOW_FRAME_CHANGED);
-        event_mask |= event_mask_for_type(WINDOW_GOT_FOCUS);
-        event_mask |= event_mask_for_type(WINDOW_LOST_FOCUS);
     }
 
     if (mask & QS_SENDMESSAGE)
@@ -140,46 +104,11 @@ static macdrv_event_mask get_event_mask(DWORD mask)
         event_mask |= event_mask_for_type(WINDOW_CLOSE_REQUESTED);
         event_mask |= event_mask_for_type(WINDOW_DRAG_BEGIN);
         event_mask |= event_mask_for_type(WINDOW_DRAG_END);
-        event_mask |= event_mask_for_type(WINDOW_MAXIMIZE_REQUESTED);
-        event_mask |= event_mask_for_type(WINDOW_MINIMIZE_REQUESTED);
         event_mask |= event_mask_for_type(WINDOW_RESIZE_ENDED);
         event_mask |= event_mask_for_type(WINDOW_RESTORE_REQUESTED);
     }
 
     return event_mask;
-}
-
-static void post_ime_update( HWND hwnd, UINT cursor_pos, WCHAR *comp_str, WCHAR *result_str )
-{
-    NtUserMessageCall( hwnd, WINE_IME_POST_UPDATE, cursor_pos, (LPARAM)comp_str,
-                       result_str, NtUserImeDriverCall, FALSE );
-}
-
-/***********************************************************************
- *              macdrv_im_set_text
- */
-static void macdrv_im_set_text(const macdrv_event *event)
-{
-    HWND hwnd = macdrv_get_window_hwnd(event->window);
-    WCHAR *text = NULL;
-
-    TRACE_(imm)("win %p/%p himc %p text %s complete %u\n", hwnd, event->window, event->im_set_text.himc,
-                debugstr_cf(event->im_set_text.text), event->im_set_text.complete);
-
-    if (event->im_set_text.text)
-    {
-        CFIndex length = CFStringGetLength(event->im_set_text.text);
-        if (!(text = malloc((length + 1) * sizeof(WCHAR)))) return;
-        if (length) CFStringGetCharacters(event->im_set_text.text, CFRangeMake(0, length), text);
-        text[length] = 0;
-    }
-
-    if (event->im_set_text.complete) post_ime_update(hwnd, -1, NULL, text);
-    else post_ime_update(hwnd,
-                         MAKELONG(event->im_set_text.cursor_begin, event->im_set_text.cursor_end),
-                         text, NULL);
-
-    free(text);
 }
 
 
@@ -290,29 +219,6 @@ static BOOL query_drag_drop_drag(macdrv_query *query)
 
 
 /***********************************************************************
- *      SetIMECompositionRect (MACDRV.@)
- */
-BOOL macdrv_SetIMECompositionRect(HWND hwnd, RECT rect)
-{
-    TRACE("hwnd %p, rect %s\n", hwnd, wine_dbgstr_rect(&rect));
-    pthread_mutex_lock(&ime_composition_rect_mutex);
-    ime_composition_rect = cgrect_from_rect(rect);
-    pthread_mutex_unlock(&ime_composition_rect_mutex);
-    return TRUE;
-}
-
-
-/***********************************************************************
- *      NotifyIMEStatus (MACDRV.@)
- */
-void macdrv_NotifyIMEStatus( HWND hwnd, UINT status )
-{
-    TRACE_(imm)( "hwnd %p, status %#x\n", hwnd, status );
-    if (!status) macdrv_clear_ime_text();
-}
-
-
-/***********************************************************************
  *              macdrv_query_event
  *
  * Handler for QUERY_EVENT and QUERY_EVENT_NO_PREEMPT_WAIT queries.
@@ -384,12 +290,6 @@ void macdrv_handle_event(const macdrv_event *event)
 
     switch (event->type)
     {
-    case APP_ACTIVATED:
-        macdrv_app_activated();
-        break;
-    case APP_DEACTIVATED:
-        macdrv_app_deactivated();
-        break;
     case APP_QUIT_REQUESTED:
         macdrv_app_quit_requested(event);
         break;
@@ -398,9 +298,6 @@ void macdrv_handle_event(const macdrv_event *event)
         break;
     case HOTKEY_PRESS:
         macdrv_hotkey_press(event);
-        break;
-    case IM_SET_TEXT:
-        macdrv_im_set_text(event);
         break;
     case KEY_PRESS:
     case KEY_RELEASE:
@@ -411,16 +308,6 @@ void macdrv_handle_event(const macdrv_event *event)
         break;
     case LOST_PASTEBOARD_OWNERSHIP:
         macdrv_lost_pasteboard_ownership(hwnd);
-        break;
-    case MOUSE_BUTTON:
-        macdrv_mouse_button(hwnd, event);
-        break;
-    case MOUSE_MOVED_RELATIVE:
-    case MOUSE_MOVED_ABSOLUTE:
-        macdrv_mouse_moved(hwnd, event);
-        break;
-    case MOUSE_SCROLL:
-        macdrv_mouse_scroll(hwnd, event);
         break;
     case QUERY_EVENT:
     case QUERY_EVENT_NO_PREEMPT_WAIT:
@@ -444,9 +331,6 @@ void macdrv_handle_event(const macdrv_event *event)
     case WINDOW_CLOSE_REQUESTED:
         macdrv_window_close_requested(hwnd);
         break;
-    case WINDOW_DID_MINIMIZE:
-        macdrv_window_did_minimize(hwnd);
-        break;
     case WINDOW_DID_UNMINIMIZE:
         macdrv_window_did_unminimize(hwnd);
         break;
@@ -458,18 +342,6 @@ void macdrv_handle_event(const macdrv_event *event)
         break;
     case WINDOW_FRAME_CHANGED:
         macdrv_window_frame_changed(hwnd, event);
-        break;
-    case WINDOW_GOT_FOCUS:
-        macdrv_window_got_focus(hwnd, event);
-        break;
-    case WINDOW_LOST_FOCUS:
-        macdrv_window_lost_focus(hwnd, event);
-        break;
-    case WINDOW_MAXIMIZE_REQUESTED:
-        macdrv_window_maximize_requested(hwnd);
-        break;
-    case WINDOW_MINIMIZE_REQUESTED:
-        macdrv_window_minimize_requested(hwnd);
         break;
     case WINDOW_RESIZE_ENDED:
         macdrv_window_resize_ended(hwnd);

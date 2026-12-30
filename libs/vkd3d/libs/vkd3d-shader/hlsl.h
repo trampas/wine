@@ -90,6 +90,7 @@ enum hlsl_type_class
     HLSL_CLASS_CONSTANT_BUFFER,
     HLSL_CLASS_BLEND_STATE,
     HLSL_CLASS_STREAM_OUTPUT,
+    HLSL_CLASS_MIPS,
     HLSL_CLASS_VOID,
     HLSL_CLASS_NULL,
     HLSL_CLASS_ERROR,
@@ -151,6 +152,12 @@ enum hlsl_array_type
     HLSL_ARRAY_GENERIC,
     HLSL_ARRAY_PATCH_INPUT,
     HLSL_ARRAY_PATCH_OUTPUT,
+};
+
+enum hlsl_mips_type
+{
+    HLSL_MIPS_PROPERTY,
+    HLSL_MIPS_SLICE,
 };
 
 /* An HLSL source-level data type, including anonymous structs and typedefs. */
@@ -222,6 +229,12 @@ struct hlsl_type
             struct hlsl_type *type;
             enum hlsl_so_object_type so_type;
         } so;
+        /* Additional information if type is HLSL_CLASS_MIPS. */
+        struct
+        {
+            struct hlsl_type *type;
+            enum hlsl_mips_type mips_type;
+        } mips;
     } e;
 
     /* Number of numeric register components used by one value of this type, for each regset.
@@ -312,7 +325,7 @@ struct hlsl_reg
     /* Whether the register has been allocated. */
     bool allocated;
     /* Currently only used for numeric registers. */
-    enum vkd3d_shader_register_type type;
+    enum vsir_register_type type;
 };
 
 /* Types of instruction nodes for the IR.
@@ -402,6 +415,8 @@ struct hlsl_attribute
     struct hlsl_block instrs;
     struct vkd3d_shader_location loc;
     unsigned int args_count;
+    /* Argument nodes in instrs. They are set to NULL if they cannot be
+     * reduced to constants after evaluation. */
     struct hlsl_src args[];
 };
 
@@ -554,6 +569,10 @@ struct hlsl_ir_var
      * sampler and a texture for SM<4 backwards compatibility. */
     bool is_combined_sampler;
 
+    /* Whether the initial value of the variable is a compile-time constant
+     * expression and therefore it could be moved to ctx->static_initializers. */
+    bool is_compile_time_const;
+
     uint32_t is_input_semantic : 1;
     uint32_t is_output_semantic : 1;
     uint32_t is_uniform : 1;
@@ -653,7 +672,7 @@ struct hlsl_ir_function_decl
     /* Array of attributes (like numthreads) specified just before the function declaration.
      * Not to be confused with the function parameters! */
     unsigned int attr_count;
-    const struct hlsl_attribute *const *attrs;
+    struct hlsl_attribute *const *attrs;
 
     bool early_depth_test;
 
@@ -683,6 +702,9 @@ struct hlsl_ir_if
     struct hlsl_block then_block;
     struct hlsl_block else_block;
     enum hlsl_if_flatten_type flatten_type;
+    /* If this "if" was created inside a "for" loop to take care of breaking it
+     * when the conditional is false. */
+    bool is_loop_conditional;
 };
 
 enum hlsl_loop_unroll_type
@@ -709,6 +731,11 @@ struct hlsl_ir_loop
     unsigned int next_index; /* liveness index of the end of the loop */
     struct hlsl_src unroll_limit;
     enum hlsl_loop_unroll_type unroll_type;
+
+    /* Uniform variable that contains an int that defines a limit for the
+     * number of iterations, if any. */
+    struct hlsl_ir_var *limiter;
+    unsigned int limiter_component;
 };
 
 struct hlsl_ir_switch_case
@@ -754,9 +781,11 @@ enum hlsl_ir_expr_op
     HLSL_OP1_FIND_MSB,
     HLSL_OP1_FLOOR,
     HLSL_OP1_FRACT,
+    HLSL_OP1_ISFINITE,
     HLSL_OP1_ISINF,
     HLSL_OP1_LOG2,
     HLSL_OP1_LOGIC_NOT,
+    HLSL_OP1_MIPS,
     HLSL_OP1_NOISE,
     HLSL_OP1_NEG,
     HLSL_OP1_RCP,
@@ -955,8 +984,6 @@ struct hlsl_ir_constant
     {
         union hlsl_constant_value_component u[4];
     } value;
-    /* Constant register of type 'c' where the constant value is stored for SM1. */
-    struct hlsl_reg reg;
 };
 
 struct hlsl_ir_string_constant
@@ -1045,13 +1072,21 @@ struct hlsl_scope
     /* Item entry for hlsl_ctx.scopes. */
     struct list entry;
 
+    /* Item entry for hlsl_scope.namespaces. */
+    struct list namespace_entry;
+
     /* List containing the variables declared in this scope; linked by hlsl_ir_var->scope_entry. */
     struct list vars;
+    /* List containing the namespaces declared in this scope; linked by hlsl_scope->namespace_entry. */
+    struct list namespaces;
     /* Tree map containing the types declared in this scope, using hlsl_tree.name as key.
      * The types are attached through the hlsl_type.scope_entry fields. */
     struct rb_tree types;
     /* Scope containing this scope. This value is NULL for the global scope. */
     struct hlsl_scope *upper;
+    /* Namespace name of the scope. This value is NULL for ordinary scopes. */
+    char *namespace;
+    struct vkd3d_shader_location namespace_loc;
     /* The scope was created for the loop statement. */
     bool loop;
     /* The scope was created for the switch statement. */
@@ -1059,6 +1094,21 @@ struct hlsl_scope
     /* The scope contains annotation variables. */
     bool annotations;
 };
+
+struct hlsl_identifier
+{
+    /* Scope in which the identifier was found, or NULL if the lexer returned NEW_IDENTIFIER. */
+    struct hlsl_scope *scope;
+    /* Identifier name as written, including any qualifiers, e.g. "::A::B::x". */
+    char *qualified_name;
+    /* Unqualified identifier name. This is a just pointer that points into qualified_name. */
+    const char *name;
+};
+
+static inline bool hlsl_identifier_is_qualified(const struct hlsl_identifier *identifier)
+{
+    return identifier->name != identifier->qualified_name;
+}
 
 struct hlsl_profile_info
 {
@@ -1069,11 +1119,6 @@ struct hlsl_profile_info
     unsigned int major_level;
     unsigned int minor_level;
     bool software;
-};
-
-struct hlsl_vec4
-{
-    float f[4];
 };
 
 enum hlsl_buffer_type
@@ -1112,6 +1157,7 @@ struct hlsl_buffer
 
 struct hlsl_ctx
 {
+    struct vsir_compile_info compile_info;
     const struct hlsl_profile_info *profile;
 
     struct vkd3d_shader_source_list *source_files;
@@ -1133,6 +1179,8 @@ struct hlsl_ctx
      *   current state of the scanner. This pointer is required by all FLEX API functions when the
      *   scanner is declared as reentrant, which is the case. */
     void *scanner;
+
+    vkd3d_locale c_locale;
 
     /* Pointer to the current scope; changes as the parser reads the code. */
     struct hlsl_scope *cur_scope;
@@ -1191,21 +1239,6 @@ struct hlsl_ctx
     /* List of the instruction nodes for initializing static variables. */
     struct hlsl_block static_initializers;
 
-    /* Dynamic array of constant values that appear in the shader, associated to the 'c' registers.
-     * Only used for SM1 profiles. */
-    struct hlsl_constant_defs
-    {
-        struct hlsl_constant_register
-        {
-            uint32_t index;
-            uint32_t allocated_mask;
-            struct hlsl_vec4 value;
-            struct vkd3d_shader_location loc;
-        } *regs;
-        size_t count, size;
-    } constant_defs;
-    /* 'c' registers where the constants expected by SM2 sincos are stored. */
-    struct hlsl_reg d3dsincosconst1, d3dsincosconst2;
     /* Number of allocated registers, used in translation to vsir. */
     unsigned int ssa_count, temp_count, indexable_temp_count;
 
@@ -1262,12 +1295,6 @@ struct hlsl_ctx
     uint32_t in_state_block : 1;
     /* Whether the numthreads() attribute has been provided in the entry-point function. */
     uint32_t found_numthreads : 1;
-
-    bool semantic_compat_mapping;
-    bool child_effect;
-    bool include_empty_buffers;
-    bool warn_implicit_truncation;
-    bool double_as_float_alias;
 };
 
 static inline bool hlsl_version_ge(const struct hlsl_ctx *ctx, unsigned int major, unsigned int minor)
@@ -1528,6 +1555,13 @@ static inline bool hlsl_is_numeric_type(const struct hlsl_type *type)
     return type->class <= HLSL_CLASS_LAST_NUMERIC;
 }
 
+static inline struct hlsl_type *hlsl_change_base_type(const struct hlsl_ctx *ctx,
+        const struct hlsl_type *type, enum hlsl_base_type base_type)
+{
+    VKD3D_ASSERT(hlsl_is_numeric_type(type));
+    return hlsl_get_numeric_type(ctx, type->class, base_type, type->e.numeric.dimx, type->e.numeric.dimy);
+}
+
 static inline bool hlsl_is_vec1(const struct hlsl_type *type)
 {
     return type->class == HLSL_CLASS_SCALAR || (type->class == HLSL_CLASS_VECTOR && type->e.numeric.dimx == 1);
@@ -1596,11 +1630,13 @@ struct hlsl_ir_node *hlsl_block_add_constant(struct hlsl_ctx *ctx, struct hlsl_b
 struct hlsl_ir_node *hlsl_block_add_expr(struct hlsl_ctx *ctx, struct hlsl_block *block,
         enum hlsl_ir_expr_op op, struct hlsl_ir_node *operands[HLSL_MAX_OPERANDS],
         struct hlsl_type *data_type, const struct vkd3d_shader_location *loc);
+struct hlsl_ir_node *hlsl_block_add_bool_constant(struct hlsl_ctx *ctx, struct hlsl_block *block,
+        bool b, const struct vkd3d_shader_location *loc);
 struct hlsl_ir_node *hlsl_block_add_float_constant(struct hlsl_ctx *ctx, struct hlsl_block *block,
         float f, const struct vkd3d_shader_location *loc);
 void hlsl_block_add_if(struct hlsl_ctx *ctx, struct hlsl_block *block,
         struct hlsl_ir_node *condition, struct hlsl_block *then_block, struct hlsl_block *else_block,
-        enum hlsl_if_flatten_type flatten_type, const struct vkd3d_shader_location *loc);
+        enum hlsl_if_flatten_type flatten_type, bool is_loop_condition, const struct vkd3d_shader_location *loc);
 struct hlsl_ir_node *hlsl_block_add_index(struct hlsl_ctx *ctx, struct hlsl_block *block,
         struct hlsl_ir_node *val, struct hlsl_ir_node *idx, const struct vkd3d_shader_location *loc);
 struct hlsl_ir_node *hlsl_block_add_int_constant(struct hlsl_ctx *ctx, struct hlsl_block *block,
@@ -1611,9 +1647,13 @@ struct hlsl_ir_node *hlsl_block_add_load_component(struct hlsl_ctx *ctx, struct 
         const struct hlsl_deref *deref, unsigned int comp, const struct vkd3d_shader_location *loc);
 struct hlsl_ir_node *hlsl_block_add_load_index(struct hlsl_ctx *ctx, struct hlsl_block *block,
         const struct hlsl_deref *deref, struct hlsl_ir_node *idx, const struct vkd3d_shader_location *loc);
+struct hlsl_ir_node *hlsl_block_add_load_parent(struct hlsl_ctx *ctx, struct hlsl_block *block,
+        const struct hlsl_deref *deref, const struct vkd3d_shader_location *loc);
 void hlsl_block_add_loop(struct hlsl_ctx *ctx, struct hlsl_block *block,
         struct hlsl_block *iter, struct hlsl_block *body, enum hlsl_loop_unroll_type unroll_type,
         struct hlsl_ir_node *unroll_limit, const struct vkd3d_shader_location *loc);
+struct hlsl_ir_node *hlsl_block_add_mipmap_level(struct hlsl_ctx *ctx, struct hlsl_block *block,
+        struct hlsl_ir_node *index, struct hlsl_ir_node *mip, const struct vkd3d_shader_location *loc);
 struct hlsl_ir_node *hlsl_block_add_resource_load(struct hlsl_ctx *ctx, struct hlsl_block *block,
         const struct hlsl_resource_load_params *params, const struct vkd3d_shader_location *loc);
 struct hlsl_ir_node *hlsl_block_add_resource_store(struct hlsl_ctx *ctx, struct hlsl_block *block,
@@ -1638,9 +1678,13 @@ struct hlsl_ir_node *hlsl_block_add_sync(struct hlsl_ctx *ctx, struct hlsl_block
         uint32_t sync_flags, const struct vkd3d_shader_location *loc);
 struct hlsl_ir_node *hlsl_block_add_uint_constant(struct hlsl_ctx *ctx, struct hlsl_block *block,
         unsigned int n, const struct vkd3d_shader_location *loc);
+struct hlsl_ir_node *hlsl_block_add_ternary_expr(struct hlsl_ctx *ctx, struct hlsl_block *block,
+        enum hlsl_ir_expr_op op, struct hlsl_ir_node *arg1, struct hlsl_ir_node *arg2,
+        struct hlsl_ir_node *arg3);
 struct hlsl_ir_node *hlsl_block_add_unary_expr(struct hlsl_ctx *ctx, struct hlsl_block *block,
         enum hlsl_ir_expr_op op, struct hlsl_ir_node *arg, const struct vkd3d_shader_location *loc);
 void hlsl_block_cleanup(struct hlsl_block *block);
+bool hlsl_block_has_side_effects(const struct hlsl_block *block);
 bool hlsl_clone_block(struct hlsl_ctx *ctx, struct hlsl_block *dst_block, const struct hlsl_block *src_block);
 struct hlsl_ir_node *hlsl_clone_instr(struct hlsl_ctx *ctx, const struct hlsl_ir_node *instr);
 
@@ -1665,17 +1709,13 @@ int hlsl_emit_vsir(struct hlsl_ctx *ctx, const struct vkd3d_shader_compile_info 
         struct hlsl_ir_function_decl *entry_func, const struct hlsl_block *initializers,
         struct vsir_program *program, struct vkd3d_shader_code *reflection_data);
 
-bool hlsl_init_deref(struct hlsl_ctx *ctx, struct hlsl_deref *deref, struct hlsl_ir_var *var, unsigned int path_len);
-bool hlsl_init_deref_from_index_chain(struct hlsl_ctx *ctx, struct hlsl_deref *deref, struct hlsl_ir_node *chain);
-bool hlsl_copy_deref(struct hlsl_ctx *ctx, struct hlsl_deref *deref, const struct hlsl_deref *other);
-
-void hlsl_cleanup_deref(struct hlsl_deref *deref);
-
 void hlsl_cleanup_semantic(struct hlsl_semantic *semantic);
 bool hlsl_clone_semantic(struct hlsl_ctx *ctx, struct hlsl_semantic *dst, const struct hlsl_semantic *src);
 
 void hlsl_cleanup_ir_switch_cases(struct list *cases);
 void hlsl_free_ir_switch_case(struct hlsl_ir_switch_case *c);
+
+void hlsl_ctx_init_entry_function_attributes(struct hlsl_ctx *ctx);
 
 void hlsl_replace_node(struct hlsl_ir_node *old, struct hlsl_ir_node *new);
 
@@ -1695,6 +1735,7 @@ struct hlsl_ir_function_decl *hlsl_get_func_decl(struct hlsl_ctx *ctx, const cha
         const struct hlsl_func_parameters *parameters);
 const struct hlsl_profile_info *hlsl_get_target_info(const char *target);
 struct hlsl_type *hlsl_get_type(struct hlsl_scope *scope, const char *name, bool recursive, bool case_insensitive);
+struct hlsl_ir_var *hlsl_get_var_in_scope(struct hlsl_scope *scope, const char *name);
 struct hlsl_ir_var *hlsl_get_var(struct hlsl_scope *scope, const char *name);
 
 struct hlsl_type *hlsl_get_element_type_from_path_index(struct hlsl_ctx *ctx, const struct hlsl_type *type,
@@ -1706,7 +1747,6 @@ struct hlsl_type *hlsl_new_array_type(struct hlsl_ctx *ctx, struct hlsl_type *ba
         unsigned int array_size, enum hlsl_array_type array_type);
 struct hlsl_ir_node *hlsl_new_binary_expr(struct hlsl_ctx *ctx, enum hlsl_ir_expr_op op, struct hlsl_ir_node *arg1,
         struct hlsl_ir_node *arg2);
-struct hlsl_ir_node *hlsl_new_bool_constant(struct hlsl_ctx *ctx, bool b, const struct vkd3d_shader_location *loc);
 struct hlsl_buffer *hlsl_new_buffer(struct hlsl_ctx *ctx, enum hlsl_buffer_type type, const char *name,
         uint32_t modifiers, const struct hlsl_reg_reservation *reservation, struct hlsl_scope *annotations,
         const struct vkd3d_shader_location *loc);
@@ -1721,7 +1761,10 @@ struct hlsl_ir_function_decl *hlsl_new_func_decl(struct hlsl_ctx *ctx, uint32_t 
         struct hlsl_type *return_type, const struct hlsl_func_parameters *parameters,
         const struct hlsl_semantic *semantic, const struct vkd3d_shader_location *loc);
 struct hlsl_ir_node *hlsl_new_if(struct hlsl_ctx *ctx, struct hlsl_ir_node *condition, struct hlsl_block *then_block,
-        struct hlsl_block *else_block, enum hlsl_if_flatten_type flatten_type, const struct vkd3d_shader_location *loc);
+        struct hlsl_block *else_block, enum hlsl_if_flatten_type flatten_type, bool is_loop_condition,
+        const struct vkd3d_shader_location *loc);
+struct hlsl_type *hlsl_new_mips_type(struct hlsl_ctx *ctx, struct hlsl_type *resource_type,
+        enum hlsl_mips_type mips_type);
 struct hlsl_type *hlsl_new_stream_output_type(struct hlsl_ctx *ctx,
         enum hlsl_so_object_type so_type, struct hlsl_type *type);
 struct hlsl_ir_node *hlsl_new_ternary_expr(struct hlsl_ctx *ctx, enum hlsl_ir_expr_op op,
@@ -1730,22 +1773,13 @@ struct hlsl_ir_node *hlsl_new_ternary_expr(struct hlsl_ctx *ctx, enum hlsl_ir_ex
 bool hlsl_constant_is_zero(struct hlsl_ir_constant *c);
 bool hlsl_constant_is_one(struct hlsl_ir_constant *c);
 
-void hlsl_init_simple_deref_from_var(struct hlsl_deref *deref, struct hlsl_ir_var *var);
-
 struct hlsl_ir_load *hlsl_new_var_load(struct hlsl_ctx *ctx, struct hlsl_ir_var *var,
-        const struct vkd3d_shader_location *loc);
-struct hlsl_ir_load *hlsl_new_load_index(struct hlsl_ctx *ctx, const struct hlsl_deref *deref,
-        struct hlsl_ir_node *idx, const struct vkd3d_shader_location *loc);
-struct hlsl_ir_load *hlsl_new_load_parent(struct hlsl_ctx *ctx, const struct hlsl_deref *deref,
         const struct vkd3d_shader_location *loc);
 struct hlsl_ir_node *hlsl_add_load_component(struct hlsl_ctx *ctx, struct hlsl_block *block,
         struct hlsl_ir_node *var_instr, unsigned int comp, const struct vkd3d_shader_location *loc);
 
-struct hlsl_ir_node *hlsl_new_simple_store(struct hlsl_ctx *ctx, struct hlsl_ir_var *lhs, struct hlsl_ir_node *rhs);
-struct hlsl_ir_node *hlsl_new_store_index(struct hlsl_ctx *ctx, const struct hlsl_deref *lhs,
-        struct hlsl_ir_node *idx, struct hlsl_ir_node *rhs, unsigned int writemask, const struct vkd3d_shader_location *loc);
-
 bool hlsl_index_is_noncontiguous(struct hlsl_ir_index *index);
+bool hlsl_index_is_mips_slice(struct hlsl_ir_index *index);
 bool hlsl_index_is_resource_access(struct hlsl_ir_index *index);
 struct hlsl_ir_index *hlsl_index_chain_find_resource_access(struct hlsl_ir_index *index);
 bool hlsl_index_chain_has_tgsm_access(struct hlsl_ir_index *index);
@@ -1789,17 +1823,31 @@ struct hlsl_ir_switch_case *hlsl_new_switch_case(struct hlsl_ctx *ctx, unsigned 
 struct hlsl_ir_node *hlsl_new_switch(struct hlsl_ctx *ctx, struct hlsl_ir_node *selector,
         struct list *cases, const struct vkd3d_shader_location *loc);
 
-void hlsl_error(struct hlsl_ctx *ctx, const struct vkd3d_shader_location *loc,
-        enum vkd3d_shader_error error, const char *fmt, ...) VKD3D_PRINTF_FUNC(4, 5);
-void hlsl_fixme(struct hlsl_ctx *ctx, const struct vkd3d_shader_location *loc,
-        const char *fmt, ...) VKD3D_PRINTF_FUNC(3, 4);
-void hlsl_warning(struct hlsl_ctx *ctx, const struct vkd3d_shader_location *loc,
-        enum vkd3d_shader_error error, const char *fmt, ...) VKD3D_PRINTF_FUNC(4, 5);
-void hlsl_note(struct hlsl_ctx *ctx, const struct vkd3d_shader_location *loc,
-        enum vkd3d_shader_log_level level, const char *fmt, ...) VKD3D_PRINTF_FUNC(4, 5);
+#define hlsl_error(ctx, loc, error, ...) \
+        hlsl_error_(ctx, loc, error, __FUNCTION__, __VA_ARGS__)
+void hlsl_error_(struct hlsl_ctx *ctx, const struct vkd3d_shader_location *loc,
+        enum vkd3d_shader_error error, const char *function, const char *fmt, ...) VKD3D_PRINTF_FUNC(5, 6);
+#define hlsl_fixme(ctx, loc, ...) \
+        hlsl_fixme_(ctx, loc,  __FUNCTION__, __VA_ARGS__)
+void hlsl_fixme_(struct hlsl_ctx *ctx, const struct vkd3d_shader_location *loc,
+        const char *function, const char *fmt, ...) VKD3D_PRINTF_FUNC(4, 5);
+#define hlsl_warning(ctx, loc, error, ...) \
+        hlsl_warning_(ctx, loc, error, __FUNCTION__, __VA_ARGS__)
+void hlsl_warning_(struct hlsl_ctx *ctx, const struct vkd3d_shader_location *loc,
+        enum vkd3d_shader_error error, const char *function, const char *fmt, ...) VKD3D_PRINTF_FUNC(5, 6);
+#define hlsl_note(ctx, loc, level, ...) \
+        hlsl_note_(ctx, loc, level, __FUNCTION__, __VA_ARGS__)
+void hlsl_note_(struct hlsl_ctx *ctx, const struct vkd3d_shader_location *loc,
+        enum vkd3d_shader_log_level level, const char *function, const char *fmt, ...) VKD3D_PRINTF_FUNC(5, 6);
 
 void hlsl_push_scope(struct hlsl_ctx *ctx);
 void hlsl_pop_scope(struct hlsl_ctx *ctx);
+
+struct hlsl_scope *hlsl_get_namespace(const struct hlsl_scope *scope, const char *name);
+struct hlsl_scope *hlsl_get_namespace_n(const struct hlsl_scope *scope, const char *name, size_t len);
+bool hlsl_push_namespace(struct hlsl_ctx *ctx, char *name, const struct vkd3d_shader_location *loc);
+
+void hlsl_identifier_cleanup(struct hlsl_identifier *identifier);
 
 bool hlsl_scope_add_type(struct hlsl_scope *scope, struct hlsl_type *type);
 
@@ -1837,12 +1885,23 @@ unsigned int hlsl_get_multiarray_size(const struct hlsl_type *type);
 const struct hlsl_type *hlsl_get_stream_output_type(const struct hlsl_type *type);
 
 uint32_t hlsl_combine_swizzles(uint32_t first, uint32_t second, unsigned int dim);
+uint32_t hlsl_concat_swizzles(uint32_t swizzle1, size_t dimx1, uint32_t swizzle2, size_t dimx2);
 unsigned int hlsl_combine_writemasks(unsigned int first, unsigned int second);
 uint32_t hlsl_map_swizzle(uint32_t swizzle, unsigned int writemask);
 uint32_t hlsl_swizzle_from_writemask(unsigned int writemask);
 
+void hlsl_deref_cleanup(struct hlsl_deref *deref);
+bool hlsl_deref_copy(struct hlsl_deref *deref, const struct hlsl_deref *other, struct hlsl_ctx *ctx);
 struct hlsl_type *hlsl_deref_get_type(struct hlsl_ctx *ctx, const struct hlsl_deref *deref);
 enum hlsl_regset hlsl_deref_get_regset(struct hlsl_ctx *ctx, const struct hlsl_deref *deref);
+bool hlsl_deref_init(struct hlsl_deref *deref, struct hlsl_ir_var *var, unsigned int path_len, struct hlsl_ctx *ctx);
+bool hlsl_deref_init_child(struct hlsl_deref *dst, const struct hlsl_deref *src,
+        struct hlsl_ir_node *idx, struct hlsl_ctx *ctx);
+bool hlsl_deref_init_from_component_index(struct hlsl_deref *deref,
+        struct hlsl_block *block, const struct hlsl_deref *prefix, unsigned int index,
+        const struct vkd3d_shader_location *loc, struct hlsl_ctx *ctx);
+bool hlsl_deref_init_from_index_chain(struct hlsl_deref *deref, struct hlsl_ir_node *chain, struct hlsl_ctx *ctx);
+void hlsl_deref_init_simple(struct hlsl_deref *deref, struct hlsl_ir_var *var);
 bool hlsl_component_index_range_from_deref(struct hlsl_ctx *ctx, const struct hlsl_deref *deref,
         unsigned int *start, unsigned int *count);
 bool hlsl_regset_index_from_deref(struct hlsl_ctx *ctx, const struct hlsl_deref *deref,

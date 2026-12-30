@@ -1068,6 +1068,7 @@ static SQLRETURN col_attribute_win32_a( struct statement *stmt, SQLUSMALLINT col
         case SQL_COLUMN_NAME:
         case SQL_COLUMN_TYPE:
         case SQL_COLUMN_DISPLAY_SIZE:
+        case SQL_COLUMN_UNSIGNED:
         case SQL_MAX_COLUMNS_IN_TABLE:
             break;
 
@@ -1591,7 +1592,7 @@ static SQLRETURN alloc_con_handle( struct connection *con )
 static SQLRETURN create_con( struct connection *con )
 {
     WCHAR odbc_ver[6];
-    SQLSMALLINT len;
+    SQLSMALLINT len, i;
     SQLRETURN ret;
 
     if ((ret = alloc_con_handle( con ))) return ret;
@@ -1602,6 +1603,10 @@ static SQLRETURN create_con( struct connection *con )
     if (con->login_timeout_set &&
             set_con_attr( con, SQL_ATTR_LOGIN_TIMEOUT, INT_PTR(con->attr_login_timeout), 0 ))
         WARN( "failed to set login timeout\n" );
+
+    for (i = 0; i < con->driver_attr_count; i++)
+        if ((ret = set_con_attr( con, con->driver_attr[i].id, con->driver_attr[i].value, con->driver_attr[i].len )))
+            WARN( "failed to set driver attribute %u error %u\n", con->driver_attr[i].id, ret );
 
     if (con->hdr.win32_handle)
     {
@@ -1869,6 +1874,9 @@ static SQLRETURN describe_col_win32_a( struct statement *stmt, SQLUSMALLINT col_
                                        SQLULEN *col_size, SQLSMALLINT *decimal_digits, SQLSMALLINT *nullable )
 {
     SQLRETURN ret = SQL_ERROR;
+    SQLSMALLINT tmp;
+
+    if (!retlen) retlen = &tmp;
 
     if (stmt->hdr.win32_funcs->SQLDescribeCol)
     {
@@ -1877,17 +1885,14 @@ static SQLRETURN describe_col_win32_a( struct statement *stmt, SQLUSMALLINT col_
     }
     else if (stmt->hdr.win32_funcs->SQLDescribeColW)
     {
-        SQLWCHAR *nameW;
+        SQLWCHAR *nameW = NULL;
         SQLSMALLINT lenW;
 
-        if (!(nameW = malloc( buflen * sizeof(WCHAR) ))) return SQL_ERROR;
+        if (col_name && !(nameW = malloc( buflen * sizeof(WCHAR) ))) return SQL_ERROR;
         ret = stmt->hdr.win32_funcs->SQLDescribeColW( stmt->hdr.win32_handle, col_number, nameW, buflen, &lenW,
                                                       data_type, col_size, decimal_digits, nullable );
-        if (SUCCESS( ret ))
-        {
-            int len = WideCharToMultiByte( CP_ACP, 0, nameW, -1, (char *)col_name, buflen, NULL, NULL );
-            if (retlen) *retlen = len - 1;
-        }
+        if (nameW && SUCCESS( ret ))
+            *retlen = WideCharToMultiByte( CP_ACP, 0, nameW, -1, (char *)col_name, buflen, NULL, NULL ) - 1;
         free( nameW );
     }
 
@@ -2470,6 +2475,7 @@ static void cleanup_object( struct object *obj )
     case SQL_HANDLE_ENV:
     {
         struct environment *env = (struct environment *)obj;
+
         RegCloseKey( env->drivers_key );
         RegCloseKey( env->sources_key );
         env->drivers_key = env->sources_key = NULL;
@@ -2479,6 +2485,12 @@ static void cleanup_object( struct object *obj )
     case SQL_HANDLE_DBC:
     {
         struct connection *con = (struct connection *)obj;
+        UINT32 i;
+
+        for (i = 0; i < con->driver_attr_count; i++) free( con->driver_attr[i].value );
+        free( con->driver_attr );
+        con->driver_attr = NULL;
+        con->driver_attr_count = 0;
         release_env( con->env );
         con->env = NULL;
         break;
@@ -2486,6 +2498,7 @@ static void cleanup_object( struct object *obj )
     case SQL_HANDLE_STMT:
     {
         struct statement *stmt = (struct statement *)obj;
+
         free_col_bindings( stmt );
         free_param_bindings( stmt );
         free_descriptors( stmt );
@@ -3877,6 +3890,27 @@ static SQLRETURN set_connect_attr_win32_a( struct connection *con, SQLINTEGER at
     return ret;
 }
 
+#ifndef SQL_CONNECT_OPT_DRVR_START
+#define SQL_CONNECT_OPT_DRVR_START  1000
+#endif
+
+static SQLRETURN store_driver_attribute( struct connection *con, SQLINTEGER id, SQLPOINTER value, SQLINTEGER len )
+{
+    struct driver_attribute *tmp, *attr;
+
+    if (!(tmp = realloc( con->driver_attr, (con->driver_attr_count + 1) * sizeof(*attr) ))) return SQL_ERROR;
+    con->driver_attr = tmp;
+
+    attr = &con->driver_attr[con->driver_attr_count];
+    attr->id = id;
+    if (!(attr->value = malloc( len ))) return SQL_ERROR;
+    memcpy( attr->value, value, len );
+    attr->len = len;
+
+    con->driver_attr_count++;
+    return SQL_SUCCESS;
+}
+
 /*************************************************************************
  *				SQLSetConnectAttr           [ODBC32.039]
  */
@@ -3914,8 +3948,13 @@ SQLRETURN WINAPI SQLSetConnectAttr(SQLHDBC ConnectionHandle, SQLINTEGER Attribut
             break;
 
         default:
-            FIXME( "unhandled attribute %d\n", Attribute );
-            ret = SQL_ERROR;
+            if (Attribute >= SQL_CONNECT_OPT_DRVR_START)
+                ret = store_driver_attribute( con, Attribute, Value, StringLength );
+            else
+            {
+                FIXME( "unhandled attribute %d\n", Attribute );
+                ret = SQL_ERROR;
+            }
             break;
         }
     }
@@ -4798,6 +4837,7 @@ static SQLRETURN parse_connect_string( struct attribute_list *list, const WCHAR 
     list->attrs = NULL;
     for (;;)
     {
+        while (*p == ';') p++;
         if (!*p) break;
         if (!(q = wcschr( p, '=' )) || q == p) return SQL_SUCCESS;
         len = q - p;
@@ -4874,11 +4914,12 @@ static WCHAR *build_connect_string( struct attribute_list *list )
     for (i = 0; i < list->count; i++)
     {
         wcscpy( ptr, list->attrs[i]->name );
+        wcsupr( ptr );
         ptr += wcslen( ptr );
         *ptr++ = '=';
         wcscpy( ptr, list->attrs[i]->value );
         ptr += wcslen( ptr );
-        if (i < list->count - 1) *ptr++ = ';';
+        *ptr++ = ';';
     }
     *ptr = 0;
     return ret;
@@ -4964,9 +5005,11 @@ SQLRETURN WINAPI SQLBrowseConnect(SQLHDBC ConnectionHandle, SQLCHAR *InConnectio
 
     if (!SUCCESS((ret = prepare_connection( filename, con )))) goto done;
     if (con->hdr.win32_handle)
-        ret = browse_connect_win32_a( con, strA, StringLength1, OutConnectionString, BufferLength, StringLength2 );
+        ret = browse_connect_win32_a( con, strA, strlen((const char *)strA), OutConnectionString, BufferLength,
+                                      StringLength2 );
     else
-        ret = browse_connect_unix_a( con, strA, StringLength1, OutConnectionString, BufferLength, StringLength2 );
+        ret = browse_connect_unix_a( con, strA, strlen((const char *)strA), OutConnectionString, BufferLength,
+                                     StringLength2 );
 
 done:
     free( strA );
@@ -6103,13 +6146,13 @@ SQLRETURN WINAPI SQLDriverConnect(SQLHDBC ConnectionHandle, SQLHWND WindowHandle
     if (!SUCCESS((ret = prepare_connection( filename, con )))) goto done;
     if (con->hdr.win32_handle)
     {
-        ret = driver_connect_win32_a( con, WindowHandle, strA, Length, OutConnectionString, BufferLength, Length2,
-                                      DriverCompletion );
+        ret = driver_connect_win32_a( con, WindowHandle, strA, strlen((const char *)strA), OutConnectionString,
+                                      BufferLength, Length2, DriverCompletion );
     }
     else
     {
-        ret = driver_connect_unix_a( con, WindowHandle, strA, Length, OutConnectionString, BufferLength, Length2,
-                                     DriverCompletion );
+        ret = driver_connect_unix_a( con, WindowHandle, strA, strlen((const char *)strA), OutConnectionString,
+                                     BufferLength, Length2, DriverCompletion );
     }
 
 done:
@@ -6341,14 +6384,27 @@ static SQLRETURN describe_col_win32_w( struct statement *stmt, SQLUSMALLINT col_
                                        SQLULEN *col_size, SQLSMALLINT *decimal_digits, SQLSMALLINT *nullable )
 {
     SQLRETURN ret = SQL_ERROR;
+    SQLSMALLINT tmp;
+
+    if (!name_len) name_len = &tmp;
 
     if (stmt->hdr.win32_funcs->SQLDescribeColW)
     {
         ret = stmt->hdr.win32_funcs->SQLDescribeColW( stmt->hdr.win32_handle, col_number, col_name, buf_len,
                                                        name_len, data_type, col_size, decimal_digits, nullable );
     }
-    else if (stmt->hdr.win32_funcs->SQLDescribeCol) FIXME( "Unicode to ANSI conversion not handled\n" );
+    else if (stmt->hdr.win32_funcs->SQLDescribeCol)
+    {
+        SQLCHAR *nameA = NULL;
+        SQLSMALLINT lenA;
 
+        if (col_name && !(nameA = malloc( buf_len ))) return SQL_ERROR;
+        ret = stmt->hdr.win32_funcs->SQLDescribeCol( stmt->hdr.win32_handle, col_number, nameA, buf_len,
+                &lenA, data_type, col_size, decimal_digits, nullable );
+        if (nameA && SUCCESS(ret))
+            *name_len = MultiByteToWideChar( CP_ACP, 0, (const char *)nameA, -1, col_name, buf_len ) - 1;
+        free( nameA );
+    }
 
     if (SUCCESS( ret ) && data_type)
         *data_type = map_type( stmt, FALSE, *data_type );
@@ -6747,6 +6803,7 @@ static SQLRETURN col_attribute_win32_w( struct statement *stmt, SQLUSMALLINT col
         case SQL_COLUMN_NAME:
         case SQL_COLUMN_TYPE:
         case SQL_COLUMN_DISPLAY_SIZE:
+        case SQL_COLUMN_UNSIGNED:
         case SQL_MAX_COLUMNS_IN_TABLE:
             break;
 
@@ -7272,8 +7329,13 @@ SQLRETURN WINAPI SQLSetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEGER Attribu
             break;
 
         default:
-            FIXME( "unhandled attribute %d\n", Attribute );
-            ret = SQL_ERROR;
+            if (Attribute >= SQL_CONNECT_OPT_DRVR_START)
+                ret = store_driver_attribute( con, Attribute, Value, StringLength );
+            else
+            {
+                FIXME( "unhandled attribute %d\n", Attribute );
+                ret = SQL_ERROR;
+            }
             break;
         }
     }
@@ -7435,12 +7497,12 @@ SQLRETURN WINAPI SQLDriverConnectW(SQLHDBC ConnectionHandle, SQLHWND WindowHandl
     if (!SUCCESS((ret = prepare_connection( filename, con )))) goto done;
     if (con->hdr.win32_handle)
     {
-        ret = driver_connect_win32_w( con, WindowHandle, InConnectionString, Length, OutConnectionString,
+        ret = driver_connect_win32_w( con, WindowHandle, connect_string, wcslen(connect_string), OutConnectionString,
                                       BufferLength, Length2, DriverCompletion );
     }
     else
     {
-        ret = driver_connect_unix_w( con, WindowHandle, InConnectionString, Length, OutConnectionString,
+        ret = driver_connect_unix_w( con, WindowHandle, connect_string, wcslen(connect_string), OutConnectionString,
                                      BufferLength, Length2, DriverCompletion );
     }
 
@@ -7878,12 +7940,12 @@ SQLRETURN WINAPI SQLBrowseConnectW(SQLHDBC ConnectionHandle, SQLWCHAR *InConnect
     if (!SUCCESS((ret = prepare_connection( filename, con )))) goto done;
     if (con->hdr.win32_handle)
     {
-        ret = browse_connect_win32_w( con, connect_string, StringLength1, OutConnectionString, BufferLength,
+        ret = browse_connect_win32_w( con, connect_string, wcslen(connect_string), OutConnectionString, BufferLength,
                                       StringLength2 );
     }
     else
     {
-        ret = browse_connect_unix_w( con, connect_string, StringLength1, OutConnectionString, BufferLength,
+        ret = browse_connect_unix_w( con, connect_string, wcslen(connect_string), OutConnectionString, BufferLength,
                                      StringLength2 );
     }
 

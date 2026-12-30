@@ -1055,6 +1055,8 @@ static DWORD APPINFO_QueryOption(object_header_t *hdr, DWORD option, void *buffe
 
         TRACE("INTERNET_OPTION_USER_AGENT\n");
 
+        if(!size) return ERROR_INVALID_PARAMETER;
+
         bufsize = *size;
 
         if (unicode) {
@@ -1627,11 +1629,9 @@ BOOL WINAPI InternetGetConnectedStateExW(LPDWORD lpdwStatus, LPWSTR lpszConnecti
             LoadStringW(WININET_hModule, IDS_LANCONNECTION, lpszConnectionName, dwNameLen);
     }
 
+    SetLastError(ERROR_SUCCESS);
     if (!(status & (INTERNET_CONNECTION_LAN | INTERNET_CONNECTION_MODEM | INTERNET_CONNECTION_PROXY)))
-    {
-        SetLastError(ERROR_SUCCESS);
         return FALSE;
-    }
     return TRUE;
 }
 
@@ -2317,9 +2317,9 @@ BOOL WINAPI InternetCrackUrlW(const WCHAR *lpszUrl, DWORD dwUrlLength, DWORD dwF
                 }
             }
             /* if ends in \. or \.. append a backslash */
-            if (tmppath[len - 1] == '.' &&
+            if (len >= 2 && tmppath[len - 1] == '.' &&
                     (tmppath[len - 2] == '\\' ||
-                     (tmppath[len - 2] == '.' && tmppath[len - 3] == '\\')))
+                     (len >= 3 && tmppath[len - 2] == '.' && tmppath[len - 3] == '\\')))
             {
                 if (len < MAX_PATH - 1)
                 {
@@ -4683,10 +4683,10 @@ void req_file_release(req_file_t *req_file)
     if(InterlockedDecrement(&req_file->ref))
         return;
 
-    if(!req_file->is_committed)
-        DeleteFileW(req_file->file_name);
     if(req_file->file_handle && req_file->file_handle != INVALID_HANDLE_VALUE)
         CloseHandle(req_file->file_handle);
+    if(!req_file->is_committed)
+        DeleteFileW(req_file->file_name);
     free(req_file->file_name);
     free(req_file->url);
     free(req_file);

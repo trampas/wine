@@ -38,11 +38,18 @@
 #include "wine/debug.h"
 
 #include "msxml_private.h"
+#include "xmlregexp.h"
 
 #include "initguid.h"
 #include "saxreader_extensions.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(msxml);
+
+static bool bstr_equal(BSTR s1, BSTR s2)
+{
+    if (SysStringLen(s1) != SysStringLen(s2)) return false;
+    return !memcmp(s1, s2, SysStringLen(s1) * sizeof(WCHAR));
+}
 
 struct stream_wrapper
 {
@@ -258,6 +265,7 @@ struct element_decl
     BSTR name;
     enum element_type type;
     struct element_content *content;
+    struct xmlregex *regex;
 };
 
 struct entity_part
@@ -360,21 +368,25 @@ static enum saxreader_feature get_saxreader_feature(const WCHAR *name)
 
 static const WCHAR empty_str;
 
-typedef struct
+struct ns
 {
     BSTR prefix;
     BSTR uri;
-} ns;
+};
 
-typedef struct
+struct element
 {
     struct list entry;
-    BSTR prefix;
-    BSTR local;
-    BSTR qname;
-    ns *ns; /* namespaces defined in this particular element */
-    int ns_count;
-} element_entry;
+    struct parsed_name name;
+    BSTR uri;
+
+    struct
+    {
+        struct ns *entries;
+        size_t count;
+        size_t capacity;
+    } ns;
+};
 
 enum saxhandler_type
 {
@@ -657,7 +669,7 @@ static int convert_utf16be(UINT cp, const char *src, int src_size, WCHAR *buffer
     if (!buffer) return src_size / 2;
 
     for (int i = 0; i < size; ++i)
-        buffer[i] = src[i + 1] | src[i];
+        buffer[i] = src[2 * i + 1] | (src[2 * i] << 8);
 
     return size;
 }
@@ -830,11 +842,28 @@ static size_t convert_get_raw_length(struct input_buffer *buffer)
     {
         if (buffer->code_page == CP_UTF8)
         {
-            /* Incomplete single byte char, look for a start byte of multibyte char. */
+            /* Not a single-byte case. */
             if (raw->data[size-1] & 0x80)
             {
-                while (--size && !(raw->data[size] & 0xc0))
-                    ;
+                /* Leading byte 11xxxxxx, skip one. */
+                if ((raw->data[size-1] & 0xc0) == 0xc0)
+                {
+                    --size;
+                }
+                /* One of continuation bytes 10xxxxxx. */
+                else if ((raw->data[size-1] & 0xc0) == 0x80)
+                {
+                    /* Second byte of 3 or 4 byte sequence, skip two. */
+                    if (size >= 2 && ((raw->data[size-2] & 0xe0) == 0xe0))
+                    {
+                        size -= 2;
+                    }
+                    /* Third byte of 4 byte sequence, skip three. */
+                    else if (size >= 3 && ((raw->data[size-3] & 0xf0) == 0xf0))
+                    {
+                        size -= 3;
+                    }
+                }
             }
         }
         else if (is_mb_codepage(buffer->code_page))
@@ -925,6 +954,7 @@ struct saxlocator
     struct input_buffer buffer;
     struct text_position start_document_position;
     HRESULT status;
+    struct saxparser_error *error;
 };
 
 static inline struct saxreader *impl_from_IVBSAXXMLReader(IVBSAXXMLReader *iface)
@@ -968,6 +998,10 @@ static inline bool saxreader_has_handler(const struct saxlocator *locator, enum 
     return (locator->vbInterface && iface->vbhandler) || (!locator->vbInterface && iface->handler);
 }
 
+static void saxlocator_standalone_init(struct saxlocator *locator, ISequentialStream *stream);
+static bool saxreader_skipspaces(struct saxlocator *locator);
+static void saxreader_parse_name(struct saxlocator *locator, BSTR *name);
+
 static inline HRESULT set_feature_value(struct saxreader *reader, enum saxreader_feature feature, VARIANT_BOOL value)
 {
     /* handling of non-VARIANT_* values is version dependent */
@@ -992,8 +1026,14 @@ static inline HRESULT get_feature_value(const struct saxreader *reader, enum sax
 
 static void saxreader_set_error(struct saxlocator *locator, HRESULT status)
 {
+    struct encoded_buffer *buffer = &locator->buffer.utf16;
+
     if (locator->status == S_OK)
+    {
         locator->status = status;
+        if (locator->error)
+            locator->error->src_text = SysAllocString((WCHAR *)buffer->data);
+    }
 }
 
 static struct dtd * saxreader_new_dtd(struct saxlocator *locator)
@@ -1099,7 +1139,559 @@ static void saxreader_free_element_decl(struct element_decl *decl)
     if (decl->content)
         saxreader_free_element_content(decl->content);
     SysFreeString(decl->name);
+    xmlregex_free(decl->regex);
     free(decl);
+}
+
+struct element_decl * parser_dtd_get_element_decl(struct dtd *dtd, BSTR name)
+{
+    struct element_decl *decl;
+
+    LIST_FOR_EACH_ENTRY(decl, &dtd->elements, struct element_decl, entry)
+    {
+        if (bstr_equal(decl->name, name))
+            return decl;
+    }
+
+    return NULL;
+}
+
+struct attlist_attr * parser_dtd_get_attr_decl(struct dtd *dtd, struct domnode *attr)
+{
+    struct domnode *elem = attr->parent;
+    struct attlist_decl *decl;
+
+    LIST_FOR_EACH_ENTRY(decl, &dtd->attr_decls, struct attlist_decl, entry)
+    {
+        if (bstr_equal(decl->name, elem->qname))
+        {
+            for (size_t i = 0; i < decl->count; ++i)
+            {
+                if (bstr_equal(decl->attributes[i].name.qname, attr->qname))
+                    return &decl->attributes[i];
+            }
+        }
+    }
+
+    return NULL;
+}
+
+static bool parser_dtd_has_id(struct validation_context *ctxt, BSTR value)
+{
+    for (size_t i = 0; i < ctxt->id.count; ++i)
+    {
+        if (bstr_equal(ctxt->id.values[i], value))
+            return true;
+    }
+
+    return false;
+}
+
+static bool parser_dtd_validate_add_id(struct validation_context *ctxt, BSTR value)
+{
+    if (parser_dtd_has_id(ctxt, value))
+        return false;
+
+    if (!array_reserve((void **)&ctxt->id.values, &ctxt->id.capacity, ctxt->id.count + 1, sizeof(*ctxt->id.values)))
+        return false;
+
+    ctxt->id.values[ctxt->id.count++] = SysAllocString(value);
+    return true;
+}
+
+static bool parser_dtd_validate_add_idref(struct validation_context *ctxt, struct attlist_attr *decl, BSTR value)
+{
+    if (!array_reserve((void **)&ctxt->idref.refs, &ctxt->idref.capacity, ctxt->idref.count + 1,
+            sizeof(*ctxt->idref.refs)))
+    {
+        return false;
+    }
+
+    ctxt->idref.refs[ctxt->idref.count].value = SysAllocString(value);
+    ctxt->idref.refs[ctxt->idref.count].decl = decl;
+    ++ctxt->idref.count;
+
+    return true;
+}
+
+static bool parser_dtd_validate_idrefs(struct validation_context *ctxt, BSTR value)
+{
+    struct saxlocator locator = { 0 };
+    ISequentialStream *stream;
+    HRESULT hr;
+    BSTR part;
+    bool ret;
+
+    if (FAILED(hr = stream_wrapper_create(value, SysStringLen(value) * sizeof(WCHAR), &stream)))
+    {
+        ctxt->code = hr;
+        return false;
+    }
+    saxlocator_standalone_init(&locator, stream);
+
+    while (!locator.eos)
+    {
+        saxreader_skipspaces(&locator);
+        saxreader_parse_name(&locator, &part);
+        if (locator.status != S_OK)
+        {
+            ctxt->code = locator.status;
+            break;
+        }
+        saxreader_skipspaces(&locator);
+
+        ret = parser_dtd_has_id(ctxt, part);
+        SysFreeString(part);
+
+        if (!ret)
+        {
+            ctxt->code = E_DOM_ELEMENT_ID_NOT_FOUND;
+            break;
+        }
+    }
+
+    encoded_buffer_cleanup(&locator.buffer.utf16);
+    ISequentialStream_Release(stream);
+
+    return ctxt->code == S_OK;
+}
+
+bool parser_dtd_validate_references(struct validation_context *ctxt)
+{
+    for (size_t i = 0; i < ctxt->idref.count; ++i)
+    {
+        if (ctxt->idref.refs[i].decl->type == ATTR_TYPE_IDREF)
+        {
+            if (!parser_dtd_has_id(ctxt, ctxt->idref.refs[i].value))
+            {
+                ctxt->code = E_DOM_ELEMENT_ID_NOT_FOUND;
+                return false;
+            }
+        }
+        else if (ctxt->idref.refs[i].decl->type == ATTR_TYPE_IDREFS)
+        {
+            if (!parser_dtd_validate_idrefs(ctxt, ctxt->idref.refs[i].value))
+                return false;
+        }
+    }
+
+    return true;
+}
+
+bool parser_dtd_validate_attribute_value(struct validation_context *ctxt, struct dtd *dtd,
+        struct attlist_attr *decl, struct domnode *attr)
+{
+    bool ret = true;
+    HRESULT hr;
+    BSTR value;
+
+    if (FAILED(hr = node_get_text(attr, &value)))
+    {
+        ctxt->code = hr;
+        return false;
+    }
+
+    /* Instances must have same value for #FIXED defaults. */
+    if (decl->valuetype == ATTR_DEF_TYPE_FIXED && wcscmp(value, decl->value))
+    {
+        ctxt->code = E_DOM_ATTRIBUTE_FIXED;
+        ret = false;
+    }
+
+    if (ret && decl->type == ATTR_TYPE_ENUMERATION)
+    {
+        ret = false;
+        for (size_t i = 0; i < decl->valuelist.count; ++i)
+        {
+            if (!wcscmp(decl->valuelist.values[i], value))
+            {
+                ret = true;
+                break;
+            }
+        }
+
+        if (!ret)
+            ctxt->code = E_DOM_ATTRIBUTE_VALUE;
+    }
+
+    if (ret && decl->type == ATTR_TYPE_ID && !parser_dtd_validate_add_id(ctxt, value))
+    {
+        ctxt->code = E_DOM_DUPLICATE_ID_VALUE;
+        ret = false;
+    }
+
+    if (decl->type == ATTR_TYPE_IDREF || decl->type == ATTR_TYPE_IDREFS)
+        parser_dtd_validate_add_idref(ctxt, decl, value);
+
+    SysFreeString(value);
+
+    return ret;
+}
+
+static bool parser_dtd_validate_element_mixed_content(struct validation_context *ctxt, struct dtd *dtd,
+        struct element_decl *decl, struct domnode *elem)
+{
+    struct domnode *child = domnode_get_first_child(elem);
+    struct element_content *content;
+
+    while (child)
+    {
+        if (child->type == NODE_ELEMENT)
+        {
+            content = decl->content;
+            while (content)
+            {
+                if (content->type == ELEMENT_CONTENT_ELEMENT)
+                {
+                    if (bstr_equal(content->name, elem->qname)) break;
+                }
+                else if (content->type == ELEMENT_CONTENT_OR
+                        && content->left && content->left->type == ELEMENT_CONTENT_ELEMENT)
+                {
+                    if (bstr_equal(content->left->name, elem->qname)) break;
+                }
+
+                content = content->right;
+            }
+
+            if (!content)
+            {
+                ctxt->code = E_DOM_INVALID_CONTENT;
+                return false;
+            }
+        }
+
+        child = domnode_get_next_sibling(child);
+    }
+
+    return true;
+}
+
+bool parser_dtd_check_required_attributes(struct validation_context *ctxt, struct dtd *dtd, struct domnode *elem)
+{
+    struct attlist_decl *attlist_decl;
+    struct domnode *attr;
+
+    LIST_FOR_EACH_ENTRY(attlist_decl, &dtd->attr_decls, struct attlist_decl, entry)
+    {
+        if (bstr_equal(attlist_decl->name, elem->qname))
+        {
+            for (size_t i = 0; i < attlist_decl->count; ++i)
+            {
+                if (attlist_decl->attributes[i].valuetype == ATTR_DEF_TYPE_REQUIRED)
+                {
+                    if (domnode_get_attribute(elem, attlist_decl->attributes[i].name.qname, &attr) != S_OK)
+                    {
+                        ctxt->code = E_DOM_REQUIRED_ATTRIBUTE_MISSING;
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
+struct content_model_build_context
+{
+    struct xmlregex_parser_context *ctxt;
+    struct xmlregex_state *state;
+    HRESULT status;
+};
+
+static void parse_dtd_build_content_model(struct content_model_build_context *c,
+        struct element_content *content, const WCHAR *name)
+{
+    struct xmlregex_state *oldstate, *oldend;
+    enum element_content_occurrence o;
+
+    switch (content->type)
+    {
+        case ELEMENT_CONTENT_PCDATA:
+            c->status = E_UNEXPECTED;
+            break;
+        case ELEMENT_CONTENT_ELEMENT:
+            oldstate = c->state;
+            switch (content->occurrence)
+            {
+                case ELEMENT_CONTENT_ONCE:
+                    c->state = xmlregex_parser_new_transition(c->ctxt, c->state, NULL, content->name, NULL);
+                    break;
+                case ELEMENT_CONTENT_OPT:
+                    c->state = xmlregex_parser_new_transition(c->ctxt, c->state, NULL, content->name, NULL);
+                    xmlregex_parser_new_epsilon(c->ctxt, oldstate, c->state);
+                    break;
+                case ELEMENT_CONTENT_PLUS:
+                    c->state = xmlregex_parser_new_transition(c->ctxt, c->state, NULL, content->name, NULL);
+                    xmlregex_parser_new_transition(c->ctxt, c->state, c->state, content->name, NULL);
+                    break;
+                case ELEMENT_CONTENT_MULT:
+                    c->state = xmlregex_parser_new_epsilon(c->ctxt, c->state, NULL);
+                    xmlregex_parser_new_transition(c->ctxt, c->state, c->state, content->name, NULL);
+                    break;
+            }
+            break;
+        case XML_ELEMENT_CONTENT_SEQ:
+            oldstate = c->state;
+            o = content->occurrence;
+
+            if (o != ELEMENT_CONTENT_ONCE)
+            {
+                c->state = xmlregex_parser_new_epsilon(c->ctxt, oldstate, NULL);
+                oldstate = c->state;
+            }
+
+            do
+            {
+                parse_dtd_build_content_model(c, content->left, name);
+                content = content->right;
+            } while ((content->type == ELEMENT_CONTENT_SEQ)
+                    && (content->occurrence == ELEMENT_CONTENT_ONCE));
+            parse_dtd_build_content_model(c, content, name);
+
+            oldend = c->state;
+            c->state = xmlregex_parser_new_epsilon(c->ctxt, oldend, NULL);
+            switch (o)
+            {
+                case ELEMENT_CONTENT_ONCE:
+                    break;
+                case ELEMENT_CONTENT_OPT:
+                    xmlregex_parser_new_epsilon(c->ctxt, oldstate, c->state);
+                    break;
+                case ELEMENT_CONTENT_MULT:
+                    xmlregex_parser_new_epsilon(c->ctxt, oldstate, c->state);
+                    xmlregex_parser_new_epsilon(c->ctxt, oldend, oldstate);
+                    break;
+                case ELEMENT_CONTENT_PLUS:
+                    xmlregex_parser_new_epsilon(c->ctxt, oldend, oldstate);
+                    break;
+            }
+            break;
+        case ELEMENT_CONTENT_OR:
+
+            o = content->occurrence;
+            if ((o == ELEMENT_CONTENT_PLUS) || (o == ELEMENT_CONTENT_MULT))
+                c->state = xmlregex_parser_new_epsilon(c->ctxt, c->state, NULL);
+
+            oldstate = c->state;
+            oldend = xmlregex_parser_push_state(c->ctxt);
+
+            /*
+             * iterate over the subtypes and remerge the end with an
+             * epsilon transition
+             */
+            do
+            {
+                c->state = oldstate;
+                parse_dtd_build_content_model(c, content->left, name);
+                xmlregex_parser_new_epsilon(c->ctxt, c->state, oldend);
+                content = content->right;
+            }
+            while ((content->type == ELEMENT_CONTENT_OR)
+                    && (content->occurrence == ELEMENT_CONTENT_ONCE));
+            c->state = oldstate;
+            parse_dtd_build_content_model(c, content, name);
+            xmlregex_parser_new_epsilon(c->ctxt, c->state, oldend);
+            c->state = xmlregex_parser_new_epsilon(c->ctxt, oldend, NULL);
+            switch (o)
+            {
+                case ELEMENT_CONTENT_ONCE:
+                    break;
+                case ELEMENT_CONTENT_OPT:
+                    xmlregex_parser_new_epsilon(c->ctxt, oldstate, c->state);
+                    break;
+                case ELEMENT_CONTENT_MULT:
+                    xmlregex_parser_new_epsilon(c->ctxt, oldstate, c->state);
+                    xmlregex_parser_new_epsilon(c->ctxt, oldend, oldstate);
+                    break;
+                case ELEMENT_CONTENT_PLUS:
+                    xmlregex_parser_new_epsilon(c->ctxt, oldend, oldstate);
+                    break;
+            }
+            break;
+        default:
+            ;
+    }
+}
+
+static struct xmlregex * create_content_model_regex(struct element_decl *decl)
+{
+    struct content_model_build_context c = { 0 };
+    struct xmlregex *ret;
+
+    c.ctxt = xmlregex_new_fa();
+    if (!c.ctxt)
+        return NULL;
+
+    c.state = xmlregex_parser_get_init_state(c.ctxt);
+    parse_dtd_build_content_model(&c, decl->content, decl->name);
+    xmlregex_parser_set_final_state(c.ctxt, c.state);
+    ret = xmlregex_parser_compile(c.ctxt);
+
+    c.state = NULL;
+    xmlregex_free_parser_context(c.ctxt);
+
+    return ret;
+}
+
+static bool parser_dtd_is_textual_node(const struct domnode *node)
+{
+    switch (node->type)
+    {
+        case NODE_PROCESSING_INSTRUCTION:
+        case NODE_ENTITY_REFERENCE:
+        case NODE_CDATA_SECTION:
+        case NODE_COMMENT:
+        case NODE_TEXT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool parser_dtd_validate_element_complex(struct validation_context *ctxt, struct dtd *dtd,
+        struct element_decl *decl, struct domnode *elem)
+{
+    struct xmlregex_exec_context *exec;
+    struct domnode *child;
+    bool has_children;
+
+    if (!decl->regex)
+        decl->regex = create_content_model_regex(decl);
+
+    if (!decl->regex)
+    {
+        WARN("Failed to create regex representation of content model.\n");
+        ctxt->code = E_FAIL;
+        return false;
+    }
+
+    if (!xmlregex_is_determinist(decl->regex))
+        return false;
+
+    if (!(exec = xmlregex_new_exec_context(decl->regex, NULL, NULL)))
+        return false;
+
+    has_children = (child = domnode_get_first_child(elem)) != NULL;
+    while (child)
+    {
+        if (parser_dtd_is_textual_node(child))
+        {
+            ctxt->code = E_DOM_ILLEGAL_TEXT;
+            break;
+        }
+        else if (child->type == NODE_ELEMENT)
+        {
+            xmlregex_exec_push_string(exec, child->qname, NULL);
+        }
+
+        child = domnode_get_next_sibling(child);
+    }
+
+    if (ctxt->code == S_OK && (xmlregex_exec_push_string(exec, NULL, NULL) != 1))
+    {
+        ctxt->code = has_children ? E_DOM_INVALID_CONTENT : E_DOM_EMPTY_NOT_ALLOWED;
+    }
+
+    xmlregex_free_exec_context(exec);
+
+    return ctxt->code == S_OK;
+}
+
+bool parser_dtd_validate_element_content(struct validation_context *ctxt, struct dtd *dtd,
+        struct element_decl *decl, struct domnode *elem)
+{
+    struct domnode *child;
+
+    if (decl->type == ELEMENT_TYPE_EMPTY)
+    {
+        child = domnode_get_first_child(elem);
+        if (child)
+        {
+            switch (child->type)
+            {
+                case NODE_PROCESSING_INSTRUCTION:
+                case NODE_ENTITY_REFERENCE:
+                case NODE_CDATA_SECTION:
+                case NODE_COMMENT:
+                case NODE_TEXT:
+                    ctxt->code = E_DOM_ILLEGAL_TEXT;
+                    break;
+                default:
+                    ctxt->code = E_DOM_INVALID_CONTENT;
+                    break;
+            }
+
+            return false;
+        }
+    }
+    else if (decl->type == ELEMENT_TYPE_MIXED)
+    {
+        return parser_dtd_validate_element_mixed_content(ctxt, dtd, decl, elem);
+    }
+    else if (decl->type == ELEMENT_TYPE_ELEMENT)
+    {
+        return parser_dtd_validate_element_complex(ctxt, dtd, decl, elem);
+    }
+
+    return true;
+}
+
+static void parser_dtd_collect_attribute_id(struct validation_context *ctxt, struct dtd *dtd,
+        struct attlist_attr *decl, struct domnode *attr)
+{
+    BSTR value;
+
+    if (decl->type != ATTR_TYPE_ID)
+        return;
+
+    if (node_get_text(attr, &value) == S_OK)
+    {
+        /* TODO: do we need to validate for duplicates here too? */
+        parser_dtd_validate_add_id(ctxt, value);
+        SysFreeString(value);
+    }
+}
+
+/* Collect ID/IDREFs from the entire document, excluding the 'subtree'. */
+void parser_dtd_collect_ids(struct validation_context *ctxt, struct dtd *dtd, struct domnode *subtree)
+{
+    struct domnode *root, *node, *child, *attr;
+    struct attlist_attr *decl;
+
+    root = node = domnode_get_root_element(subtree->owner);
+    for (;;)
+    {
+        if (node->type == NODE_ELEMENT && node != subtree)
+        {
+            attr = domnode_get_first_attribute(node);
+
+            while (attr)
+            {
+                if ((decl = parser_dtd_get_attr_decl(dtd, attr)))
+                    parser_dtd_collect_attribute_id(ctxt, dtd, decl, attr);
+                attr = domnode_get_next_attribute_sibling(attr);
+            }
+
+            if ((child = domnode_get_first_child(node)))
+            {
+                node = child;
+                continue;
+            }
+        }
+
+        for (;;)
+        {
+            if (node == root)
+                return;
+            if (domnode_get_next_sibling(node))
+                break;
+            node = node->parent;
+        }
+
+        node = domnode_get_next_sibling(node);
+    }
 }
 
 struct dtd *parser_dtd_addref(struct dtd *dtd)
@@ -1186,21 +1778,19 @@ static bool is_namespaces_enabled(const struct saxreader *reader)
     return (reader->version < MSXML4) || (reader->features & Namespaces);
 }
 
-static void free_element_entry(element_entry *element)
+static void saxreader_free_element(struct element *element)
 {
     int i;
 
-    for (i=0; i<element->ns_count;i++)
+    saxreader_free_name(&element->name);
+
+    for (i=0; i<element->ns.count; i++)
     {
-        SysFreeString(element->ns[i].prefix);
-        SysFreeString(element->ns[i].uri);
+        SysFreeString(element->ns.entries[i].prefix);
+        SysFreeString(element->ns.entries[i].uri);
     }
 
-    SysFreeString(element->prefix);
-    SysFreeString(element->local);
-    SysFreeString(element->qname);
-
-    free(element->ns);
+    free(element->ns.entries);
     free(element);
 }
 
@@ -1988,7 +2578,7 @@ static ULONG WINAPI isaxlocator_Release(ISAXLocator *iface)
 
     if (!refcount)
     {
-        element_entry *element, *element2;
+        struct element *element, *element2;
 
         saxreader_clear_attributes(locator);
         free(locator->attributes.entries);
@@ -1999,10 +2589,10 @@ static ULONG WINAPI isaxlocator_Release(ISAXLocator *iface)
         locator->dtd = NULL;
 
         /* element stack */
-        LIST_FOR_EACH_ENTRY_SAFE(element, element2, &locator->elements, element_entry, entry)
+        LIST_FOR_EACH_ENTRY_SAFE(element, element2, &locator->elements, struct element, entry)
         {
             list_remove(&element->entry);
-            free_element_entry(element);
+            saxreader_free_element(element);
         }
 
         encoded_buffer_cleanup(&locator->buffer.utf16);
@@ -2062,7 +2652,7 @@ static const struct ISAXLocatorVtbl SAXLocatorVtbl =
 };
 
 static HRESULT saxlocator_create(struct saxreader *reader, ISequentialStream *stream,
-        bool vbInterface, struct saxlocator **obj)
+        struct saxparser_error *error, bool vbInterface, struct saxlocator **obj)
 {
     struct saxlocator *locator;
     HRESULT hr;
@@ -2078,6 +2668,7 @@ static HRESULT saxlocator_create(struct saxreader *reader, ISequentialStream *st
     locator->ISAXAttributes_iface.lpVtbl = &isaxattributes_vtbl;
     locator->refcount = 1;
     locator->vbInterface = vbInterface;
+    locator->error = error;
 
     locator->saxreader = reader;
     ISAXXMLReader_AddRef(&reader->ISAXXMLReader_iface);
@@ -2429,26 +3020,6 @@ static void saxreader_fatal_error(struct saxlocator *locator)
     }
 }
 
-struct ns
-{
-    BSTR prefix;
-    BSTR uri;
-};
-
-struct element
-{
-    struct list entry;
-    struct parsed_name name;
-    BSTR uri;
-
-    struct
-    {
-        struct ns *entries;
-        size_t count;
-        size_t capacity;
-    } ns;
-};
-
 static HRESULT saxlocator_callback_result(struct saxlocator *locator, HRESULT hr)
 {
     if (locator->saxreader->version >= MSXML4) return FAILED(hr) ? hr : S_OK;
@@ -2563,8 +3134,9 @@ static void saxlocator_end_document(struct saxlocator *locator)
 }
 
 static void saxlocator_start_element(struct saxlocator *locator, const struct text_position *position,
-        struct element *element)
+        struct element *element, bool is_empty)
 {
+    struct saxextensionhandler_iface *extension_handler = saxreader_get_extensionhandler(locator->saxreader);
     struct saxcontenthandler_iface *handler = saxreader_get_contenthandler(locator->saxreader);
     int max_depth = locator->saxreader->max_element_depth;
     MSXML_VERSION version = locator->saxreader->version;
@@ -2615,7 +3187,15 @@ static void saxlocator_start_element(struct saxlocator *locator, const struct te
         local = element->name.local;
     }
 
-    if (locator->vbInterface)
+    if (is_empty && saxreader_has_handler(locator, SAXExtensionHandler))
+    {
+        hr = ISAXExtensionHandler_startEmptyElement(extension_handler->handler,
+                uri ? uri : &empty_str, SysStringLen(uri),
+                local ? local : &empty_str, SysStringLen(local),
+                element->name.qname, SysStringLen(element->name.qname),
+                &locator->ISAXAttributes_iface);
+    }
+    else if (locator->vbInterface)
     {
         if (!uri) uri = locator->saxreader->empty_bstr;
         hr = IVBSAXContentHandler_startElement(handler->vbhandler, &uri, &local, &element->name.qname,
@@ -2631,8 +3211,10 @@ static void saxlocator_start_element(struct saxlocator *locator, const struct te
     locator->status = saxlocator_callback_result(locator, hr);
 }
 
-static void saxlocator_end_element(struct saxlocator *locator, const struct text_position *position, struct element *element)
+static void saxlocator_end_element(struct saxlocator *locator, const struct text_position *position,
+        struct element *element, bool is_empty)
 {
+    struct saxextensionhandler_iface *extension_handler = saxreader_get_extensionhandler(locator->saxreader);
     struct saxcontenthandler_iface *handler = saxreader_get_contenthandler(locator->saxreader);
     BSTR uri = NULL, local = NULL;
     HRESULT hr;
@@ -2656,7 +3238,14 @@ static void saxlocator_end_element(struct saxlocator *locator, const struct text
             local = element->name.local;
         }
 
-        if (locator->vbInterface)
+        if (is_empty && saxreader_has_handler(locator, SAXExtensionHandler))
+        {
+            hr = ISAXExtensionHandler_endEmptyElement(extension_handler->handler,
+                    uri ? uri : &empty_str, SysStringLen(uri),
+                    local ? local : &empty_str, SysStringLen(local),
+                    element->name.qname, SysStringLen(element->name.qname));
+        }
+        else if (locator->vbInterface)
         {
             if (!uri) uri = locator->saxreader->empty_bstr;
             hr = IVBSAXContentHandler_endElement(handler->vbhandler, &uri, &local, &element->name.qname);
@@ -3327,6 +3916,7 @@ static void saxreader_parse_encdecl(struct saxlocator *locator, const struct par
     if (wcscmp(name->qname, L"encoding"))
         return saxreader_set_error(locator, E_SAX_UNEXPECTED_ATTRIBUTE);
 
+    SysFreeString(locator->saxreader->xmldecl_encoding);
     locator->saxreader->xmldecl_encoding = saxreader_alloc_string(locator, value);
     TRACE("encoding name %s\n", debugstr_w(locator->saxreader->xmldecl_encoding));
 
@@ -3350,49 +3940,14 @@ static void saxreader_parse_sddecl(struct saxlocator *locator, const struct pars
     if (wcscmp(name->qname, L"standalone"))
         return saxreader_set_error(locator, E_SAX_UNEXPECTED_ATTRIBUTE);
 
+    SysFreeString(locator->saxreader->xmldecl_standalone);
+    locator->saxreader->xmldecl_standalone = NULL;
     if (!wcscmp(value, L"yes") || !wcscmp(value, L"no"))
         locator->saxreader->xmldecl_standalone = saxreader_alloc_string(locator, value);
     else
         saxreader_set_error(locator, E_SAX_INVALID_STANDALONE);
 }
 
-/*
-static bool saxreader_parse_xmldecl(struct saxlocator *locator)
-{
-    WCHAR ch;
-
-    saxreader_more(locator);
-
-    ch = saxreader_get_char(locator, 5);
-    if (!saxreader_peek(locator, L"<?xml", 5) || !saxreader_is_space(ch))
-        return false;
-    saxreader_skip(locator, 5);
-    saxreader_skipspaces(locator);
-
-    saxreader_parse_versioninfo(locator);
-
-    if (saxreader_cmp(locator, L"?>"))
-        return true;
-
-    saxreader_parse_encdecl(locator);
-
-    if (locator->saxreader->xmldecl_encoding)
-    {
-        if (saxreader_cmp(locator, L"?>"))
-            return true;
-        saxreader_skip_required_spaces(locator);
-    }
-
-    saxreader_skipspaces(locator);
-    saxreader_parse_sddecl(locator);
-    saxreader_skipspaces(locator);
-
-    if (!saxreader_cmp(locator, L"?>"))
-        saxreader_set_error(locator, E_SAX_BAD_XMLDECL);
-
-    return true;
-}
-*/
 static BSTR saxreader_parse_xmldecl_attribute(struct saxlocator *locator, struct parsed_name *name);
 
 /* [85] BaseChar ::= ... */
@@ -3580,15 +4135,25 @@ static bool saxreader_is_namechar(WCHAR ch)
 }
 
 /* [5] NCNameChar ::= NameChar - ':' */
-static bool saxreader_is_ncnamechar(WCHAR ch)
+bool xml_is_ncnamechar(WCHAR ch)
 {
     return saxreader_is_namechar(ch) && ch != ':';
 }
 
+static bool saxreader_is_ncnamechar(WCHAR ch)
+{
+    return xml_is_ncnamechar(ch);
+}
+
 /* [6] NCNameStartChar ::= Letter | '_' */
-static bool saxreader_is_ncname_startchar(WCHAR ch)
+bool xml_is_ncname_startchar(WCHAR ch)
 {
     return saxreader_is_letter(ch) || ch == '_';
+}
+
+static bool saxreader_is_ncname_startchar(WCHAR c)
+{
+    return xml_is_ncname_startchar(c);
 }
 
 static void *saxreader_calloc(struct saxlocator *locator, size_t count, size_t size)
@@ -3789,18 +4354,6 @@ static struct element *saxreader_new_element(struct saxlocator *locator, struct 
     saxreader_clear_attributes(locator);
 
     return element;
-}
-
-static void saxreader_free_element(struct element *element)
-{
-    saxreader_free_name(&element->name);
-    free(element);
-}
-
-static bool bstr_equal(BSTR s1, BSTR s2)
-{
-    if (SysStringLen(s1) != SysStringLen(s2)) return false;
-    return !memcmp(s1, s2, SysStringLen(s1) * sizeof(WCHAR));
 }
 
 static bool bstr_startswith(BSTR s, const WCHAR *prefix, UINT length)
@@ -4357,10 +4910,10 @@ static void saxreader_parse_starttag(struct saxlocator *locator)
        so we have to reiterate after all attributes were parsed. */
     saxreader_set_element_uri(locator, element);
 
-    saxlocator_start_element(locator, &position, element);
+    saxlocator_start_element(locator, &position, element, empty_element);
     if (empty_element)
     {
-        saxlocator_end_element(locator, &position, element);
+        saxlocator_end_element(locator, &position, element, true);
         list_remove(&element->entry);
         saxreader_free_element(element);
     }
@@ -4391,7 +4944,7 @@ static void saxreader_parse_endtag(struct saxlocator *locator)
         element = LIST_ENTRY(list_head(&locator->elements), struct element, entry);
 
         if (!wcscmp(element->name.qname, name.qname))
-            saxlocator_end_element(locator, &position, element);
+            saxlocator_end_element(locator, &position, element, false);
         else
             hr = E_SAX_ENDTAGMISMATCH;
 
@@ -4400,7 +4953,8 @@ static void saxreader_parse_endtag(struct saxlocator *locator)
     }
 
     saxreader_free_name(&name);
-    saxreader_set_error(locator, hr);
+    if (FAILED(hr))
+        saxreader_set_error(locator, hr);
 }
 
 static bool saxreader_is_xml_pi(BSTR name)
@@ -4461,6 +5015,7 @@ static void saxreader_parse_pi(struct saxlocator *locator)
         ch = *saxreader_get_ptr_noread(locator);
     }
 
+    free(buffer.data);
     SysFreeString(target);
     saxreader_set_error(locator, E_SAX_UNCLOSEDPI);
 }
@@ -5883,6 +6438,7 @@ static void saxreader_parse_doctype(struct saxlocator *locator)
     saxlocator_extension_dtd(locator);
     saxlocator_enddtd(locator);
 
+    SysFreeString(name);
     SysFreeString(sysid);
     SysFreeString(pubid);
 }
@@ -5906,10 +6462,6 @@ static enum xmlencoding saxreader_match_encoding(const char *data, size_t size, 
         return XML_ENCODING_UTF16LE;
     if (b[0] == 0 && b[1] == '<' && b[2] == 0 && b[3] == '?')
         return XML_ENCODING_UTF16BE;
-    if (b[0] == '<' && b[1] == '?' && b[2] == 'x' && b[3] == 'm')
-        return XML_ENCODING_UTF8;
-    if (b[0] == '<' && b[1] && b[1] != '?')
-        return XML_ENCODING_UTF8;
 
     if (b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf)
     {
@@ -5929,7 +6481,7 @@ static enum xmlencoding saxreader_match_encoding(const char *data, size_t size, 
         return XML_ENCODING_UTF16LE;
     }
 
-    return XML_ENCODING_UNKNOWN;
+    return XML_ENCODING_UTF8;
 }
 
 static void saxreader_detect_encoding(struct saxlocator *locator, bool force_utf16)
@@ -5993,12 +6545,12 @@ static void saxreader_detect_encoding(struct saxlocator *locator, bool force_utf
 }
 
 static HRESULT saxreader_parse_stream(struct saxreader *reader, ISequentialStream *stream,
-        bool force_utf16, bool vbInterface)
+        bool force_utf16, struct saxparser_error *error, bool vbInterface)
 {
     struct saxlocator *locator;
     HRESULT hr;
 
-    if (FAILED(hr = saxlocator_create(reader, stream, vbInterface, &locator)))
+    if (FAILED(hr = saxlocator_create(reader, stream, error, vbInterface, &locator)))
         return hr;
 
     while (locator->state != SAX_PARSER_EOF)
@@ -6142,7 +6694,7 @@ static HRESULT saxreader_parse(struct saxreader *reader, VARIANT input, bool vbI
 
             if (FAILED(hr = stream_wrapper_create((const void *)str, SysStringByteLen(str), &stream)))
                 return hr;
-            hr = saxreader_parse_stream(reader, stream, true, vbInterface);
+            hr = saxreader_parse_stream(reader, stream, true, NULL, vbInterface);
             ISequentialStream_Release(stream);
             break;
         }
@@ -6159,7 +6711,7 @@ static HRESULT saxreader_parse(struct saxreader *reader, VARIANT input, bool vbI
             size = (uBound - lBound + 1) * SafeArrayGetElemsize(V_ARRAY(&input));
             if (SUCCEEDED(hr = stream_wrapper_create(data, size, &stream)))
             {
-                hr = saxreader_parse_stream(reader, stream, false, vbInterface);
+                hr = saxreader_parse_stream(reader, stream, false, NULL, vbInterface);
                 ISequentialStream_Release(stream);
             }
             SafeArrayUnaccessData(V_ARRAY(&input));
@@ -6180,7 +6732,7 @@ static HRESULT saxreader_parse(struct saxreader *reader, VARIANT input, bool vbI
 
                 IXMLDOMDocument_get_xml(xmlDoc, &bstrData);
                 stream_wrapper_create(bstrData, SysStringByteLen(bstrData), &stream);
-                hr = saxreader_parse_stream(reader, stream, false, vbInterface);
+                hr = saxreader_parse_stream(reader, stream, false, NULL, vbInterface);
                 ISequentialStream_Release(stream);
                 IXMLDOMDocument_Release(xmlDoc);
                 SysFreeString(bstrData);
@@ -6195,7 +6747,7 @@ static HRESULT saxreader_parse(struct saxreader *reader, VARIANT input, bool vbI
 
             if (stream)
             {
-                hr = saxreader_parse_stream(reader, stream, false, vbInterface);
+                hr = saxreader_parse_stream(reader, stream, false, NULL, vbInterface);
                 ISequentialStream_Release(stream);
             }
             else
@@ -6222,7 +6774,7 @@ static HRESULT internal_vbonDataAvailable(void *obj, char *ptr, DWORD len)
 
     if (SUCCEEDED(hr = stream_wrapper_create(ptr, len, &stream)))
     {
-        hr = saxreader_parse_stream(reader, stream, false, true);
+        hr = saxreader_parse_stream(reader, stream, false, NULL, true);
         ISequentialStream_Release(stream);
     }
     return hr;
@@ -6236,7 +6788,7 @@ static HRESULT internal_onDataAvailable(void *obj, char *ptr, DWORD len)
 
     if (SUCCEEDED(hr = stream_wrapper_create(ptr, len, &stream)))
     {
-        hr = saxreader_parse_stream(reader, stream, false, false);
+        hr = saxreader_parse_stream(reader, stream, false, NULL, false);
         ISequentialStream_Release(stream);
     }
     return hr;
@@ -6440,7 +6992,7 @@ static HRESULT saxreader_get_property(const struct saxreader *reader, const WCHA
     if (!wcscmp(prop, L"xmldecl-standalone"))
     {
         V_VT(value) = VT_BSTR;
-        return return_bstr(reader->xmldecl_encoding, &V_BSTR(value));
+        return return_bstr(reader->xmldecl_standalone, &V_BSTR(value));
     }
 
     if (!wcscmp(prop, L"max-xml-size"))
@@ -6530,6 +7082,8 @@ static ULONG WINAPI saxxmlreader_Release(IVBSAXXMLReader *iface)
         }
 
         SysFreeString(reader->xmldecl_version);
+        SysFreeString(reader->xmldecl_standalone);
+        SysFreeString(reader->xmldecl_encoding);
         SysFreeString(reader->empty_bstr);
 
         free(reader);
@@ -6938,10 +7492,11 @@ static ULONG WINAPI saxxmlreader_extension_Release(ISAXXMLReaderExtension *iface
     return IVBSAXXMLReader_Release(&reader->IVBSAXXMLReader_iface);
 }
 
-static HRESULT WINAPI saxxmlreader_extension_parseUTF16(ISAXXMLReaderExtension *iface, ISequentialStream *stream)
+static HRESULT WINAPI saxxmlreader_extension_parse(ISAXXMLReaderExtension *iface,
+        ISequentialStream *stream, BOOL force_utf16, struct saxparser_error *error)
 {
     struct saxreader *reader = impl_from_ISAXXMLReaderExtension(iface);
-    return saxreader_parse_stream(reader, stream, true, false);
+    return saxreader_parse_stream(reader, stream, force_utf16, error, false);
 }
 
 static const struct ISAXXMLReaderExtensionVtbl saxxmlreaderextensionvtbl =
@@ -6949,7 +7504,7 @@ static const struct ISAXXMLReaderExtensionVtbl saxxmlreaderextensionvtbl =
     saxxmlreader_extension_QueryInterface,
     saxxmlreader_extension_AddRef,
     saxxmlreader_extension_Release,
-    saxxmlreader_extension_parseUTF16,
+    saxxmlreader_extension_parse,
 };
 
 static const tid_t saxreader_iface_tids[] =
@@ -7078,7 +7633,7 @@ HRESULT parse_xml_decl_body(const WCHAR *text, BSTR *version, BSTR *encoding, BS
     hr = saxreader_create(MSXML3, &reader);
     if (SUCCEEDED(hr))
     {
-        hr = saxlocator_create(reader, stream, false, &locator);
+        hr = saxlocator_create(reader, stream, NULL, false, &locator);
         ISAXXMLReader_Release(&reader->ISAXXMLReader_iface);
     }
 

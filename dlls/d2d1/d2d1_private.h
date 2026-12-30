@@ -431,7 +431,8 @@ HRESULT d2d_image_brush_create(ID2D1Factory *factory, ID2D1Image *image,
         struct d2d_brush **brush);
 void d2d_brush_bind_resources(struct d2d_brush *brush, struct d2d_device_context *context,
         unsigned int brush_idx);
-BOOL d2d_brush_fill_cb(const struct d2d_brush *brush, struct d2d_brush_cb *cb);
+BOOL d2d_brush_fill_cb(const struct d2d_brush *brush, struct d2d_device_context *context,
+        struct d2d_brush_cb *cb);
 struct d2d_brush *unsafe_impl_from_ID2D1Brush(ID2D1Brush *iface);
 
 struct d2d_stroke_style
@@ -509,6 +510,40 @@ HRESULT d2d_bitmap_create_from_wic_bitmap(struct d2d_device_context *context, IW
         const D2D1_BITMAP_PROPERTIES1 *desc, struct d2d_bitmap **bitmap);
 unsigned int d2d_get_bitmap_options_for_surface(IDXGISurface *surface);
 struct d2d_bitmap *unsafe_impl_from_ID2D1Bitmap(ID2D1Bitmap *iface);
+
+struct d2d_sprite
+{
+    D2D1_RECT_F dest;
+    D2D1_RECT_U source;
+    D2D1_COLOR_F color;
+    D2D1_MATRIX_3X2_F transform;
+};
+
+struct d2d_sprite_batch
+{
+    ID2D1SpriteBatch ID2D1SpriteBatch_iface;
+    LONG refcount;
+
+    ID2D1Factory *factory;
+    size_t sprites_size;
+    size_t sprite_count;
+    struct d2d_sprite *sprites;
+};
+
+HRESULT d2d_sprite_batch_create(ID2D1Factory *factory, struct d2d_sprite_batch **batch);
+struct d2d_sprite_batch *unsafe_impl_from_ID2D1SpriteBatch(ID2D1SpriteBatch *iface);
+
+struct d2d_svg_doc
+{
+    ID2D1SvgDocument ID2D1SvgDocument_iface;
+    LONG refcount;
+
+    ID2D1Factory *factory;
+    D2D1_SIZE_F viewport_size;
+};
+
+HRESULT d2d_svg_doc_create(struct d2d_device_context *context, IStream *input_xml_stream,
+        D2D1_SIZE_F viewport_size, struct d2d_svg_doc **svg);
 
 struct d2d_state_block
 {
@@ -1023,6 +1058,9 @@ void d2d_command_list_draw_glyph_run(struct d2d_command_list *command_list,
 void d2d_command_list_draw_bitmap(struct d2d_command_list *command_list, ID2D1Bitmap *bitmap,
         const D2D1_RECT_F *dst_rect, float opacity, D2D1_INTERPOLATION_MODE interpolation_mode,
         const D2D1_RECT_F *src_rect, const D2D1_MATRIX_4X4_F *perspective_transform);
+void d2d_command_list_draw_sprite_batch(struct d2d_command_list *command_list, ID2D1SpriteBatch *sprite_batch,
+        UINT32 start_index, UINT32 sprite_count, ID2D1Bitmap *bitmap, D2D1_BITMAP_INTERPOLATION_MODE interpolation_mode,
+        D2D1_SPRITE_OPTIONS sprite_options);
 void d2d_command_list_draw_image(struct d2d_command_list *command_list, ID2D1Image *image,
         const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode,
         D2D1_COMPOSITE_MODE composite_mode);
@@ -1104,6 +1142,13 @@ static inline void d2d_point_transform(D2D1_POINT_2F *dst, const D2D1_MATRIX_3X2
 {
     dst->x = x * matrix->_11 + y * matrix->_21 + matrix->_31;
     dst->y = x * matrix->_12 + y * matrix->_22 + matrix->_32;
+}
+
+static inline void d2d_bezier_segment_transform(D2D1_BEZIER_SEGMENT *segment, const D2D1_MATRIX_3X2_F *matrix)
+{
+    d2d_point_transform(&segment->point1, matrix, segment->point1.x, segment->point1.y);
+    d2d_point_transform(&segment->point2, matrix, segment->point2.x, segment->point2.y);
+    d2d_point_transform(&segment->point3, matrix, segment->point3.x, segment->point3.y);
 }
 
 static inline void d2d_rect_expand(D2D1_RECT_F *dst, const D2D1_POINT_2F *point)

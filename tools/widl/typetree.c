@@ -209,7 +209,7 @@ bool decl_needs_parens( const type_t *type )
     return false;
 }
 
-void append_pointer_left( struct strbuf *str, const type_t *type, const char *callconv )
+void append_pointer_left( struct strbuf *str, const type_t *type, const char *callconv, enum name_type name_type, bool is_ref)
 {
     if (needs_space_after( type )) strappend( str, " " );
     if (decl_needs_parens( type )) strappend( str, "(" );
@@ -219,7 +219,10 @@ void append_pointer_left( struct strbuf *str, const type_t *type, const char *ca
         if (explicit_callconv) callconv = explicit_callconv;
         if (*callconv) strappend( str, "%s ", callconv );
     }
-    strappend( str, "*" );
+    if (name_type == NAME_DEFAULT && is_ref)
+        strappend( str, "&" );
+    else
+        strappend( str, "*" );
 }
 
 void append_type_left( struct strbuf *str, const decl_spec_t *decl_spec, enum name_type name_type,
@@ -248,7 +251,7 @@ void append_type_left( struct strbuf *str, const decl_spec_t *decl_spec, enum na
 
     case TYPE_POINTER:
         append_type_left( str, type_pointer_get_ref( type ), name_type, NULL );
-        append_pointer_left( str, type_pointer_get_ref_type( type ), callconv );
+        append_pointer_left( str, type_pointer_get_ref_type( type ), callconv, name_type, type->details.pointer.is_reference );
         if (is_const) strappend( str, "const " );
         return;
 
@@ -256,7 +259,7 @@ void append_type_left( struct strbuf *str, const decl_spec_t *decl_spec, enum na
     {
         bool as_pointer = type_array_is_decl_as_ptr( type );
         append_type_left( str, type_array_get_element( type ), name_type, as_pointer ? NULL : callconv );
-        if (as_pointer) append_pointer_left( str, type_array_get_element_type( type ), callconv );
+        if (as_pointer) append_pointer_left( str, type_array_get_element_type( type ), callconv, name_type, false );
         return;
     }
 
@@ -553,16 +556,41 @@ char *format_namespace( const struct namespace *namespace, const char *prefix, c
     return str.buf;
 }
 
+static const type_t *type_get_abi_type( const type_t *type )
+{
+    if (type->type_type != TYPE_RUNTIMECLASS) return type;
+    return type_runtimeclass_get_default_iface( type, TRUE );
+}
+
+static const char *type_get_logical_type_name( const type_t *type )
+{
+    if (strcmp( type->qualified_name, "boolean" )) return type->qualified_name;
+    return "bool";
+}
+
+static bool type_needs_aggregate_type( const type_t *type, const type_t **abi, const char **logical_name )
+{
+    *abi = type_get_abi_type( type );
+    if (*abi != type)
+    {
+        *logical_name = type->qualified_name;
+        return true;
+    }
+    *logical_name = type_get_logical_type_name( type );
+    return *logical_name != type->qualified_name;
+}
+
 char *format_parameterized_type_name( const type_t *type, const typeref_list_t *params )
 {
     struct strbuf str = {0};
+    const char *type_name;
     typeref_t *ref;
 
     strappend( &str, "%s<", type->name );
     if (params) LIST_FOR_EACH_ENTRY(ref, params, typeref_t, entry)
     {
-        type = type_pointer_get_root_type(ref->type);
-        strappend( &str, "%s", type->qualified_name );
+        type_name = type_get_logical_type_name( type_pointer_get_root_type( ref->type ) );
+        strappend( &str, "%s", type_name );
         append_pointer_stars( &str, ref->type );
         if (list_next( params, &ref->entry )) strappend( &str, "," );
     }
@@ -671,18 +699,18 @@ static char *format_parameterized_type_impl_name(type_t *type, typeref_list_t *p
 {
     struct strbuf str = {0};
     typeref_t *ref;
-    type_t *iface;
+    const type_t *abi;
+    const char *logical_name;
 
     strappend( &str, "%s%s_impl<", prefix, type->name );
     if (params) LIST_FOR_EACH_ENTRY(ref, params, typeref_t, entry)
     {
         type = type_pointer_get_root_type(ref->type);
-        if (type->type_type == TYPE_RUNTIMECLASS)
+        if (type_needs_aggregate_type( type, &abi, &logical_name ))
         {
-            strappend( &str, "ABI::Windows::Foundation::Internal::AggregateType<%s", type->qualified_name );
+            strappend( &str, "ABI::Windows::Foundation::Internal::AggregateType<%s", logical_name );
             append_pointer_stars( &str, ref->type );
-            iface = type_runtimeclass_get_default_iface(type, TRUE);
-            strappend( &str, ", %s", iface->qualified_name );
+            strappend( &str, ", %s", abi->qualified_name );
             append_pointer_stars( &str, ref->type );
             strappend( &str, " >" );
         }
@@ -764,6 +792,16 @@ type_t *type_new_pointer(type_t *ref)
 {
     type_t *t = make_type(TYPE_POINTER);
     t->details.pointer.ref.type = ref;
+    t->details.pointer.is_reference = false;
+    return t;
+}
+
+type_t *type_new_reference(type_t *ref)
+{
+    type_t *t = make_type(TYPE_POINTER);
+    t->details.pointer.ref.type = ref;
+    t->details.pointer.is_reference = true;
+
     return t;
 }
 

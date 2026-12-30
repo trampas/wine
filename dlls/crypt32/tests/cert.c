@@ -372,6 +372,7 @@ static void testCertProperties(void)
     CRYPT_DATA_BLOB blob;
     CERT_KEY_CONTEXT keyContext;
     unsigned int value;
+    WCHAR *cng_alg;
 
     ok(context != NULL, "CertCreateCertificateContext failed: %08lx\n", GetLastError());
 
@@ -545,21 +546,22 @@ static void testCertProperties(void)
 
     /* Set an NCrypt key handle via property 78 */
     {
-        HCRYPTPROV_OR_NCRYPT_KEY_HANDLE ncryptHandle = 0xBEEF1234;
+        char buf[100] = {0};
+        HCRYPTPROV_OR_NCRYPT_KEY_HANDLE ncryptHandle = (HCRYPTPROV_OR_NCRYPT_KEY_HANDLE)buf;
         HCRYPTPROV_OR_NCRYPT_KEY_HANDLE retrievedHandle = 0;
 
         ret = CertSetCertificateContextProperty(context,
-         CERT_NCRYPT_KEY_HANDLE_PROP_ID, 0, &ncryptHandle);
+         CERT_NCRYPT_KEY_HANDLE_PROP_ID, 0, (void *)ncryptHandle);
         ok(ret, "CertSetCertificateContextProperty failed: %08lx\n", GetLastError());
 
         /* Verify the key context was set with CERT_NCRYPT_KEY_SPEC */
         size = sizeof(keyContext);
-        keyContext.hCryptProv = keyContext.dwKeySpec = 0;
+        keyContext.hNCryptKey = keyContext.dwKeySpec = 0;
         ret = CertGetCertificateContextProperty(context,
          CERT_KEY_CONTEXT_PROP_ID, &keyContext, &size);
         ok(ret, "CertGetCertificateContextProperty failed: %08lx\n", GetLastError());
-        ok(keyContext.hCryptProv != 0,
-         "Expected non-zero hCryptProv, got 0\n");
+        ok(keyContext.hNCryptKey == ncryptHandle,
+         "Expected key context to now be hNCryptKey, got something else\n");
         ok(keyContext.dwKeySpec == CERT_NCRYPT_KEY_SPEC,
          "Expected dwKeySpec CERT_NCRYPT_KEY_SPEC, got %lx\n", keyContext.dwKeySpec);
 
@@ -568,8 +570,8 @@ static void testCertProperties(void)
         ret = CertGetCertificateContextProperty(context,
          CERT_NCRYPT_KEY_HANDLE_PROP_ID, &retrievedHandle, &size);
         ok(ret, "CertGetCertificateContextProperty failed: %08lx\n", GetLastError());
-        ok(retrievedHandle == keyContext.hCryptProv,
-         "Expected handle %Ix, got %Ix\n", keyContext.hCryptProv, retrievedHandle);
+        ok(retrievedHandle == keyContext.hNCryptKey,
+         "Expected handle %Ix, got %Ix\n", keyContext.hNCryptKey, retrievedHandle);
         ok(size == sizeof(retrievedHandle),
          "Expected size %Iu, got %lu\n", sizeof(retrievedHandle), size);
 
@@ -692,6 +694,16 @@ static void testCertProperties(void)
     if (ret)
         ok(!memcmp(hashProperty, selfSignedSignatureHash, size),
          "unexpected value\n");
+
+    size = 0;
+    SetLastError(0xdeadbeef);
+    ret = CertGetCertificateContextProperty(context, CERT_SIGN_HASH_CNG_ALG_PROP_ID, NULL, &size);
+    ok(ret, "got %lu\n", GetLastError());
+    cng_alg = malloc(size);
+    ret = CertGetCertificateContextProperty(context, CERT_SIGN_HASH_CNG_ALG_PROP_ID, cng_alg, &size);
+    ok(ret, "got %lu\n", GetLastError());
+    ok(!wcscmp(cng_alg, L"RSA/SHA1"), "got %s\n", wine_dbgstr_w(cng_alg));
+    free(cng_alg);
     CertFreeCertificateContext(context);
 }
 
@@ -2324,6 +2336,7 @@ static void testCreateSelfSignCert(void)
     ok(!ret_info->dwFlags, "got %#lx.\n", ret_info->dwFlags);
     ok(ret_info->pwszContainerName && *ret_info->pwszContainerName, "got %s.\n",
             debugstr_w(ret_info->pwszContainerName));
+    ok(!wcscmp(ret_info->pwszProvName, MS_STRONG_PROV_W), "got %s.\n", debugstr_w(ret_info->pwszProvName));
     ret = CryptAcquireContextW(&csp, ret_info->pwszContainerName, ret_info->pwszProvName, ret_info->dwProvType, 0);
     ok(ret, "failed, error %#lx.\n", GetLastError());
     ret = CryptGetUserKey(csp, AT_SIGNATURE, &key);

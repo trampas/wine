@@ -39,6 +39,7 @@ const GUID GUID_CUSTOM_CONFIRMOBJECTSAFETY =
 
 #define BP_GET      1
 #define BP_GETPUT   2
+#define BP_BYREF    4
 
 typedef struct {
     UINT16 len;
@@ -255,7 +256,7 @@ static HRESULT WINAPI Builtin_Invoke(IDispatch *iface, DISPID id, REFIID riid, L
     }
 
     for(i=0; i < argn; i++) {
-        if(V_VT(dp->rgvarg+dp->cArgs-i-1) == (VT_BYREF|VT_VARIANT))
+        if(V_VT(dp->rgvarg+dp->cArgs-i-1) == (VT_BYREF|VT_VARIANT) && !(prop->flags & BP_BYREF))
             args[i] = *V_VARIANTREF(dp->rgvarg+dp->cArgs-i-1);
         else
             args[i] = dp->rgvarg[dp->cArgs-i-1];
@@ -647,6 +648,17 @@ static HRESULT show_msgbox(script_ctx_t *ctx, BSTR prompt, unsigned type, BSTR o
     return return_short(res, ret);
 }
 
+/* Cxxx() coercion functions raise err 94 (Illegal Null use) on Null and
+ * err 91 (Object variable not set) on Nothing, matching native VBScript. */
+static HRESULT check_coerce_arg(const VARIANT *arg)
+{
+    if(V_VT(arg) == VT_NULL)
+        return MAKE_VBSERROR(VBSE_ILLEGAL_NULL_USE);
+    if(V_VT(arg) == VT_DISPATCH && !V_DISPATCH(arg))
+        return MAKE_VBSERROR(VBSE_OBJECT_VARIABLE_NOT_SET);
+    return S_OK;
+}
+
 static HRESULT Global_CCur(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt, VARIANT *res)
 {
     VARIANT v;
@@ -655,6 +667,10 @@ static HRESULT Global_CCur(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt, V
     TRACE("%s\n", debugstr_variant(arg));
 
     assert(args_cnt == 1);
+
+    hres = check_coerce_arg(arg);
+    if(FAILED(hres))
+        return hres;
 
     V_VT(&v) = VT_EMPTY;
     hres = VariantChangeType(&v, arg, 0, VT_CY);
@@ -679,6 +695,10 @@ static HRESULT Global_CInt(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt, V
 
     assert(args_cnt == 1);
 
+    hres = check_coerce_arg(arg);
+    if(FAILED(hres))
+        return hres;
+
     V_VT(&v) = VT_EMPTY;
     hres = VariantChangeType(&v, arg, 0, VT_I2);
     if(FAILED(hres))
@@ -701,6 +721,10 @@ static HRESULT Global_CLng(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt, V
 
     assert(args_cnt == 1);
 
+    hres = check_coerce_arg(arg);
+    if(FAILED(hres))
+        return hres;
+
     hres = to_int(arg, &i);
     if(FAILED(hres))
         return hres;
@@ -718,6 +742,10 @@ static HRESULT Global_CBool(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt, 
     TRACE("%s\n", debugstr_variant(arg));
 
     assert(args_cnt == 1);
+
+    hres = check_coerce_arg(arg);
+    if(FAILED(hres))
+        return hres;
 
     V_VT(&v) = VT_EMPTY;
     hres = VariantChangeType(&v, arg, VARIANT_LOCALBOOL, VT_BOOL);
@@ -739,6 +767,10 @@ static HRESULT Global_CByte(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt, 
     TRACE("%s\n", debugstr_variant(arg));
 
     assert(args_cnt == 1);
+
+    hres = check_coerce_arg(arg);
+    if(FAILED(hres))
+        return hres;
 
     V_VT(&v) = VT_EMPTY;
     hres = VariantChangeType(&v, arg, VARIANT_LOCALBOOL, VT_UI1);
@@ -763,8 +795,9 @@ static HRESULT Global_CDate(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt, 
 
     assert(args_cnt == 1);
 
-    if(V_VT(arg) == VT_NULL)
-        return MAKE_VBSERROR(VBSE_ILLEGAL_NULL_USE);
+    hres = check_coerce_arg(arg);
+    if(FAILED(hres))
+        return hres;
 
     V_VT(&v) = VT_EMPTY;
     hres = VariantChangeType(&v, arg, 0, VT_DATE);
@@ -792,6 +825,10 @@ static HRESULT Global_CDbl(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt, V
 
     assert(args_cnt == 1);
 
+    hres = check_coerce_arg(arg);
+    if(FAILED(hres))
+        return hres;
+
     V_VT(&v) = VT_EMPTY;
     hres = VariantChangeType(&v, arg, 0, VT_R8);
     if(FAILED(hres))
@@ -814,6 +851,10 @@ static HRESULT Global_CSng(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt, V
 
     assert(args_cnt == 1);
 
+    hres = check_coerce_arg(arg);
+    if(FAILED(hres))
+        return hres;
+
     V_VT(&v) = VT_EMPTY;
     hres = VariantChangeType(&v, arg, 0, VT_R4);
     if(FAILED(hres))
@@ -833,8 +874,9 @@ static HRESULT Global_CStr(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt, V
 
     TRACE("%s\n", debugstr_variant(arg));
 
-    if(V_VT(arg) == VT_NULL)
-        return MAKE_VBSERROR(VBSE_ILLEGAL_NULL_USE);
+    hres = check_coerce_arg(arg);
+    if(FAILED(hres))
+        return hres;
 
     hres = to_string(This->ctx->lcid, arg, &str);
     if(FAILED(hres))
@@ -1168,6 +1210,8 @@ static HRESULT Global_Timer(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt, 
 
 static HRESULT Global_LBound(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt, VARIANT *res)
 {
+    VARIANT default_value;
+    VARIANT *array_arg = arg;
     SAFEARRAY *sa;
     HRESULT hres;
     LONG lbound;
@@ -1177,41 +1221,56 @@ static HRESULT Global_LBound(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt,
 
     TRACE("%s %s\n", debugstr_variant(arg), args_cnt == 2 ? debugstr_variant(arg + 1) : "1");
 
-    switch(V_VT(arg)) {
-    case VT_VARIANT|VT_ARRAY:
-        sa = V_ARRAY(arg);
-        break;
-    case VT_VARIANT|VT_ARRAY|VT_BYREF:
-        sa = *V_ARRAYREF(arg);
-        break;
-    case VT_EMPTY:
-    case VT_NULL:
-        return MAKE_VBSERROR(VBSE_TYPE_MISMATCH);
-    default:
-        FIXME("arg %s not supported\n", debugstr_variant(arg));
-        return E_NOTIMPL;
+    V_VT(&default_value) = VT_EMPTY;
+
+    if(V_VT(arg) == VT_DISPATCH) {
+        DISPPARAMS dp = {0};
+        if(!V_DISPATCH(arg))
+            return MAKE_VBSERROR(VBSE_OBJECT_VARIABLE_NOT_SET);
+        hres = disp_call(This->ctx, V_DISPATCH(arg), DISPID_VALUE, TRUE, &dp, &default_value);
+        if(FAILED(hres))
+            return hres;
+        array_arg = &default_value;
     }
 
-    if(!sa)
-        return MAKE_VBSERROR(VBSE_OUT_OF_BOUNDS);
+    switch(V_VT(array_arg)) {
+    case VT_VARIANT|VT_ARRAY:
+        sa = V_ARRAY(array_arg);
+        break;
+    case VT_VARIANT|VT_ARRAY|VT_BYREF:
+        sa = *V_ARRAYREF(array_arg);
+        break;
+    default:
+        VariantClear(&default_value);
+        return MAKE_VBSERROR(VBSE_TYPE_MISMATCH);
+    }
+
+    if(!sa) {
+        hres = MAKE_VBSERROR(VBSE_OUT_OF_BOUNDS);
+        goto done;
+    }
 
     if(args_cnt == 2) {
         hres = to_int(arg + 1, &dim);
         if(FAILED(hres))
-            return hres;
+            goto done;
     }else {
         dim = 1;
     }
 
     hres = SafeArrayGetLBound(sa, dim, &lbound);
-    if(FAILED(hres))
-        return hres;
+    if(SUCCEEDED(hres))
+        hres = return_int(res, lbound);
 
-    return return_int(res, lbound);
+done:
+    VariantClear(&default_value);
+    return hres;
 }
 
 static HRESULT Global_UBound(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt, VARIANT *res)
 {
+    VARIANT default_value;
+    VARIANT *array_arg = arg;
     SAFEARRAY *sa;
     HRESULT hres;
     LONG ubound;
@@ -1221,37 +1280,50 @@ static HRESULT Global_UBound(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt,
 
     TRACE("%s %s\n", debugstr_variant(arg), args_cnt == 2 ? debugstr_variant(arg + 1) : "1");
 
-    switch(V_VT(arg)) {
-    case VT_VARIANT|VT_ARRAY:
-        sa = V_ARRAY(arg);
-        break;
-    case VT_VARIANT|VT_ARRAY|VT_BYREF:
-        sa = *V_ARRAYREF(arg);
-        break;
-    case VT_EMPTY:
-    case VT_NULL:
-        return MAKE_VBSERROR(VBSE_TYPE_MISMATCH);
-    default:
-        FIXME("arg %s not supported\n", debugstr_variant(arg));
-        return E_NOTIMPL;
+    V_VT(&default_value) = VT_EMPTY;
+
+    if(V_VT(arg) == VT_DISPATCH) {
+        DISPPARAMS dp = {0};
+        if(!V_DISPATCH(arg))
+            return MAKE_VBSERROR(VBSE_OBJECT_VARIABLE_NOT_SET);
+        hres = disp_call(This->ctx, V_DISPATCH(arg), DISPID_VALUE, TRUE, &dp, &default_value);
+        if(FAILED(hres))
+            return hres;
+        array_arg = &default_value;
     }
 
-    if(!sa)
-        return MAKE_VBSERROR(VBSE_OUT_OF_BOUNDS);
+    switch(V_VT(array_arg)) {
+    case VT_VARIANT|VT_ARRAY:
+        sa = V_ARRAY(array_arg);
+        break;
+    case VT_VARIANT|VT_ARRAY|VT_BYREF:
+        sa = *V_ARRAYREF(array_arg);
+        break;
+    default:
+        VariantClear(&default_value);
+        return MAKE_VBSERROR(VBSE_TYPE_MISMATCH);
+    }
+
+    if(!sa) {
+        hres = MAKE_VBSERROR(VBSE_OUT_OF_BOUNDS);
+        goto done;
+    }
 
     if(args_cnt == 2) {
         hres = to_int(arg + 1, &dim);
         if(FAILED(hres))
-            return hres;
+            goto done;
     }else {
         dim = 1;
     }
 
     hres = SafeArrayGetUBound(sa, dim, &ubound);
-    if(FAILED(hres))
-        return hres;
+    if(SUCCEEDED(hres))
+        hres = return_int(res, ubound);
 
-    return return_int(res, ubound);
+done:
+    VariantClear(&default_value);
+    return hres;
 }
 
 static HRESULT Global_RGB(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt, VARIANT *res)
@@ -3200,6 +3272,20 @@ static HRESULT Global_DatePart(BuiltinDisp *This, VARIANT *args, unsigned args_c
     return return_short(res, result);
 }
 
+static HRESULT get_object_typeinfo(IDispatch *disp, ITypeInfo **typeinfo)
+{
+    IProvideClassInfo *classinfo;
+    HRESULT hres;
+
+    if (SUCCEEDED(IDispatch_QueryInterface(disp, &IID_IProvideClassInfo, (void**)&classinfo)))
+    {
+        hres = IProvideClassInfo_GetClassInfo(classinfo, typeinfo);
+        IProvideClassInfo_Release(classinfo);
+        return hres;
+    }
+    return IDispatch_GetTypeInfo(disp, 0, GetUserDefaultLCID(), typeinfo);
+}
+
 static HRESULT Global_TypeName(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt, VARIANT *res)
 {
     ITypeInfo *typeinfo;
@@ -3245,7 +3331,7 @@ static HRESULT Global_TypeName(BuiltinDisp *This, VARIANT *arg, unsigned args_cn
                 return return_string(res, L"Nothing");
             if ((class_name = vbdisp_class_name(V_DISPATCH(arg))))
                 return return_string(res, class_name);
-            if (SUCCEEDED(IDispatch_GetTypeInfo(V_DISPATCH(arg), 0, GetUserDefaultLCID(), &typeinfo)))
+            if (SUCCEEDED(get_object_typeinfo(V_DISPATCH(arg), &typeinfo)))
             {
                 hres = ITypeInfo_GetDocumentation(typeinfo, MEMBERID_NIL, &name, NULL, NULL, NULL);
                 ITypeInfo_Release(typeinfo);
@@ -3307,8 +3393,52 @@ static HRESULT Global_Array(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt, 
 
 static HRESULT Global_Erase(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt, VARIANT *res)
 {
-    FIXME("\n");
-    return E_NOTIMPL;
+    SAFEARRAY *array;
+    HRESULT hres = S_OK;
+
+    TRACE("%s\n", debugstr_variant(arg));
+
+    /* Erase has no return value and the array has to be passed by reference:
+     * both x = Erase(arr) and Erase(arr) are a type mismatch. */
+    if(res || V_VT(arg) != (VT_VARIANT|VT_BYREF)) {
+        WARN("Erase on a value %s\n", debugstr_variant(arg));
+        return MAKE_VBSERROR(VBSE_TYPE_MISMATCH);
+    }
+    arg = V_VARIANTREF(arg);
+
+    if(!(V_VT(arg) & VT_ARRAY)) {
+        WARN("Erase on non-array type %d\n", V_VT(arg));
+        return MAKE_VBSERROR(VBSE_TYPE_MISMATCH);
+    }
+
+    array = V_ISBYREF(arg) ? *V_ARRAYREF(arg) : V_ARRAY(arg);
+    if(!array)
+        return S_OK;
+
+    if(array->fFeatures & FADF_FIXEDSIZE) {
+        /* Fixed-size array: reinitialize all elements to default values. */
+        unsigned i, element_cnt = 1;
+        VARIANT *data;
+
+        for(i = 0; i < array->cDims; i++)
+            element_cnt *= array->rgsabound[i].cElements;
+
+        hres = SafeArrayAccessData(array, (void**)&data);
+        if(SUCCEEDED(hres)) {
+            for(i = 0; i < element_cnt; i++)
+                VariantClear(&data[i]);
+            SafeArrayUnaccessData(array);
+        }
+    }else {
+        /* Dynamic array: deallocate it. */
+        SafeArrayDestroy(array);
+        if(V_ISBYREF(arg))
+            *V_ARRAYREF(arg) = NULL;
+        else
+            V_ARRAY(arg) = NULL;
+    }
+
+    return hres;
 }
 
 static HRESULT Global_Filter(BuiltinDisp *This, VARIANT *args, unsigned args_cnt, VARIANT *res)
@@ -4751,7 +4881,7 @@ static const builtin_prop_t global_props[] = {
     {L"DateSerial",                Global_DateSerial, 0, 3},
     {L"DateValue",                 Global_DateValue, 0, 1},
     {L"Day",                       Global_Day, 0, 1},
-    {L"Erase",                     Global_Erase, 0, 1},
+    {L"Erase",                     Global_Erase, BP_BYREF, 1},
     {L"Err",                       Global_Err, BP_GETPUT},
     {L"Escape",                    Global_Escape, 0, 1},
     {L"Eval",                      Global_Eval, 0, 1},
@@ -4987,7 +5117,7 @@ static HRESULT Err_Clear(BuiltinDisp *This, VARIANT *args, unsigned args_cnt, VA
 {
     TRACE("\n");
 
-    clear_ei(&This->ctx->ei);
+    clear_error(This->ctx);
     return S_OK;
 }
 
@@ -5016,6 +5146,9 @@ static HRESULT Err_Raise(BuiltinDisp *This, VARIANT *args, unsigned args_cnt, VA
 
     if(SUCCEEDED(hres)) {
         script_ctx_t *ctx = This->ctx;
+
+        SysFreeString(ctx->ei_identifier);
+        ctx->ei_identifier = NULL;
 
         if(source) {
             SysFreeString(ctx->ei.bstrSource);

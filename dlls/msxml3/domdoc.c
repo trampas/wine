@@ -38,10 +38,12 @@
 #include "shlwapi.h"
 #include "ocidl.h"
 #include "objsafe.h"
+#include "asptlb.h"
 
 #include "wine/debug.h"
 
 #include "msxml_private.h"
+#include "xpath.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(msxml);
 
@@ -57,13 +59,9 @@ struct ConnectionPoint
     IConnectionPointContainer *container;
     domdoc *doc;
 
-    union
-    {
-        IUnknown *unk;
-        IDispatch *disp;
-        IPropertyNotifySink *propnotif;
-    } *sinks;
-    DWORD sinks_size;
+    IUnknown **sinks;
+    size_t count;
+    size_t capacity;
 };
 
 typedef enum {
@@ -72,6 +70,31 @@ typedef enum {
     EVENTID_TRANSFORMNODE,
     EVENTID_LAST
 } eventid_t;
+
+enum docstream_state
+{
+    DOCSTREAM_STATE_INITIAL = 0,
+    DOCSTREAM_STATE_READING,
+    DOCSTREAM_STATE_WRITING,
+};
+
+struct docstream
+{
+    IStream IStream_iface;
+    LONG refcount;
+
+    enum docstream_state state;
+    IStream *stream;
+    struct domdoc *doc;
+    GUID id;
+};
+
+static HRESULT create_docstream(struct domdoc *doc, REFIID riid, void **obj);
+
+static inline struct docstream *impl_from_IStream(IStream *iface)
+{
+    return CONTAINING_RECORD(iface, struct docstream, IStream_iface);
+}
 
 struct domdoc
 {
@@ -84,7 +107,7 @@ struct domdoc
     LONG refcount;
     VARIANT_BOOL async;
     VARIANT_BOOL resolving;
-    HRESULT error;
+    struct domparser_error error;
 
     struct domnode *node;
 
@@ -103,6 +126,8 @@ struct domdoc
 
     /* events */
     IDispatch *events[EVENTID_LAST];
+
+    GUID stream_id;
 
     IXMLDOMSchemaCollection2 *namespaces;
 };
@@ -138,29 +163,18 @@ static inline ConnectionPoint *impl_from_IConnectionPoint(IConnectionPoint *ifac
     return CONTAINING_RECORD(iface, ConnectionPoint, IConnectionPoint_iface);
 }
 
-int registerNamespaces(struct domnode *node, xmlXPathContextPtr ctxt)
+void domdoc_properties_clear_selection_namespaces(struct domdoc_properties *properties)
 {
-    struct domnode *doc = node->owner ? node->owner : node;
-    const select_ns_entry* ns = NULL;
-    int n = 0;
+    struct xpath_namespace *ns, *next;
 
-    LIST_FOR_EACH_ENTRY( ns, &doc->properties->selectNsList, select_ns_entry, entry )
+    LIST_FOR_EACH_ENTRY_SAFE(ns, next, &properties->namespaces.entries, struct xpath_namespace, entry)
     {
-        xmlXPathRegisterNs(ctxt, ns->prefix, ns->href);
-        ++n;
-    }
-
-    return n;
-}
-
-void domdoc_properties_clear_selection_namespaces(struct list *pNsList)
-{
-    select_ns_entry *ns, *ns2;
-    LIST_FOR_EACH_ENTRY_SAFE( ns, ns2, pNsList, select_ns_entry, entry )
-    {
+        free(ns->prefix);
+        free(ns->uri);
         free(ns);
     }
-    list_init(pNsList);
+
+    list_init(&properties->namespaces.entries);
 }
 
 static void release_namespaces(domdoc *doc)
@@ -185,6 +199,25 @@ static void attach_doc_node(domdoc *doc, struct domnode *node)
     domnode_addref(node);
     node_move_children(doc->node, node);
     domnode_release(node);
+}
+
+static void domdoc_clear_parser_error(domdoc *doc)
+{
+    SysFreeString(doc->error.src_text);
+    memset(&doc->error, 0, sizeof(doc->error));
+}
+
+static HRESULT domdoc_parse_stream(domdoc *doc, ISequentialStream *stream, bool utf16)
+{
+    struct domnode *node;
+    HRESULT hr;
+
+    domdoc_clear_parser_error(doc);
+    hr = parse_stream(stream, utf16, doc->node->properties, &doc->error, &node);
+    if (hr == S_OK)
+        attach_doc_node(doc, node);
+
+    return hr;
 }
 
 static inline domdoc *impl_from_IXMLDOMDocument3( IXMLDOMDocument3 *iface )
@@ -254,7 +287,6 @@ static HRESULT WINAPI PersistStreamInit_IsDirty(IPersistStreamInit *iface)
 static HRESULT domdoc_load_from_stream(domdoc *doc, ISequentialStream *stream)
 {
     LARGE_INTEGER zero = {{0}};
-    struct domnode *node;
     DWORD read, written;
     IStream *hstream;
     BYTE buf[4096];
@@ -279,16 +311,15 @@ static HRESULT domdoc_load_from_stream(domdoc *doc, ISequentialStream *stream)
     }
 
     hr = IStream_Seek(hstream, zero, STREAM_SEEK_SET, NULL);
-    hr = parse_stream((ISequentialStream *)hstream, false, doc->node->properties, &node);
+    hr = domdoc_parse_stream(doc, (ISequentialStream *)hstream, false);
     IStream_Release(hstream);
 
-    if (!node)
+    if (hr != S_OK)
     {
         ERR("Failed to parse xml\n");
         return E_FAIL;
     }
 
-    attach_doc_node(doc, node);
     return S_OK;
 }
 
@@ -301,7 +332,7 @@ static HRESULT WINAPI PersistStreamInit_Load(IPersistStreamInit *iface, IStream 
     if (!stream)
         return E_INVALIDARG;
 
-    return doc->error = domdoc_load_from_stream(doc, (ISequentialStream *)stream);
+    return doc->error.code = domdoc_load_from_stream(doc, (ISequentialStream *)stream);
 }
 
 static HRESULT WINAPI PersistStreamInit_Save(IPersistStreamInit *iface, IStream *stream, BOOL clr_dirty)
@@ -310,7 +341,7 @@ static HRESULT WINAPI PersistStreamInit_Save(IPersistStreamInit *iface, IStream 
 
     TRACE("%p, %p, %d.\n", iface, stream, clr_dirty);
 
-    return node_save(doc->node, stream);
+    return node_save(doc->node, (ISequentialStream *)stream);
 }
 
 static HRESULT WINAPI PersistStreamInit_GetSizeMax(IPersistStreamInit *iface, ULARGE_INTEGER *size)
@@ -370,6 +401,10 @@ static HRESULT WINAPI domdoc_QueryInterface(IXMLDOMDocument3 *iface, REFIID riid
              IsEqualGUID(&IID_IPersistStreamInit, riid))
     {
         *obj = &doc->IPersistStreamInit_iface;
+    }
+    else if (IsEqualGUID(&IID_IStream, riid))
+    {
+        return create_docstream(doc, riid, obj);
     }
     else if (IsEqualGUID(&IID_IObjectWithSite, riid))
     {
@@ -437,6 +472,7 @@ static ULONG WINAPI domdoc_Release( IXMLDOMDocument3 *iface )
         for (eid = 0; eid < EVENTID_LAST; eid++)
             if (doc->events[eid]) IDispatch_Release(doc->events[eid]);
 
+        domdoc_clear_parser_error(doc);
         release_namespaces(doc);
         free(doc);
     }
@@ -763,69 +799,21 @@ static HRESULT WINAPI domdoc_transformNodeToObject(IXMLDOMDocument3 *iface,
 
     TRACE("%p, %p, %s.\n", iface, stylesheet, debugstr_variant(&output));
 
-    switch (V_VT(&output))
-    {
-    case VT_UNKNOWN:
-    case VT_DISPATCH:
-    {
-        IXMLDOMDocument *output_doc;
-        ISequentialStream *stream;
-        HRESULT hr;
-        BSTR str;
-
-        if (!V_UNKNOWN(&output))
-            return E_INVALIDARG;
-
-        /* FIXME: we're not supposed to query for document interface, should use IStream
-           which we don't support currently. */
-        if (IUnknown_QueryInterface(V_UNKNOWN(&output), &IID_IXMLDOMDocument, (void **)&output_doc) == S_OK)
-        {
-            VARIANT_BOOL b;
-
-            if (FAILED(hr = node_transform_node(doc->node, stylesheet, &str)))
-                return hr;
-
-            hr = IXMLDOMDocument_loadXML(output_doc, str, &b);
-            SysFreeString(str);
-            return hr;
-        }
-        else if (IUnknown_QueryInterface(V_UNKNOWN(&output), &IID_ISequentialStream, (void**)&stream) == S_OK)
-        {
-            hr = node_transform_node_params(doc->node, stylesheet, NULL, stream, NULL);
-            ISequentialStream_Release(stream);
-            return hr;
-        }
-        else
-        {
-            FIXME("Unsupported destination type.\n");
-            return E_INVALIDARG;
-        }
-    }
-    default:
-        FIXME("Output type %d not handled.\n", V_VT(&output));
-        return E_NOTIMPL;
-    }
-
-    return E_NOTIMPL;
+    return node_transform_node_to_object(doc->node, stylesheet, &output);
 }
 
 static HRESULT WINAPI domdoc_get_doctype(IXMLDOMDocument3 *iface, IXMLDOMDocumentType **doctype)
 {
     domdoc *doc = impl_from_IXMLDOMDocument3(iface);
-    struct domnode *node = NULL;
+    struct domnode *dtd;
 
     TRACE("%p, %p.\n", iface, doctype);
 
     if (!doctype)
         return E_INVALIDARG;
 
-    LIST_FOR_EACH_ENTRY(node, &doc->node->children, struct domnode, entry)
-    {
-        if (node->type == NODE_DOCUMENT_TYPE)
-        {
-            return create_node(node, (IXMLDOMNode **)doctype);
-        }
-    }
+    if ((dtd = domnode_get_dtd(doc->node)))
+        return create_node(dtd, (IXMLDOMNode **)doctype);
 
     return return_null_node((IXMLDOMNode **)doctype);
 }
@@ -838,19 +826,6 @@ static HRESULT WINAPI domdoc_get_implementation(IXMLDOMDocument3 *iface, IXMLDOM
         return E_INVALIDARG;
 
     return create_dom_implementation(impl);
-}
-
-static struct domnode * domdoc_get_document_element(struct domdoc *doc)
-{
-    struct domnode *node;
-
-    LIST_FOR_EACH_ENTRY(node, &doc->node->children, struct domnode, entry)
-    {
-        if (node->type == NODE_ELEMENT)
-            return node;
-    }
-
-    return NULL;
 }
 
 static HRESULT WINAPI domdoc_get_documentElement(IXMLDOMDocument3 *iface, IXMLDOMElement **ret)
@@ -867,7 +842,7 @@ static HRESULT WINAPI domdoc_get_documentElement(IXMLDOMDocument3 *iface, IXMLDO
 
     *ret = NULL;
 
-    if ((element = domdoc_get_document_element(doc)))
+    if ((element = domnode_get_root_element(doc->node)))
     {
         if (SUCCEEDED(hr = create_node(element, &node)))
         {
@@ -889,7 +864,7 @@ static HRESULT WINAPI domdoc_putref_documentElement(IXMLDOMDocument3 *iface, IXM
 
     TRACE("%p, %p.\n", iface, element);
 
-    if ((current = domdoc_get_document_element(doc)))
+    if ((current = domnode_get_root_element(doc->node)))
     {
         if (SUCCEEDED(hr = create_node(current, &node)))
         {
@@ -1106,7 +1081,7 @@ static bool get_node_type_from_typestring(const WCHAR *name, DOMNodeType *type)
     else if (!wcsicmp(name, L"comment")) *type = NODE_COMMENT;
     else if (!wcsicmp(name, L"document")) *type = NODE_DOCUMENT;
     else if (!wcsicmp(name, L"documentfragment")) *type = NODE_DOCUMENT_FRAGMENT;
-    else if (!wcsicmp(name, L"documentype")) *type = NODE_DOCUMENT_TYPE;
+    else if (!wcsicmp(name, L"documenttype")) *type = NODE_DOCUMENT_TYPE;
     else if (!wcsicmp(name, L"element")) *type = NODE_ELEMENT;
     else if (!wcsicmp(name, L"entity")) *type = NODE_ENTITY;
     else if (!wcsicmp(name, L"entityreference")) *type = NODE_ENTITY_REFERENCE;
@@ -1199,6 +1174,11 @@ static HRESULT WINAPI domdoc_createNode(IXMLDOMDocument3 *iface, VARIANT type, B
         return hr;
     }
 
+    if (node_type == NODE_ELEMENT)
+    {
+        domnode->flags |= DOMNODE_USE_EMPTY_TAG;
+    }
+
     return create_node(domnode, node);
 }
 
@@ -1211,17 +1191,13 @@ static HRESULT WINAPI domdoc_nodeFromID(IXMLDOMDocument3 *iface, BSTR id, IXMLDO
 
 static HRESULT domdoc_onDataAvailable(void *obj, char *ptr, DWORD len)
 {
-    struct domnode *node = NULL;
     ISequentialStream *stream;
     domdoc *doc = obj;
     HRESULT hr;
 
     stream_wrapper_create(ptr, len, &stream);
-    hr = parse_stream(stream, false, doc->node->properties, &node);
+    hr = domdoc_parse_stream(doc, stream, false);
     ISequentialStream_Release(stream);
-
-    if (hr == S_OK)
-        attach_doc_node(doc, node);
 
     return hr;
 }
@@ -1245,6 +1221,7 @@ static HRESULT WINAPI domdoc_load(IXMLDOMDocument3 *iface, VARIANT source, VARIA
     LPWSTR filename = NULL;
     HRESULT hr = S_FALSE;
     struct domnode *node;
+    IUnknown *unk;
 
     TRACE("%p, %s, %p.\n", iface, debugstr_variant(&source), result);
 
@@ -1274,7 +1251,7 @@ static HRESULT WINAPI domdoc_load(IXMLDOMDocument3 *iface, VARIANT source, VARIA
             {
             case 0:
                 ERR("SAFEARRAY == NULL\n");
-                hr = doc->error = E_INVALIDARG;
+                hr = doc->error.code = E_INVALIDARG;
                 break;
             case 1:
                 /* Only takes UTF-8 strings.
@@ -1282,7 +1259,7 @@ static HRESULT WINAPI domdoc_load(IXMLDOMDocument3 *iface, VARIANT source, VARIA
                 hr = SafeArrayAccessData(psa, (void**)&str);
                 if (FAILED(hr))
                 {
-                    doc->error = hr;
+                    doc->error.code = hr;
                     WARN("failed to access array data, hr %#lx.\n", hr);
                     break;
                 }
@@ -1290,76 +1267,67 @@ static HRESULT WINAPI domdoc_load(IXMLDOMDocument3 *iface, VARIANT source, VARIA
 
                 if (SUCCEEDED(hr = stream_wrapper_create(str, len + 1, &stream)))
                 {
-                    hr = doc->error = domdoc_load_from_stream(doc, stream);
+                    hr = doc->error.code = domdoc_load_from_stream(doc, stream);
                     ISequentialStream_Release(stream);
                 }
                 SafeArrayUnaccessData(psa);
 
                 if (hr == S_OK)
                 {
-                    hr = doc->error = S_OK;
+                    hr = doc->error.code = S_OK;
                     *result = VARIANT_TRUE;
                 }
                 else
                 {
-                    doc->error = E_FAIL;
+                    doc->error.code = E_FAIL;
                     TRACE("failed to parse document\n");
                 }
 
-                return doc->error == S_OK ? S_OK : S_FALSE;
+                return doc->error.code == S_OK ? S_OK : S_FALSE;
             default:
                 FIXME("unhandled SAFEARRAY dim: %d\n", dim);
-                hr = doc->error = E_NOTIMPL;
+                hr = doc->error.code = E_NOTIMPL;
             }
         }
         break;
     case VT_UNKNOWN:
-    {
-        IXMLDOMDocument3 *newdoc = NULL;
 
         if (!V_UNKNOWN(&source)) return E_INVALIDARG;
 
-        hr = IUnknown_QueryInterface(V_UNKNOWN(&source), &IID_IXMLDOMDocument3, (void **)&newdoc);
-        if (hr == S_OK)
+        if (IUnknown_QueryInterface(V_UNKNOWN(&source), &IID_IStream, (void **)&stream) == S_OK
+            || IUnknown_QueryInterface(V_UNKNOWN(&source), &IID_ISequentialStream, (void **)&stream) == S_OK)
         {
-            if (newdoc)
-            {
-                struct domnode *node = get_node_obj((IXMLDOMNode *)newdoc);
-                struct domnode *cloned;
-
-                hr = node_clone_domnode(node, true, &cloned);
-                IXMLDOMDocument3_Release(newdoc);
-
-                if (FAILED(hr))
-                {
-                    WARN("Failed to clone a document, hr %#lx.\n", hr);
-                    return hr;
-                }
-
-                attach_doc_node(doc, cloned);
-                if (SUCCEEDED(hr))
-                    *result = VARIANT_TRUE;
-
-                return hr;
-            }
-        }
-
-        hr = IUnknown_QueryInterface(V_UNKNOWN(&source), &IID_IStream, (void**)&stream);
-        if (FAILED(hr))
-            hr = IUnknown_QueryInterface(V_UNKNOWN(&source), &IID_ISequentialStream, (void**)&stream);
-
-        if (hr == S_OK)
-        {
-            hr = doc->error = domdoc_load_from_stream(doc, stream);
-            if (hr == S_OK)
+            hr = doc->error.code = domdoc_load_from_stream(doc, stream);
+            if (SUCCEEDED(hr))
                 *result = VARIANT_TRUE;
             ISequentialStream_Release(stream);
             return hr;
         }
-
-        FIXME("unsupported IUnknown type (%#lx) (%p)\n", hr, V_UNKNOWN(&source)->lpVtbl);
+        else if (IUnknown_QueryInterface(V_UNKNOWN(&source), &IID_IPersistStream, (void **)&unk) == S_OK)
+        {
+            FIXME("Loading from IPersistStream is not implemented.\n");
+            IUnknown_Release(unk);
+            hr = E_NOTIMPL;
+        }
+        else if (IUnknown_QueryInterface(V_UNKNOWN(&source), &IID_IPersistStreamInit, (void **)&unk) == S_OK)
+        {
+            FIXME("Loading from IPersistStreamInit is not implemented.\n");
+            IUnknown_Release(unk);
+            hr = E_NOTIMPL;
+        }
+        else if (IUnknown_QueryInterface(V_UNKNOWN(&source), &IID_IRequest, (void **)&unk) == S_OK)
+        {
+            FIXME("Loading from IRequest is not implemented.\n");
+            IUnknown_Release(unk);
+            hr = E_NOTIMPL;
+        }
+        else
+        {
+            WARN("Unsupported destination type.\n");
+            hr = E_INVALIDARG;
+        }
         break;
-    }
+
     default:
         FIXME("VT type not supported (%d)\n", V_VT(&source));
     }
@@ -1386,16 +1354,15 @@ static HRESULT WINAPI domdoc_load(IXMLDOMDocument3 *iface, VARIANT source, VARIA
 
         if (SUCCEEDED(hr))
         {
-            //get_doc(doc)->name = (char *)xmlchar_from_wcharn(filename, -1, TRUE);
             doc->node->properties->uri = uri;
-            hr = doc->error = S_OK;
+            hr = doc->error.code = S_OK;
             *result = VARIANT_TRUE;
         }
         else
         {
             if (uri)
                 IUri_Release(uri);
-            doc->error = E_FAIL;
+            doc->error.code = E_FAIL;
         }
     }
 
@@ -1430,16 +1397,10 @@ static HRESULT WINAPI domdoc_get_readyState(IXMLDOMDocument3 *iface, LONG *value
 static HRESULT WINAPI domdoc_get_parseError(IXMLDOMDocument3 *iface, IXMLDOMParseError **obj)
 {
     domdoc *doc = impl_from_IXMLDOMDocument3(iface);
-    BSTR error_string = NULL;
 
     FIXME("%p, %p semi-stub\n", iface, obj);
 
-    if (doc->error)
-        error_string = SysAllocString(L"error");
-
-    *obj = create_parseError(doc->error, NULL, error_string, NULL, 0, 0, 0);
-    if (!*obj) return E_OUTOFMEMORY;
-    return S_OK;
+    return create_parse_error(doc->error.code, doc->error.code ? L"error" : NULL, doc->error.src_text, obj);
 }
 
 static HRESULT WINAPI domdoc_get_url(IXMLDOMDocument3 *iface, BSTR *url)
@@ -1511,17 +1472,14 @@ static HRESULT WINAPI domdoc_loadXML(IXMLDOMDocument3 *iface, BSTR data, VARIANT
 
         if (SUCCEEDED(hr = stream_wrapper_create(ptr, lstrlenW(ptr) * sizeof(WCHAR), &stream)))
         {
-            hr = parse_stream(stream, true, doc->node->properties, &node);
+            hr = domdoc_parse_stream(doc, stream, true);
             ISequentialStream_Release(stream);
         }
 
         if (hr == S_OK)
-        {
-            attach_doc_node(doc, node);
             *result = VARIANT_TRUE;
-        }
 
-        doc->error = hr;
+        doc->error.code = hr;
 
         if (FAILED(hr)) hr = S_FALSE;
     }
@@ -1540,7 +1498,9 @@ static HRESULT WINAPI domdoc_loadXML(IXMLDOMDocument3 *iface, BSTR data, VARIANT
 static HRESULT WINAPI domdoc_save(IXMLDOMDocument3 *iface, VARIANT dest)
 {
     domdoc *doc = impl_from_IXMLDOMDocument3(iface);
+    ISequentialStream *sequential_stream;
     IStream *stream;
+    IUnknown *unk;
     HRESULT hr;
 
     TRACE("%p, %s.\n", iface, debugstr_variant(&dest));
@@ -1548,58 +1508,67 @@ static HRESULT WINAPI domdoc_save(IXMLDOMDocument3 *iface, VARIANT dest)
     switch (V_VT(&dest))
     {
         case VT_UNKNOWN:
+
+            if (!V_UNKNOWN(&dest))
+                return E_INVALIDARG;
+
+            if (IUnknown_QueryInterface(V_UNKNOWN(&dest), &IID_IStream, (void **)&stream) == S_OK)
             {
-                IUnknown *unk = V_UNKNOWN(&dest);
-                IXMLDOMDocument3 *document;
-
-                hr = IUnknown_QueryInterface(unk, &IID_IXMLDOMDocument3, (void **)&document);
-                if (hr == S_OK)
-                {
-                    VARIANT_BOOL success;
-                    BSTR xml;
-
-                    hr = IXMLDOMDocument3_get_xml(iface, &xml);
-                    if (hr == S_OK)
-                    {
-                        hr = IXMLDOMDocument3_loadXML(document, xml, &success);
-                        SysFreeString(xml);
-                    }
-
-                    IXMLDOMDocument3_Release(document);
-                    return hr;
-                }
-
-                hr = IUnknown_QueryInterface(unk, &IID_IStream, (void **)&stream);
-                if (hr == S_OK)
-                {
-                    hr = node_save(doc->node, stream);
-                    IStream_Release(stream);
-                }
+                hr = node_save(doc->node, (ISequentialStream *)stream);
+                IStream_Release(stream);
+            }
+            else if (IUnknown_QueryInterface(V_UNKNOWN(&dest), &IID_ISequentialStream, (void **)&sequential_stream) == S_OK)
+            {
+                hr = node_save(doc->node, sequential_stream);
+                ISequentialStream_Release(sequential_stream);
+            }
+            else if (IUnknown_QueryInterface(V_UNKNOWN(&dest), &IID_IPersistStream, (void **)&unk) == S_OK)
+            {
+                FIXME("Saving to IPersistStream is not implemented.\n");
+                IUnknown_Release(unk);
+                hr = E_NOTIMPL;
+            }
+            else if (IUnknown_QueryInterface(V_UNKNOWN(&dest), &IID_IPersistStreamInit, (void **)&unk) == S_OK)
+            {
+                FIXME("Saving to IPersistStreamInit is not implemented.\n");
+                IUnknown_Release(unk);
+                hr = E_NOTIMPL;
+            }
+            else if (IUnknown_QueryInterface(V_UNKNOWN(&dest), &IID_IResponse, (void **)&unk) == S_OK)
+            {
+                FIXME("Saving to IResponse is not implemented.\n");
+                IUnknown_Release(unk);
+                hr = E_NOTIMPL;
+            }
+            else
+            {
+                WARN("Unsupported destination type.\n");
+                hr = E_INVALIDARG;
             }
             break;
 
-    case VT_BSTR:
-    case VT_BSTR | VT_BYREF:
-        {
-            const WCHAR *path;
-
-            path = V_VT(&dest) & VT_BYREF ? *V_BSTRREF(&dest) : V_BSTR(&dest);
-
-            hr = SHCreateStreamOnFileEx(path, STGM_CREATE | STGM_WRITE, FILE_ATTRIBUTE_NORMAL, TRUE, NULL, &stream);
-            if (FAILED(hr))
+        case VT_BSTR:
+        case VT_BSTR | VT_BYREF:
             {
-                WARN("Failed to create a file stream, hr %#lx.\n", hr);
-                return hr;
+                const WCHAR *path;
+
+                path = V_VT(&dest) & VT_BYREF ? *V_BSTRREF(&dest) : V_BSTR(&dest);
+
+                hr = SHCreateStreamOnFileEx(path, STGM_CREATE | STGM_WRITE, FILE_ATTRIBUTE_NORMAL, TRUE, NULL, &stream);
+                if (FAILED(hr))
+                {
+                    WARN("Failed to create a file stream, hr %#lx.\n", hr);
+                    return hr;
+                }
+
+                hr = node_save(doc->node, (ISequentialStream *)stream);
+                IStream_Release(stream);
             }
+            break;
 
-            hr = node_save(doc->node, stream);
-            IStream_Release(stream);
-        }
-        break;
-
-    default:
-        FIXME("Unhandled destination type %s.\n", debugstr_variant(&dest));
-        return S_FALSE;
+        default:
+            FIXME("Unhandled destination type %s.\n", debugstr_variant(&dest));
+            return S_FALSE;
     }
 
     return hr;
@@ -1785,29 +1754,15 @@ static HRESULT WINAPI domdoc_putref_schemas(IXMLDOMDocument3 *iface, VARIANT sch
     return hr;
 }
 
-static HRESULT WINAPI domdoc_validateNode(IXMLDOMDocument3 *iface, IXMLDOMNode *node, IXMLDOMParseError **err)
+static HRESULT WINAPI domdoc_validate(IXMLDOMDocument3 *iface, IXMLDOMParseError **err)
 {
     domdoc *doc = impl_from_IXMLDOMDocument3(iface);
 
-    TRACE("%p, %p, %p.\n", iface, node, err);
+    TRACE("%p, %p.\n", iface, err);
 
     /* TODO: check ready state */
 
-    if (!node)
-    {
-        if (err)
-            *err = create_parseError(0, NULL, NULL, NULL, 0, 0, 0);
-        return E_POINTER;
-    }
-
-    return node_validate(doc->node, node, err);
-}
-
-static HRESULT WINAPI domdoc_validate(IXMLDOMDocument3 *iface, IXMLDOMParseError **err)
-{
-    TRACE("%p, %p.\n", iface, err);
-
-    return IXMLDOMDocument3_validateNode(iface, (IXMLDOMNode *)iface, err);
+    return node_validate(doc->node, NULL, err);
 }
 
 static HRESULT variant_get_bool_property(const VARIANT *v, VARIANT_BOOL *ret)
@@ -1822,12 +1777,25 @@ static HRESULT variant_get_bool_property(const VARIANT *v, VARIANT_BOOL *ret)
     return S_OK;
 }
 
+static HRESULT variant_get_str_property(const VARIANT *v, BSTR *ret)
+{
+    VARIANT dest;
+
+    VariantInit(&dest);
+    if (FAILED(VariantChangeType(&dest, v, 0, VT_BSTR)))
+        return E_FAIL;
+
+    *ret = V_BSTR(&dest);
+    return S_OK;
+}
+
 static HRESULT WINAPI domdoc_setProperty(IXMLDOMDocument3 *iface, BSTR p, VARIANT value)
 {
     domdoc *doc = impl_from_IXMLDOMDocument3(iface);
     struct domdoc_properties *properties = doc->node->properties;
     VARIANT_BOOL b;
     HRESULT hr;
+    BSTR str;
 
     TRACE("%p, %s, %s.\n", iface, debugstr_w(p), debugstr_variant(&value));
 
@@ -1857,131 +1825,19 @@ static HRESULT WINAPI domdoc_setProperty(IXMLDOMDocument3 *iface, BSTR p, VARIAN
         VariantClear(&varStr);
         return hr;
     }
-    else if (!wcsicmp(p, L"SelectionNamespaces"))
+
+    if (!wcscmp(p, L"SelectionNamespaces"))
     {
-        xmlChar *nsStr = (xmlChar *)properties->selectNsStr;
-        struct list *pNsList;
-        VARIANT varStr;
-        BSTR bstr;
+        if (FAILED(hr = variant_get_str_property(&value, &str)))
+            return hr;
 
-        V_VT(&varStr) = VT_EMPTY;
-        if (V_VT(&value) != VT_BSTR)
-        {
-            if (FAILED(hr = VariantChangeType(&varStr, &value, 0, VT_BSTR)))
-                return hr;
-            bstr = V_BSTR(&varStr);
-        }
-        else
-            bstr = V_BSTR(&value);
-
-        hr = S_OK;
-
-        pNsList = &properties->selectNsList;
-        domdoc_properties_clear_selection_namespaces(pNsList);
-        free(nsStr);
-        nsStr = xmlchar_from_wchar(bstr);
-
-        TRACE("property value: \"%s\"\n", debugstr_w(bstr));
-
-        properties->selectNsStr = nsStr;
-        properties->selectNsStr_len = xmlStrlen(nsStr);
-        if (bstr && *bstr)
-        {
-            xmlChar *pTokBegin, *pTokEnd, *pTokInner;
-            select_ns_entry* ns_entry = NULL;
-
-            pTokBegin = nsStr;
-
-            /* skip leading spaces */
-            while (*pTokBegin == ' '  || *pTokBegin == '\n' ||
-                   *pTokBegin == '\t' || *pTokBegin == '\r')
-                ++pTokBegin;
-
-            for (; *pTokBegin; pTokBegin = pTokEnd)
-            {
-                if (ns_entry)
-                    memset(ns_entry, 0, sizeof(select_ns_entry));
-                else
-                    ns_entry = calloc(1, sizeof(select_ns_entry));
-
-                while (*pTokBegin == ' ')
-                    ++pTokBegin;
-                pTokEnd = pTokBegin;
-                while (*pTokEnd != ' ' && *pTokEnd != 0)
-                    ++pTokEnd;
-
-                /* so it failed to advance which means we've got some trailing spaces */
-                if (pTokEnd == pTokBegin) break;
-
-                if (xmlStrncmp(pTokBegin, (xmlChar const*)"xmlns", 5) != 0)
-                {
-                    hr = E_FAIL;
-                    WARN("Syntax error in xmlns string: %s\n\tat token: %s\n",
-                          debugstr_w(bstr), debugstr_an((const char*)pTokBegin, pTokEnd-pTokBegin));
-                    continue;
-                }
-
-                pTokBegin += 5;
-                if (*pTokBegin == '=')
-                {
-                    /*valid for XSLPattern?*/
-                    FIXME("Setting default xmlns not supported - skipping.\n");
-                    continue;
-                }
-                else if (*pTokBegin == ':')
-                {
-                    ns_entry->prefix = ++pTokBegin;
-                    for (pTokInner = pTokBegin; pTokInner != pTokEnd && *pTokInner != '='; ++pTokInner)
-                        ;
-
-                    if (pTokInner == pTokEnd)
-                    {
-                        hr = E_FAIL;
-                        WARN("Syntax error in xmlns string: %s\n\tat token: %s\n",
-                              debugstr_w(bstr), debugstr_an((const char*)pTokBegin, pTokEnd-pTokBegin));
-                        continue;
-                    }
-
-                    ns_entry->prefix_end = *pTokInner;
-                    *pTokInner = 0;
-                    ++pTokInner;
-
-                    if (pTokEnd-pTokInner > 1 &&
-                        ((*pTokInner == '\'' && *(pTokEnd-1) == '\'') ||
-                         (*pTokInner == '"' && *(pTokEnd-1) == '"')))
-                    {
-                        ns_entry->href = ++pTokInner;
-                        ns_entry->href_end = *(pTokEnd-1);
-                        *(pTokEnd-1) = 0;
-                        list_add_tail(pNsList, &ns_entry->entry);
-
-                        ns_entry = NULL;
-                        continue;
-                    }
-                    else
-                    {
-                        WARN("Syntax error in xmlns string: %s\n\tat token: %s\n",
-                              debugstr_w(bstr), debugstr_an((const char*)pTokInner, pTokEnd-pTokInner));
-                        list_add_tail(pNsList, &ns_entry->entry);
-
-                        ns_entry = NULL;
-                        hr = E_FAIL;
-                        continue;
-                    }
-                }
-                else
-                {
-                    hr = E_FAIL;
-                    continue;
-                }
-            }
-            free(ns_entry);
-        }
-
-        VariantClear(&varStr);
-        return hr;
+        domdoc_properties_clear_selection_namespaces(properties);
+        SysFreeString(properties->namespaces.value);
+        properties->namespaces.value = str;
+        return xpath_parse_selection_namespaces(properties->namespaces.value, properties);
     }
-    else if (wcsicmp(p, L"ValidateOnParse") == 0)
+
+    if (wcsicmp(p, L"ValidateOnParse") == 0)
     {
         if (properties->version < MSXML4)
             return E_FAIL;
@@ -1995,7 +1851,8 @@ static HRESULT WINAPI domdoc_setProperty(IXMLDOMDocument3 *iface, BSTR p, VARIAN
              wcsicmp(p, L"ResolveExternals") == 0 ||
              wcsicmp(p, L"AllowXsltScript") == 0 ||
              wcsicmp(p, L"AllowDocumentFunction") == 0 ||
-             wcsicmp(p, L"UseInlineSchema") == 0)
+             wcsicmp(p, L"UseInlineSchema") == 0 ||
+             wcscmp(p, L"MaxXMLSize") == 0)
     {
         /* Ignore */
         FIXME("Ignoring property %s, value %s\n", debugstr_w(p), debugstr_variant(&value));
@@ -2057,41 +1914,6 @@ static HRESULT WINAPI domdoc_getProperty(IXMLDOMDocument3 *iface, BSTR p, VARIAN
         V_BSTR(var) = SysAllocString(properties->XPath ? L"XPath" : L"XSLPattern");
         return V_BSTR(var) ? S_OK : E_OUTOFMEMORY;
     }
-    else if (!wcsicmp(p, L"SelectionNamespaces"))
-    {
-        int lenA, lenW;
-        BSTR rebuiltStr, cur;
-        const xmlChar *nsStr;
-        struct list *pNsList;
-        select_ns_entry* pNsEntry;
-
-        V_VT(var) = VT_BSTR;
-        nsStr = properties->selectNsStr;
-        pNsList = &properties->selectNsList;
-        lenA = properties->selectNsStr_len;
-        lenW = MultiByteToWideChar(CP_UTF8, 0, (LPCSTR)nsStr, lenA+1, NULL, 0);
-        rebuiltStr = malloc(lenW * sizeof(WCHAR));
-        MultiByteToWideChar(CP_UTF8, 0, (LPCSTR)nsStr, lenA+1, rebuiltStr, lenW);
-        cur = rebuiltStr;
-        /* this is fine because all of the chars that end tokens are ASCII*/
-        LIST_FOR_EACH_ENTRY(pNsEntry, pNsList, select_ns_entry, entry)
-        {
-            while (*cur != 0) ++cur;
-            if (pNsEntry->prefix_end)
-            {
-                *cur = pNsEntry->prefix_end;
-                while (*cur != 0) ++cur;
-            }
-
-            if (pNsEntry->href_end)
-            {
-                *cur = pNsEntry->href_end;
-            }
-        }
-        V_BSTR(var) = SysAllocString(rebuiltStr);
-        free(rebuiltStr);
-        return S_OK;
-    }
     else if (!wcsicmp(p, L"ValidateOnParse"))
     {
         if (properties->version < MSXML4)
@@ -2102,6 +1924,14 @@ static HRESULT WINAPI domdoc_getProperty(IXMLDOMDocument3 *iface, BSTR p, VARIAN
             V_BOOL(var) = properties->validating;
             return S_OK;
         }
+    }
+
+    if (!wcscmp(p, L"SelectionNamespaces"))
+    {
+        V_VT(var) = VT_BSTR;
+        V_BSTR(var) = SysAllocString(properties->namespaces.value ?
+                properties->namespaces.value : L"");
+        return V_BSTR(var) ? S_OK : E_OUTOFMEMORY;
     }
 
     if (!wcscmp(p, L"ProhibitDTD"))
@@ -2130,6 +1960,20 @@ static HRESULT WINAPI domdoc_getProperty(IXMLDOMDocument3 *iface, BSTR p, VARIAN
 
     FIXME("Unknown property %s\n", debugstr_w(p));
     return E_FAIL;
+}
+
+static HRESULT WINAPI domdoc_validateNode(IXMLDOMDocument3 *iface, IXMLDOMNode *node, IXMLDOMParseError **err)
+{
+    domdoc *doc = impl_from_IXMLDOMDocument3(iface);
+
+    TRACE("%p, %p, %p.\n", iface, node, err);
+
+    /* TODO: check ready state */
+
+    if (!node || !err)
+        return E_INVALIDARG;
+
+    return node_validate(doc->node, node, err);
 }
 
 static HRESULT WINAPI domdoc_importNode(IXMLDOMDocument3 *iface, IXMLDOMNode *node, VARIANT_BOOL deep, IXMLDOMNode **clone)
@@ -2353,36 +2197,33 @@ static HRESULT WINAPI ConnectionPoint_GetConnectionPointContainer(IConnectionPoi
 static HRESULT WINAPI ConnectionPoint_Advise(IConnectionPoint *iface, IUnknown *unk_sink,
                                              DWORD *cookie)
 {
-    ConnectionPoint *This = impl_from_IConnectionPoint(iface);
+    ConnectionPoint *cp = impl_from_IConnectionPoint(iface);
     IUnknown *sink;
     HRESULT hr;
-    DWORD i;
+    size_t i;
 
-    TRACE("(%p)->(%p %p)\n", This, unk_sink, cookie);
+    TRACE("%p, %p, %p.\n", iface, unk_sink, cookie);
 
-    hr = IUnknown_QueryInterface(unk_sink, This->iid, (void**)&sink);
-    if(FAILED(hr) && !IsEqualGUID(&IID_IPropertyNotifySink, This->iid))
+    hr = IUnknown_QueryInterface(unk_sink, cp->iid, (void **)&sink);
+    if(FAILED(hr) && !IsEqualGUID(&IID_IPropertyNotifySink, cp->iid))
         hr = IUnknown_QueryInterface(unk_sink, &IID_IDispatch, (void**)&sink);
     if(FAILED(hr))
         return CONNECT_E_CANNOTCONNECT;
 
-    if(This->sinks)
+    for (i = 0; i < cp->count; ++i)
     {
-        for (i = 0; i < This->sinks_size; i++)
-            if (!This->sinks[i].unk)
-                break;
-
-        if (i == This->sinks_size)
-            This->sinks = realloc(This->sinks, (++This->sinks_size) * sizeof(*This->sinks));
-    }
-    else
-    {
-        This->sinks = malloc(sizeof(*This->sinks));
-        This->sinks_size = 1;
-        i = 0;
+        if (!cp->sinks[i])
+            break;
     }
 
-    This->sinks[i].unk = sink;
+    if (i == cp->count)
+    {
+        if (!array_reserve((void **)&cp->sinks, &cp->capacity, cp->count + 1, sizeof(*cp->sinks)))
+            return E_OUTOFMEMORY;
+        cp->count++;
+    }
+
+    cp->sinks[i] = sink;
     if (cookie)
         *cookie = i+1;
 
@@ -2391,15 +2232,15 @@ static HRESULT WINAPI ConnectionPoint_Advise(IConnectionPoint *iface, IUnknown *
 
 static HRESULT WINAPI ConnectionPoint_Unadvise(IConnectionPoint *iface, DWORD cookie)
 {
-    ConnectionPoint *This = impl_from_IConnectionPoint(iface);
+    ConnectionPoint *cp = impl_from_IConnectionPoint(iface);
 
     TRACE("%p, %ld.\n", iface, cookie);
 
-    if (cookie == 0 || cookie > This->sinks_size || !This->sinks[cookie-1].unk)
+    if (cookie == 0 || cookie > cp->count || !cp->sinks[cookie-1])
         return CONNECT_E_NOCONNECTION;
 
-    IUnknown_Release(This->sinks[cookie-1].unk);
-    This->sinks[cookie-1].unk = NULL;
+    IUnknown_Release(cp->sinks[cookie-1]);
+    cp->sinks[cookie-1] = NULL;
 
     return S_OK;
 }
@@ -2430,7 +2271,7 @@ static void ConnectionPoint_Init(ConnectionPoint *cp, struct domdoc *doc, REFIID
     cp->doc = doc;
     cp->iid = riid;
     cp->sinks = NULL;
-    cp->sinks_size = 0;
+    cp->count = cp->capacity = 0;
 
     cp->next = doc->cp_list;
     doc->cp_list = cp;
@@ -2632,4 +2473,254 @@ HRESULT create_domdoc(struct domnode *node, IUnknown **obj)
     *obj = (IUnknown *)&object->IXMLDOMDocument3_iface;
 
     return S_OK;
+}
+
+static HRESULT WINAPI docstream_QueryInterface(IStream *iface, REFIID riid, void **obj)
+{
+    struct docstream *stream = impl_from_IStream(iface);
+
+    TRACE("%p, %s, %p.\n", iface, debugstr_guid(riid), obj);
+
+    *obj = NULL;
+
+    if (IsEqualGUID(riid, &IID_ISequentialStream) ||
+            IsEqualGUID(riid, &IID_IStream))
+    {
+        *obj = iface;
+    }
+    else if (IsEqualGUID(riid, &IID_IUnknown))
+    {
+        return IXMLDOMDocument3_QueryInterface(&stream->doc->IXMLDOMDocument3_iface, riid, obj);
+    }
+    else
+    {
+        TRACE("interface %s not implemented\n", debugstr_guid(riid));
+        return E_NOINTERFACE;
+    }
+
+    IUnknown_AddRef((IUnknown *)*obj);
+
+    return S_OK;
+}
+
+static ULONG WINAPI docstream_AddRef(IStream *iface)
+{
+    struct docstream *stream = impl_from_IStream(iface);
+    ULONG refcount = InterlockedIncrement(&stream->refcount);
+
+    TRACE("%p, refcount %ld.\n", iface, refcount);
+
+    return refcount;
+}
+
+static ULONG WINAPI docstream_Release(IStream *iface)
+{
+    struct docstream *stream = impl_from_IStream(iface);
+    ULONG refcount = InterlockedDecrement(&stream->refcount);
+    LARGE_INTEGER offset;
+    HRESULT hr;
+
+    TRACE("%p, refcount %ld.\n", iface, refcount);
+
+    if (!refcount)
+    {
+         if (stream->state == DOCSTREAM_STATE_WRITING && IsEqualGUID(&stream->id, &stream->doc->stream_id))
+         {
+             offset.QuadPart = 0;
+             IStream_Seek(stream->stream, offset, STREAM_SEEK_SET, NULL);
+             if (FAILED(hr = domdoc_load_from_stream(stream->doc, (ISequentialStream *)stream->stream)))
+                 WARN("Failed to parse stream, hr %#lx.\n", hr);
+         }
+
+         IXMLDOMDocument3_Release(&stream->doc->IXMLDOMDocument3_iface);
+         IStream_Release(stream->stream);
+         free(stream);
+    }
+
+    return refcount;
+}
+
+static HRESULT docstream_save(struct docstream *stream)
+{
+    LARGE_INTEGER offset;
+    HRESULT hr = S_OK;
+
+    /* Capture document contents once, and rewind. */
+    if (stream->state == DOCSTREAM_STATE_INITIAL
+            && !list_empty(&stream->doc->node->children))
+    {
+        hr = node_save(stream->doc->node, (ISequentialStream *)stream->stream);
+
+        offset.QuadPart = 0;
+        IStream_Seek(stream->stream, offset, STREAM_SEEK_SET, NULL);
+
+        stream->state = DOCSTREAM_STATE_READING;
+    }
+
+    return hr;
+}
+
+static HRESULT WINAPI docstream_Read(IStream *iface, void *buffer, ULONG size, ULONG *read_size)
+{
+    struct docstream *stream = impl_from_IStream(iface);
+    HRESULT hr;
+
+    TRACE("%p, %p, %lu, %p.\n", iface, buffer, size, read_size);
+
+    hr = docstream_save(stream);
+    if (hr == S_OK && stream->state == DOCSTREAM_STATE_READING)
+        return IStream_Read(stream->stream, buffer, size, read_size);
+
+    return E_FAIL;
+}
+
+static HRESULT WINAPI docstream_Write(IStream *iface, const void *data, ULONG size, ULONG *written)
+{
+    struct docstream *stream = impl_from_IStream(iface);
+
+    TRACE("%p, %p, %lu, %p.\n", iface, data, size, written);
+
+    if (stream->state == DOCSTREAM_STATE_INITIAL)
+    {
+        node_unlink_children(stream->doc->node);
+        stream->state = DOCSTREAM_STATE_WRITING;
+    }
+
+    if (stream->state == DOCSTREAM_STATE_WRITING)
+        return IStream_Write(stream->stream, data, size, written);
+
+    return S_OK;
+}
+
+static HRESULT WINAPI docstream_Seek(IStream *iface, LARGE_INTEGER offset, DWORD origin, ULARGE_INTEGER *pos)
+{
+    struct docstream *stream = impl_from_IStream(iface);
+
+    TRACE("%p, %s, %lu, %p.\n", iface, wine_dbgstr_longlong(offset.QuadPart), origin, pos);
+
+    if (stream->state == DOCSTREAM_STATE_WRITING)
+    {
+        if (offset.QuadPart && origin == STREAM_SEEK_SET)
+            return E_NOTIMPL;
+        return S_OK;
+    }
+
+    return IStream_Seek(stream->stream, offset, origin, pos);
+}
+
+static HRESULT WINAPI docstream_SetSize(IStream *iface, ULARGE_INTEGER size)
+{
+    TRACE("%p, %s.\n", iface, wine_dbgstr_longlong(size.QuadPart));
+
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI docstream_CopyTo(IStream *iface, IStream *dest, ULARGE_INTEGER size, ULARGE_INTEGER *count,
+        ULARGE_INTEGER *written)
+{
+    FIXME("%p, %p, %s, %p, %p stub\n", iface, dest, wine_dbgstr_longlong(size.QuadPart), count, written);
+
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI docstream_Commit(IStream *iface, DWORD flags)
+{
+    FIXME("%p, %#lx stub\n", iface, flags);
+
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI docstream_Revert(IStream *iface)
+{
+    FIXME("%p stub\n", iface);
+
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI docstream_LockRegion(IStream *iface, ULARGE_INTEGER offset, ULARGE_INTEGER size, DWORD lock_type)
+{
+    FIXME("%p, %s, %s, %#lx stub\n", iface, wine_dbgstr_longlong(offset.QuadPart),
+            wine_dbgstr_longlong(size.QuadPart), lock_type);
+
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI docstream_UnlockRegion(IStream *iface, ULARGE_INTEGER offset, ULARGE_INTEGER size, DWORD lock_type)
+{
+    FIXME("%p, %s, %s, %#lx stub\n", iface, wine_dbgstr_longlong(offset.QuadPart),
+            wine_dbgstr_longlong(size.QuadPart), lock_type);
+
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI docstream_Stat(IStream *iface, STATSTG *stat, DWORD flags)
+{
+    struct docstream *stream = impl_from_IStream(iface);
+    HRESULT hr;
+
+    TRACE("%p, %p, %#lx.\n", iface, stat, flags);
+
+    if (!stat)
+        return STG_E_INVALIDPOINTER;
+
+    hr = docstream_save(stream);
+    if (hr == S_OK && stream->state == DOCSTREAM_STATE_READING)
+        return IStream_Stat(stream->stream, stat, flags);
+
+    memset(stat, 0, sizeof(*stat));
+    stat->type = STGTY_STREAM;
+    return hr;
+}
+
+static HRESULT WINAPI docstream_Clone(IStream *iface, IStream **ppstm)
+{
+    TRACE("%p, %p.\n", iface, ppstm);
+
+    return E_NOTIMPL;
+}
+
+static const IStreamVtbl docstream_vtbl =
+{
+    docstream_QueryInterface,
+    docstream_AddRef,
+    docstream_Release,
+    docstream_Read,
+    docstream_Write,
+    docstream_Seek,
+    docstream_SetSize,
+    docstream_CopyTo,
+    docstream_Commit,
+    docstream_Revert,
+    docstream_LockRegion,
+    docstream_UnlockRegion,
+    docstream_Stat,
+    docstream_Clone,
+};
+
+static HRESULT create_docstream(struct domdoc *doc, REFIID riid, void **obj)
+{
+    struct docstream *object;
+    HRESULT hr;
+
+    *obj = NULL;
+
+    if (!(object = calloc(1, sizeof(*object))))
+        return E_OUTOFMEMORY;
+
+    object->IStream_iface.lpVtbl = &docstream_vtbl;
+    object->refcount = 1;
+    if (FAILED(hr = CreateStreamOnHGlobal(NULL, TRUE, &object->stream)))
+    {
+        free(object);
+        return hr;
+    }
+    object->doc = doc;
+    IXMLDOMDocument3_AddRef(&doc->IXMLDOMDocument3_iface);
+    CoCreateGuid(&object->id);
+    doc->stream_id = object->id;
+
+    hr = IStream_QueryInterface(&object->IStream_iface, riid, obj);
+    IStream_Release(&object->IStream_iface);
+
+    return hr;
 }

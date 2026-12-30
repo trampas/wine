@@ -293,32 +293,6 @@ static inline int set_thread_area( struct modify_ldt_s *ptr )
 #define FPUX_sig(context)    NULL  /* FIXME */
 #define XState_sig(context)  NULL  /* FIXME */
 
-#elif defined (__APPLE__)
-
-#include <i386/user_ldt.h>
-
-#define EAX_sig(context)     ((context)->uc_mcontext->__ss.__eax)
-#define EBX_sig(context)     ((context)->uc_mcontext->__ss.__ebx)
-#define ECX_sig(context)     ((context)->uc_mcontext->__ss.__ecx)
-#define EDX_sig(context)     ((context)->uc_mcontext->__ss.__edx)
-#define ESI_sig(context)     ((context)->uc_mcontext->__ss.__esi)
-#define EDI_sig(context)     ((context)->uc_mcontext->__ss.__edi)
-#define EBP_sig(context)     ((context)->uc_mcontext->__ss.__ebp)
-#define CS_sig(context)      ((context)->uc_mcontext->__ss.__cs)
-#define DS_sig(context)      ((context)->uc_mcontext->__ss.__ds)
-#define ES_sig(context)      ((context)->uc_mcontext->__ss.__es)
-#define FS_sig(context)      ((context)->uc_mcontext->__ss.__fs)
-#define GS_sig(context)      ((context)->uc_mcontext->__ss.__gs)
-#define SS_sig(context)      ((context)->uc_mcontext->__ss.__ss)
-#define EFL_sig(context)     ((context)->uc_mcontext->__ss.__eflags)
-#define EIP_sig(context)     ((context)->uc_mcontext->__ss.__eip)
-#define ESP_sig(context)     ((context)->uc_mcontext->__ss.__esp)
-#define TRAP_sig(context)    ((context)->uc_mcontext->__es.__trapno)
-#define ERROR_sig(context)   ((context)->uc_mcontext->__es.__err)
-#define FPU_sig(context)     NULL
-#define FPUX_sig(context)    ((void *)&(context)->uc_mcontext->__fs.__fpu_fcw)
-#define XState_sig(context)  NULL  /* FIXME */
-
 #elif defined(__NetBSD__)
 
 #include <machine/segments.h>
@@ -1495,7 +1469,7 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
     size_t stack_size;
     NTSTATUS status;
 
-    status = send_debug_event( data, rec, context, TRUE, TRUE );
+    status = send_debug_event( data, rec, context, TRUE );
     if (status == DBG_CONTINUE || status == DBG_EXCEPTION_HANDLED)
     {
         restore_context( data, context, sigcontext );
@@ -1590,13 +1564,12 @@ void call_raise_user_exception_dispatcher( struct thread_data *data )
 NTSTATUS call_user_exception_dispatcher( struct thread_data *data, EXCEPTION_RECORD *rec, CONTEXT *context )
 {
     struct syscall_frame *frame = get_syscall_frame( data );
-    ULONG esp = (frame->esp - sizeof(struct exc_stack_layout)) & ~3;
     struct exc_stack_layout *stack;
     XSAVE_AREA_HEADER *src_xs;
 
     if (rec->ExceptionCode == EXCEPTION_BREAKPOINT) context->Eip--;
 
-    stack = (struct exc_stack_layout *)((esp - sizeof(*stack) - xstate_size) & ~(ULONG_PTR)63);
+    stack = (struct exc_stack_layout *)((frame->esp - sizeof(*stack) - xstate_size) & ~(ULONG_PTR)63);
     stack->rec_ptr      = &stack->rec;
     stack->context_ptr  = &stack->context;
     stack->rec          = *rec;
@@ -1843,6 +1816,12 @@ static BOOL handle_interrupt( struct thread_data *data, unsigned int interrupt, 
         rec->ExceptionInformation[2] = context->Edx;
         setup_raise_exception( data, sigcontext, rec, xcontext );
         return TRUE;
+    case 0x2e:
+        rec->ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+        rec->ExceptionAddress = (void *)context->Eip;
+        rec->NumberParameters = 0;
+        setup_raise_exception( data, sigcontext, rec, xcontext );
+        return TRUE;
     default:
         return FALSE;
     }
@@ -1922,9 +1901,11 @@ static BOOL handle_syscall_trap( struct thread_data *data, ucontext_t *sigcontex
         EIP_sig( sigcontext ) = (ULONG)__wine_unix_call_dispatcher_prolog_end;
         fixup_frame_fpu_state( frame, sigcontext );
     }
-    else if (siginfo->si_code == 4 /* TRAP_HWBKPT */ && is_inside_syscall( data, ESP_sig(sigcontext) ))
+    else if (siginfo->si_code == 4 /* TRAP_HWBKPT */ &&
+             (is_inside_syscall( data, ESP_sig(sigcontext) ) ||
+              is_inside_signal_stack( data, (void *)ESP_sig(sigcontext) )))
     {
-        TRACE_(seh)( "ignoring HWBKPT in syscall eip=%p\n", (void *)EIP_sig(sigcontext) );
+        TRACE_(seh)( "ignoring HWBKPT eip=%p\n", (void *)EIP_sig(sigcontext) );
         return TRUE;
     }
     else return FALSE;
@@ -2109,16 +2090,24 @@ static void fpe_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         rec.ExceptionAddress = (void *)xcontext.c.FloatSave.ErrorOffset;
         break;
     case TRAP_x86_CACHEFLT:  /* SIMD exception */
-        /* TODO:
-         * Behaviour only tested for divide-by-zero exceptions
-         * Check for other SIMD exceptions as well */
-        if(siginfo->si_code != FPE_FLTDIV && siginfo->si_code != FPE_FLTINV)
-            FIXME("untested SIMD exception: %#x. Might not work correctly\n",
-                  siginfo->si_code);
-
-        rec.ExceptionCode = STATUS_FLOAT_MULTIPLE_TRAPS;
         rec.ExceptionInformation[rec.NumberParameters++] = 0;
         if (is_old_wow64()) rec.ExceptionInformation[rec.NumberParameters++] = ((XSAVE_FORMAT *)xcontext.c.ExtendedRegisters)->MxCsr;
+        switch (siginfo->si_code)
+        {
+        case FPE_FLTDIV:
+        case FPE_FLTINV:
+            rec.ExceptionCode = STATUS_FLOAT_MULTIPLE_TRAPS;
+            break;
+        case FPE_FLTOVF:
+        case FPE_FLTUND:
+        case FPE_FLTRES:
+            rec.ExceptionCode = STATUS_FLOAT_MULTIPLE_FAULTS;
+            break;
+        default:
+            FIXME("unknown SIMD exception: %#x\n", siginfo->si_code);
+            rec.ExceptionCode = STATUS_FLOAT_MULTIPLE_TRAPS;
+            break;
+        }
         break;
     default:
         WINE_ERR( "Got unexpected trap %d\n", TRAP_sig(sigcontext) );
@@ -2282,8 +2271,6 @@ void ldt_set_entry( WORD sel, LDT_ENTRY entry )
     ldt_mod.acc1 = entry.HighWord.Bytes.Flags1;
     ldt_mod.acc2 = entry.HighWord.Bytes.Flags2 >> 4;
     if (sysi86(SI86DSCR, &ldt_mod) == -1) perror("sysi86");
-#elif defined(__APPLE__)
-    if (i386_set_ldt(sel >> 3, (union ldt_entry *)&entry, 1) < 0) perror("i386_set_ldt");
 #elif defined(__GNU__)
     if (i386_set_ldt(mach_thread_self(), sel, (descriptor_list_t)&entry, 1) != KERN_SUCCESS)
         perror("i386_set_ldt");
@@ -2466,7 +2453,11 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     context.FloatSave.ControlWord = 0x27f;
     ((XSAVE_FORMAT *)context.ExtendedRegisters)->ControlWord = 0x27f;
     ((XSAVE_FORMAT *)context.ExtendedRegisters)->MxCsr = 0x1f80;
-    if ((ctx = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 ))) *ctx = context;
+    if ((ctx = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 )))
+    {
+        *ctx = context;
+        if (user_shared_data->XState.EnabledFeatures) ctx->ContextFlags |= CONTEXT_XSTATE;
+    }
 
     if (data->suspend)
     {

@@ -380,16 +380,16 @@ static void restore_any_reg( int reg, int count, int type, int pos, ARM64_NT_CON
 
 static void do_pac_auth( ARM64_NT_CONTEXT *context )
 {
-    register DWORD64 x17 __asm__( "x17" ) = context->Lr;
-    register DWORD64 x16 __asm__( "x16" ) = context->Sp;
+    register DWORD64 x30 __asm__( "x30" ) = context->Lr;
 
-    /* This is the autib1716 instruction. The hint instruction is used here
-     * as gcc does not assemble autib1716 for pre armv8.3a targets. For
-     * pre-armv8.3a targets, this is just treated as a hint instruction, which
-     * is ignored. */
-    __asm__( "hint 0xe" : "+r"(x17) : "r"(x16) );
+    /* This is the xpaclri instruction. Assemble it through the hint
+     * instruction to make sure it builds with any toolchain, even if it
+     * doesn't support pointer authentication instructions, or if it might not
+     * know to emit them as hint instructions when targeting older versions
+     * than armv8.3. */
+    __asm__( "hint 0x7" : "+r"(x30) );
 
-    context->Lr = x17;
+    context->Lr = x30;
 }
 
 static void process_unwind_codes( BYTE *ptr, BYTE *end, ARM64_NT_CONTEXT *context,
@@ -881,7 +881,11 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
         {
             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
-            if (table->ScopeRecord[i].JumpTarget) continue;
+            if (table->ScopeRecord[i].JumpTarget)
+            {
+                if (dispatch->TargetPc == base + table->ScopeRecord[i].JumpTarget) break;
+                continue;
+            }
 
             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
                 dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
@@ -1573,7 +1577,11 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
         {
             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
-            if (table->ScopeRecord[i].JumpTarget) continue;
+            if (table->ScopeRecord[i].JumpTarget)
+            {
+                if (dispatch->TargetPc == base + table->ScopeRecord[i].JumpTarget) break;
+                continue;
+            }
 
             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
                 dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
@@ -2073,11 +2081,11 @@ NTSTATUS WINAPI RtlVirtualUnwind2( ULONG type, ULONG_PTR base, ULONG_PTR pc,
         ARM64_NT_CONTEXT arm_context;
         NTSTATUS status;
 
-        context_x64_to_arm( &arm_context, (ARM64EC_NT_CONTEXT *)context );
+        if ((status = context_x64_to_arm( &arm_context, (ARM64EC_NT_CONTEXT *)context ))) return status;
         status = RtlVirtualUnwind2_arm64( type, base, pc, (ARM64_RUNTIME_FUNCTION *)function,
                                           &arm_context, NULL, data, frame_ret, NULL,
                                           limit_low, limit_high, handler_ret, flags );
-        context_arm_to_x64( (ARM64EC_NT_CONTEXT *)context, &arm_context );
+        context_arm_to_x64( (ARM64EC_NT_CONTEXT *)context, &arm_context, context->ContextFlags );
         context->ContextFlags = flags | (arm_context.ContextFlags & CONTEXT_UNWOUND_TO_CALL);
         return status;
     }
@@ -2265,7 +2273,11 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
         {
             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
-            if (table->ScopeRecord[i].JumpTarget) continue;
+            if (table->ScopeRecord[i].JumpTarget)
+            {
+                if (dispatch->TargetIp == base + table->ScopeRecord[i].JumpTarget) break;
+                continue;
+            }
 
             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
                 dispatch->TargetIp >= base + table->ScopeRecord[i].BeginAddress &&

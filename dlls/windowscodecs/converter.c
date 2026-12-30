@@ -738,6 +738,7 @@ static HRESULT copypixels_to_32bppBGRA(struct FormatConverter *This, const WICRe
             return res;
         }
         return S_OK;
+    case format_32bppRGB:
     case format_32bppBGR:
         if (prc)
         {
@@ -746,6 +747,9 @@ static HRESULT copypixels_to_32bppBGRA(struct FormatConverter *This, const WICRe
 
             res = IWICBitmapSource_CopyPixels(This->source, prc, cbStride, cbBufferSize, pbBuffer);
             if (FAILED(res)) return res;
+
+            if (source_format == format_32bppRGB)
+                reverse_bgr8(4, pbBuffer, prc->Width, prc->Height, cbStride);
 
             /* set all alpha values to 255 */
             for (y=0; y<prc->Height; y++)
@@ -1087,7 +1091,7 @@ static HRESULT copypixels_to_32bppBGRA(struct FormatConverter *This, const WICRe
         }
         return S_OK;
     default:
-        FIXME("Unimplemented conversion path!\n");
+        FIXME("Unimplemented conversion path %d!\n", source_format);
         return WINCODEC_ERR_UNSUPPORTEDOPERATION;
     }
 }
@@ -2253,6 +2257,52 @@ static HRESULT copypixels_to_64bppRGBA(struct FormatConverter *This, const WICRe
     }
 }
 
+static HRESULT copypixels_to_64bppPRGBA(struct FormatConverter *This, const WICRect *prc,
+    UINT cbStride, UINT cbBufferSize, BYTE *pbBuffer, enum pixelformat source_format)
+{
+    HRESULT hr;
+
+    switch (source_format)
+    {
+        case format_64bppPRGBA:
+            if (prc)
+                return IWICBitmapSource_CopyPixels(This->source, prc, cbStride, cbBufferSize, pbBuffer);
+            return S_OK;
+        case format_32bppPBGRA:
+        case format_32bppBGRA:
+        {
+            hr = copypixels_to_64bppRGBA(This, prc, cbStride, cbBufferSize, pbBuffer, source_format);
+            if (SUCCEEDED(hr) && prc)
+            {
+                WORD *dstrow;
+                INT x, y;
+
+                for (y=0; y<prc->Height; y++)
+                {
+                    dstrow = (WORD *)&pbBuffer[cbStride*y];
+                    for (x=0; x<prc->Width; x++)
+                    {
+                        WORD alpha = dstrow[4*x+3];
+
+                        if (alpha != 65535)
+                        {
+                            dstrow[4*x] = (dstrow[4*x] * alpha) / 65536;
+                            dstrow[4*x+1] = (dstrow[4*x+1] * alpha) / 65536;
+                            dstrow[4*x+2] = (dstrow[4*x+2] * alpha) / 65536;
+                        }
+                    }
+                }
+            }
+            return hr;
+        }
+        default:
+        {
+            FIXME("Unimplemented conversion path %d.\n", source_format);
+            return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+        }
+    }
+}
+
 static HRESULT copypixels_to_128bppRGBAFloat(struct FormatConverter *This, const WICRect *prc,
     UINT cbStride, UINT cbBufferSize, BYTE *pbBuffer, enum pixelformat source_format)
 {
@@ -2350,6 +2400,104 @@ static HRESULT copypixels_to_128bppRGBAFloat(struct FormatConverter *This, const
         free(srcdata);
         return hr;
     }
+    case format_64bppPRGBA:
+    {
+        UINT srcstride, srcdatasize;
+        const WORD *srcpixel;
+        const BYTE *srcrow;
+        float *dstpixel;
+        BYTE *srcdata;
+        BYTE *dstrow;
+        INT x, y;
+
+        if (!prc)
+            return S_OK;
+
+        srcstride = 8 * prc->Width;
+        srcdatasize = srcstride * prc->Height;
+
+        srcdata = malloc(srcdatasize);
+        if (!srcdata) return E_OUTOFMEMORY;
+
+        hr = IWICBitmapSource_CopyPixels(This->source, prc, srcstride, srcdatasize, srcdata);
+        if (SUCCEEDED(hr))
+        {
+            srcrow = srcdata;
+            dstrow = pbBuffer;
+            for (y = 0; y < prc->Height; y++)
+            {
+                srcpixel = (WORD *)srcrow;
+                dstpixel= (float *)dstrow;
+                for (x = 0; x < prc->Width; x++)
+                {
+                    float alpha = srcpixel[3];
+                    if (alpha != 0)
+                    {
+                        *dstpixel++ = from_sRGB_component(srcpixel[0] / alpha);
+                        *dstpixel++ = from_sRGB_component(srcpixel[1] / alpha);
+                        *dstpixel++ = from_sRGB_component(srcpixel[2] / alpha);
+                    }
+                    else
+                    {
+                        *dstpixel++ = from_sRGB_component(srcpixel[0] / 65535.0f);
+                        *dstpixel++ = from_sRGB_component(srcpixel[1] / 65535.0f);
+                        *dstpixel++ = from_sRGB_component(srcpixel[2] / 65535.0f);
+                    }
+                    *dstpixel++ = alpha / 65535.0f;
+
+                    srcpixel += 4;
+                }
+                srcrow += srcstride;
+                dstrow += cbStride;
+            }
+        }
+
+        free(srcdata);
+        return hr;
+    }
+    default:
+        FIXME("Unimplemented conversion path %d.\n", source_format);
+        return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+    }
+}
+
+static HRESULT copypixels_to_128bppPRGBAFloat(struct FormatConverter *This, const WICRect *prc,
+    UINT cbStride, UINT cbBufferSize, BYTE *pbBuffer, enum pixelformat source_format)
+{
+    HRESULT hr;
+
+    switch (source_format)
+    {
+    case format_128bppPRGBAFloat:
+        if (prc)
+            return IWICBitmapSource_CopyPixels(This->source, prc, cbStride, cbBufferSize, pbBuffer);
+        return S_OK;
+    case format_64bppPRGBA:
+        {
+            hr = copypixels_to_128bppRGBAFloat(This, prc, cbStride, cbBufferSize, pbBuffer, source_format);
+            if (SUCCEEDED(hr) && prc)
+            {
+                float *dstrow;
+                INT x, y;
+
+                for (y=0; y<prc->Height; y++)
+                {
+                    dstrow = (float *)&pbBuffer[cbStride*y];
+                    for (x=0; x<prc->Width; x++)
+                    {
+                        float alpha = dstrow[4*x+3];
+
+                        if (alpha != 65535)
+                        {
+                            dstrow[4*x] = dstrow[4*x] * alpha;
+                            dstrow[4*x+1] = dstrow[4*x+1] * alpha;
+                            dstrow[4*x+2] = dstrow[4*x+2] * alpha;
+                        }
+                    }
+                }
+            }
+            return hr;
+        }
     default:
         FIXME("Unimplemented conversion path %d.\n", source_format);
         return WINCODEC_ERR_UNSUPPORTEDOPERATION;
@@ -2544,6 +2692,54 @@ static HRESULT copypixels_to_128bppRGBFloat(struct FormatConverter *This, const 
     }
 }
 
+static HRESULT copypixels_to_8bppAlpha(struct FormatConverter *This, const WICRect *prc,
+    UINT cbStride, UINT cbBufferSize, BYTE *pbBuffer, enum pixelformat source_format)
+{
+    HRESULT hr;
+    BYTE *srcdata;
+    UINT srcstride, srcdatasize;
+
+    if (source_format == format_8bppAlpha)
+    {
+        if (prc)
+            return IWICBitmapSource_CopyPixels(This->source, prc, cbStride, cbBufferSize, pbBuffer);
+
+        return S_OK;
+    }
+
+    if (!prc)
+        return copypixels_to_32bppBGRA(This, NULL, cbStride, cbBufferSize, pbBuffer, source_format);
+
+    srcstride = 4 * prc->Width;
+    srcdatasize = srcstride * prc->Height;
+
+    srcdata = malloc(srcdatasize);
+    if (!srcdata) return E_OUTOFMEMORY;
+
+    hr = copypixels_to_32bppBGRA(This, prc, srcstride, srcdatasize, srcdata, source_format);
+    if (SUCCEEDED(hr))
+    {
+        INT x, y;
+        BYTE *src = srcdata, *dst = pbBuffer;
+
+        for (y = 0; y < prc->Height; y++)
+        {
+            BYTE *bgra = src;
+
+            for (x = 0; x < prc->Width; x++)
+            {
+                dst[x] = bgra[3];
+                bgra += 4;
+            }
+            src += srcstride;
+            dst += cbStride;
+        }
+    }
+
+    free(srcdata);
+    return hr;
+}
+
 static const struct pixelformatinfo supported_formats[] = {
     {format_1bppIndexed, &GUID_WICPixelFormat1bppIndexed, copypixels_to_1bppIndexed, TRUE},
     {format_2bppIndexed, &GUID_WICPixelFormat2bppIndexed, NULL, TRUE},
@@ -2570,16 +2766,16 @@ static const struct pixelformatinfo supported_formats[] = {
     {format_48bppRGB, &GUID_WICPixelFormat48bppRGB, NULL},
     {format_64bppRGBA, &GUID_WICPixelFormat64bppRGBA, copypixels_to_64bppRGBA},
     {format_32bppCMYK, &GUID_WICPixelFormat32bppCMYK, NULL},
-    {format_8bppAlpha, &GUID_WICPixelFormat8bppAlpha, NULL},
+    {format_8bppAlpha, &GUID_WICPixelFormat8bppAlpha, copypixels_to_8bppAlpha},
     {format_48bppBGR, &GUID_WICPixelFormat48bppBGR, NULL},
     {format_64bppRGB, &GUID_WICPixelFormat64bppRGB, NULL},
     {format_64bppBGRA, &GUID_WICPixelFormat64bppBGRA, NULL},
-    {format_64bppPRGBA, &GUID_WICPixelFormat64bppPRGBA, NULL},
+    {format_64bppPRGBA, &GUID_WICPixelFormat64bppPRGBA, copypixels_to_64bppPRGBA},
     {format_64bppPBGRA, &GUID_WICPixelFormat64bppPBGRA, NULL},
     {format_32bppBGR101010, &GUID_WICPixelFormat32bppBGR101010, NULL},
     {format_96bppRGBFloat, &GUID_WICPixelFormat96bppRGBFloat, NULL},
     {format_128bppRGBAFloat, &GUID_WICPixelFormat128bppRGBAFloat, copypixels_to_128bppRGBAFloat },
-    {format_128bppPRGBAFloat, &GUID_WICPixelFormat128bppPRGBAFloat, NULL},
+    {format_128bppPRGBAFloat, &GUID_WICPixelFormat128bppPRGBAFloat, copypixels_to_128bppPRGBAFloat},
     {format_128bppRGBFloat, &GUID_WICPixelFormat128bppRGBFloat, copypixels_to_128bppRGBFloat },
     {format_32bppR10G10B10A2, &GUID_WICPixelFormat32bppR10G10B10A2, NULL},
     {format_48bppRGBHalf, &GUID_WICPixelFormat48bppRGBHalf},

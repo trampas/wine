@@ -70,11 +70,11 @@ _ACRTIMP FILE*    __cdecl _wpopen(const wchar_t*,const wchar_t*);
 _ACRTIMP int      __cdecl _wremove(const wchar_t*);
 _ACRTIMP wchar_t* __cdecl _wtempnam(const wchar_t*,const wchar_t*);
 _ACRTIMP wchar_t* __cdecl _wtmpnam(wchar_t*);
+_ACRTIMP errno_t  __cdecl _wtmpnam_s(wchar_t*,size_t);
 
 _ACRTIMP wint_t   __cdecl fgetwc(FILE*);
 _ACRTIMP wchar_t* __cdecl fgetws(wchar_t*,int,FILE*);
 _ACRTIMP wint_t   __cdecl fputwc(wint_t,FILE*);
-_ACRTIMP int      __cdecl fputws(const wchar_t*,FILE*);
 _ACRTIMP int      __cdecl fputws(const wchar_t*,FILE*);
 _ACRTIMP wint_t   __cdecl getwc(FILE*);
 _ACRTIMP wint_t   __cdecl getwchar(void);
@@ -102,13 +102,13 @@ _ACRTIMP int __cdecl __stdio_common_vswscanf(unsigned __int64,const wchar_t*,siz
 
 static inline int __cdecl _vsnwprintf(wchar_t *buffer, size_t size, const wchar_t *format, va_list args)
 {
-    int ret = __stdio_common_vswprintf(_CRT_INTERNAL_LOCAL_PRINTF_OPTIONS, buffer, size, format, NULL, args);
+    int ret = __stdio_common_vswprintf(_CRT_INTERNAL_LOCAL_PRINTF_OPTIONS | _CRT_INTERNAL_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION, buffer, size, format, NULL, args);
     return ret < 0 ? -1 : ret;
 }
 
 static inline int __cdecl _vsnwprintf_l(wchar_t *buffer, size_t size, const wchar_t *format, _locale_t locale, va_list args)
 {
-    int ret = __stdio_common_vswprintf(_CRT_INTERNAL_LOCAL_PRINTF_OPTIONS, buffer, size, format, locale, args);
+    int ret = __stdio_common_vswprintf(_CRT_INTERNAL_LOCAL_PRINTF_OPTIONS | _CRT_INTERNAL_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION, buffer, size, format, locale, args);
     return ret < 0 ? -1 : ret;
 }
 
@@ -118,7 +118,7 @@ static inline int __cdecl _snwprintf(wchar_t *buffer, size_t size, const wchar_t
     va_list args;
 
     va_start(args, format);
-    ret = __stdio_common_vswprintf(_CRT_INTERNAL_LOCAL_PRINTF_OPTIONS, buffer, size, format, NULL, args);
+    ret = __stdio_common_vswprintf(_CRT_INTERNAL_LOCAL_PRINTF_OPTIONS | _CRT_INTERNAL_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION, buffer, size, format, NULL, args);
     va_end(args);
     return ret;
 }
@@ -129,7 +129,7 @@ static inline int __cdecl _snwprintf_l(wchar_t *buffer, size_t size, const wchar
     va_list args;
 
     va_start(args, locale);
-    ret = __stdio_common_vswprintf(_CRT_INTERNAL_LOCAL_PRINTF_OPTIONS, buffer, size, format, locale, args);
+    ret = __stdio_common_vswprintf(_CRT_INTERNAL_LOCAL_PRINTF_OPTIONS | _CRT_INTERNAL_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION, buffer, size, format, locale, args);
     va_end(args);
     return ret;
 }
@@ -142,7 +142,7 @@ static inline int __cdecl _vsnwprintf_s(wchar_t *buffer, size_t size, size_t cou
 
 static inline int __cdecl _vsnwprintf_s_l(wchar_t *buffer, size_t size, size_t count, const wchar_t *format, _locale_t locale, va_list args)
 {
-    int ret = __stdio_common_vsnwprintf_s(_CRT_INTERNAL_LOCAL_PRINTF_OPTIONS, buffer, size, count, format, locale, args);
+    int ret = __stdio_common_vsnwprintf_s(_CRT_INTERNAL_LOCAL_PRINTF_OPTIONS | _CRT_INTERNAL_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION, buffer, size, count, format, locale, args);
     return ret < 0 ? -1 : ret;
 }
 
@@ -152,7 +152,7 @@ static inline int __cdecl _snwprintf_s(wchar_t *buffer, size_t size, size_t coun
     va_list args;
 
     va_start(args, format);
-    ret = __stdio_common_vsnwprintf_s(_CRT_INTERNAL_LOCAL_PRINTF_OPTIONS, buffer, size, count, format, NULL, args);
+    ret = __stdio_common_vsnwprintf_s(_CRT_INTERNAL_LOCAL_PRINTF_OPTIONS | _CRT_INTERNAL_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION, buffer, size, count, format, NULL, args);
     va_end(args);
     return ret;
 }
@@ -163,14 +163,14 @@ static inline int __cdecl _snwprintf_s_l(wchar_t *buffer, size_t size, size_t co
     va_list args;
 
     va_start(args, locale);
-    ret = __stdio_common_vsnwprintf_s(_CRT_INTERNAL_LOCAL_PRINTF_OPTIONS, buffer, size, count, format, locale, args);
+    ret = __stdio_common_vsnwprintf_s(_CRT_INTERNAL_LOCAL_PRINTF_OPTIONS | _CRT_INTERNAL_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION, buffer, size, count, format, locale, args);
     va_end(args);
     return ret;
 }
 
 static inline int __cdecl vswprintf(wchar_t *buffer, size_t size, const wchar_t *format, va_list args)
 {
-    int ret = __stdio_common_vswprintf(_CRT_INTERNAL_LOCAL_PRINTF_OPTIONS, buffer, size, format, NULL, args);
+    int ret = __stdio_common_vswprintf(_CRT_INTERNAL_LOCAL_PRINTF_OPTIONS | _CRT_INTERNAL_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION, buffer, size, format, NULL, args);
     return ret < 0 ? -1 : ret;
 }
 
@@ -578,35 +578,35 @@ static inline int __cdecl vwscanf(const wchar_t *format, va_list args)
     return __stdio_common_vfwscanf(_CRT_INTERNAL_LOCAL_SCANF_OPTIONS, stdin, format, NULL, args);
 }
 
-static inline int __cdecl wscanf(FILE *file, const wchar_t *format, ...)
+static inline int __cdecl wscanf(const wchar_t *format, ...)
 {
     int ret;
     va_list args;
 
     va_start(args, format);
-    ret = __stdio_common_vfwscanf(_CRT_INTERNAL_LOCAL_SCANF_OPTIONS, file, format, NULL, args);
+    ret = __stdio_common_vfwscanf(_CRT_INTERNAL_LOCAL_SCANF_OPTIONS, stdin, format, NULL, args);
     va_end(args);
     return ret;
 }
 
-static inline int __cdecl wscanf_s(FILE *file, const wchar_t *format, ...)
+static inline int __cdecl wscanf_s(const wchar_t *format, ...)
 {
     int ret;
     va_list args;
 
     va_start(args, format);
-    ret = __stdio_common_vfwscanf(_CRT_INTERNAL_LOCAL_SCANF_OPTIONS | _CRT_INTERNAL_SCANF_SECURECRT, file, format, NULL, args);
+    ret = __stdio_common_vfwscanf(_CRT_INTERNAL_LOCAL_SCANF_OPTIONS | _CRT_INTERNAL_SCANF_SECURECRT, stdin, format, NULL, args);
     va_end(args);
     return ret;
 }
 
-static inline int __cdecl _wscanf_s_l(FILE *file, const wchar_t *format, _locale_t locale, ...)
+static inline int __cdecl _wscanf_s_l(const wchar_t *format, _locale_t locale, ...)
 {
     int ret;
     va_list args;
 
     va_start(args, locale);
-    ret = __stdio_common_vfwscanf(_CRT_INTERNAL_LOCAL_SCANF_OPTIONS | _CRT_INTERNAL_SCANF_SECURECRT, file, format, locale, args);
+    ret = __stdio_common_vfwscanf(_CRT_INTERNAL_LOCAL_SCANF_OPTIONS | _CRT_INTERNAL_SCANF_SECURECRT, stdin, format, locale, args);
     va_end(args);
     return ret;
 }

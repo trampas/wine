@@ -173,6 +173,30 @@ static void dump_rectangle( const char *prefix, const struct rectangle *rect )
              rect->left, rect->top, rect->right, rect->bottom );
 }
 
+static void dump_ratio( const char *prefix, const struct ratio *q )
+{
+    fprintf( stderr, "%s{%d:%d}", prefix, q->num, q->den );
+}
+
+static void dump_fd_desc( const char *prefix, const struct fd_desc *desc )
+{
+    fprintf( stderr, "%s{type=%d,format=%#x", prefix, desc->type, desc->format );
+
+    switch (desc->type)
+    {
+    case FD_DMA_BUF:
+        dump_uint64( ",modifier=", &desc->dma_buf.modifier );
+        fprintf( stderr, ",offset=%d,stride=%d", desc->dma_buf.offset, desc->dma_buf.stride );
+        break;
+    case FD_MACH_PORT:
+        fprintf( stderr, ",plane=%#x,width=%u,height=%u,levels=%u", desc->mach_port.plane,
+                 desc->mach_port.width, desc->mach_port.height, desc->mach_port.levels );
+        break;
+    }
+
+    fprintf( stderr, "}" );
+}
+
 static void dump_ioctl_code( const char *prefix, const ioctl_code_t *code )
 {
     switch(*code)
@@ -184,9 +208,11 @@ static void dump_ioctl_code( const char *prefix, const ioctl_code_t *code )
         CASE(IOCTL_CONDRV_FILL_OUTPUT);
         CASE(IOCTL_CONDRV_GET_INPUT_INFO);
         CASE(IOCTL_CONDRV_GET_MODE);
+        CASE(IOCTL_CONDRV_GET_NEXT_REQUEST);
         CASE(IOCTL_CONDRV_GET_OUTPUT_INFO);
         CASE(IOCTL_CONDRV_GET_TITLE);
         CASE(IOCTL_CONDRV_PEEK);
+        CASE(IOCTL_CONDRV_READ_COMPLETE);
         CASE(IOCTL_CONDRV_READ_CONSOLE);
         CASE(IOCTL_CONDRV_READ_INPUT);
         CASE(IOCTL_CONDRV_READ_OUTPUT);
@@ -435,6 +461,11 @@ static void dump_irp_params( const char *prefix, const union irp_params *data )
         dump_uint64( ",file=", &data->write.file );
         fputc( '}', stderr );
         break;
+    case IRP_CALL_SET_INFO:
+        fprintf( stderr, "%s{SET_INFO,class=%08x", prefix, data->set_info.class );
+        dump_uint64( ",file=", &data->set_info.file );
+        fputc( '}', stderr );
+        break;
     case IRP_CALL_FLUSH:
         fprintf( stderr, "%s{FLUSH", prefix );
         dump_uint64( ",file=", &data->flush.file );
@@ -475,7 +506,7 @@ static void dump_hw_input( const char *prefix, const union hw_input *input )
                  prefix, input->mouse.x, input->mouse.y, input->mouse.data, input->mouse.flags,
                  input->mouse.time );
         dump_uint64( ",info=", &input->mouse.info );
-        fputc( '}', stderr );
+        fprintf( stderr, ",raw_count=%u}", input->mouse.raw_count );
         break;
     case INPUT_KEYBOARD:
         fprintf( stderr, "%s{type=KEYBOARD,vkey=%04hx,scan=%04hx,flags=%08x,time=%u",
@@ -746,11 +777,11 @@ static void dump_varargs_context( const char *prefix, data_size_t size )
         if (ctx.flags & SERVER_CTX_EXTENDED_REGISTERS)
             dump_uints( ",extended=", (const unsigned int *)ctx.ext.i386_regs,
                         sizeof(ctx.ext.i386_regs) / sizeof(int) );
-        if (ctx.flags & SERVER_CTX_YMM_REGISTERS)
+        if (ctx.flags & SERVER_CTX_VECTOR_REGISTERS)
             for (i = 0; i < 16; i++)
             {
                 fprintf( stderr, ",ymm%u=", i );
-                dump_uint128( "", (const unsigned __int64 *)&ctx.ymm.regs.ymm_high[i] );
+                dump_uint128( "", (const unsigned __int64 *)&ctx.vector.ymm_regs.ymm_high[i] );
             }
         break;
     case IMAGE_FILE_MACHINE_AMD64:
@@ -799,11 +830,11 @@ static void dump_varargs_context( const char *prefix, data_size_t size )
                 fprintf( stderr, ",fp%u=", i );
                 dump_uint128( "", (const unsigned __int64 *)&ctx.fp.x86_64_regs.fpregs[i] );
             }
-        if (ctx.flags & SERVER_CTX_YMM_REGISTERS)
+        if (ctx.flags & SERVER_CTX_VECTOR_REGISTERS)
             for (i = 0; i < 16; i++)
             {
                 fprintf( stderr, ",ymm%u=", i );
-                dump_uint128( "", (const unsigned __int64 *)&ctx.ymm.regs.ymm_high[i] );
+                dump_uint128( "", (const unsigned __int64 *)&ctx.vector.ymm_regs.ymm_high[i] );
             }
         break;
     case IMAGE_FILE_MACHINE_ARMNT:
@@ -842,10 +873,22 @@ static void dump_varargs_context( const char *prefix, data_size_t size )
         }
         if (ctx.flags & SERVER_CTX_INTEGER)
         {
-            for (i = 0; i < 31; i++)
+            for (i = 0; i < 18; i++)
             {
                 fprintf( stderr, ",x%u=", i );
-                dump_uint64( "", &ctx.integer.arm64_regs.x[i] );
+                dump_uint64( "", &ctx.integer.arm64_regs.x0[i] );
+            }
+        }
+        if (ctx.flags & SERVER_CTX_TLS)
+        {
+            dump_uint64( ",x18=", &ctx.tls.arm64_x18 );
+        }
+        if (ctx.flags & SERVER_CTX_INTEGER)
+        {
+            for (i = 19; i < 31; i++)
+            {
+                fprintf( stderr, ",x%u=", i );
+                dump_uint64( "", &ctx.integer.arm64_regs.x19[i - 19] );
             }
         }
         if (ctx.flags & SERVER_CTX_DEBUG_REGISTERS)
@@ -863,12 +906,24 @@ static void dump_varargs_context( const char *prefix, data_size_t size )
         }
         if (ctx.flags & SERVER_CTX_FLOATING_POINT)
         {
-            for (i = 0; i < 32; i++)
+            for (i = 0; i < 16; i++)
             {
                 fprintf( stderr, ",q%u=", i );
                 dump_uint64( "", &ctx.fp.arm64_regs.q[i].high );
                 dump_uint64( "", &ctx.fp.arm64_regs.q[i].low );
             }
+        }
+        if (ctx.flags & SERVER_CTX_VECTOR_REGISTERS)
+        {
+            for (i = 0; i < 16; i++)
+            {
+                fprintf( stderr, ",q%u=", i + 16 );
+                dump_uint64( "", &ctx.vector.arm64_regs.q16[i].high );
+                dump_uint64( "", &ctx.vector.arm64_regs.q16[i].low );
+            }
+        }
+        if (ctx.flags & SERVER_CTX_FLOATING_POINT)
+        {
             fprintf( stderr, ",fpcr=%08x,fpsr=%08x", ctx.fp.arm64_regs.fpcr, ctx.fp.arm64_regs.fpsr );
         }
         break;
@@ -1008,9 +1063,9 @@ static void dump_varargs_startup_info( const char *prefix, data_size_t size )
              prefix, info.debug_flags, info.console_flags, info.console,
              info.hstdin, info.hstdout, info.hstderr, info.x, info.y, info.xsize, info.ysize,
              info.xchars, info.ychars, info.attribute, info.flags, info.show, info.process_group_id );
+    pos = dump_inline_unicode_string( ",imagepath=", pos, info.imagepath_len, size );
     pos = dump_inline_unicode_string( ",curdir=", pos, info.curdir_len, size );
     pos = dump_inline_unicode_string( ",dllpath=", pos, info.dllpath_len, size );
-    pos = dump_inline_unicode_string( ",imagepath=", pos, info.imagepath_len, size );
     pos = dump_inline_unicode_string( ",cmdline=", pos, info.cmdline_len, size );
     pos = dump_inline_unicode_string( ",title=", pos, info.title_len, size );
     pos = dump_inline_unicode_string( ",desktop=", pos, info.desktop_len, size );
@@ -1644,7 +1699,7 @@ static void dump_varargs_monitor_infos( const char *prefix, data_size_t size )
     fprintf( stderr,"%s{", prefix );
     while (len > 0)
     {
-        dump_rectangle( "{raw:", &monitor->virt );
+        dump_rectangle( "{raw:", &monitor->raw );
         dump_rectangle( ",virt:", &monitor->virt );
         fprintf( stderr, ",flags:%#x,dpi:%u", monitor->flags, monitor->dpi );
         fputc( '}', stderr );
@@ -1652,6 +1707,32 @@ static void dump_varargs_monitor_infos( const char *prefix, data_size_t size )
     }
     fputc( '}', stderr );
     remove_data( size );
+}
+
+static void dump_varargs_class_info( const char *prefix, data_size_t size )
+{
+    const struct class_info *info = cur_data;
+
+    fprintf( stderr, "%s{atom=%#x,style=%#x,cls_extra=%u,win_extra=%u,cursor=%#x,background=%#x,icon=%#x,icon_small=%#x",
+             prefix, info->atom, info->style, info->cls_extra, info->win_extra, info->cursor,
+             info->background, info->icon, info->icon_small );
+    dump_uint64( ",instance=", &info->instance );
+    dump_uint64( ",wndproc=", &info->wndproc );
+    dump_uint64( ",menu_name=", &info->menu_name );
+    fputc( '}', stderr );
+    remove_data( sizeof(*info) );
+}
+
+static void dump_varargs_window_info( const char *prefix, data_size_t size )
+{
+    const struct window_info *info = cur_data;
+
+    fprintf( stderr, "%s{", prefix );
+    dump_uint64( "id=", &info->id );
+    dump_uint64( ",instance=", &info->instance );
+    dump_uint64( ",user_data=", &info->user_data );
+    fprintf( stderr, ",style={ws=%08x,ex=%08x}}", info->style.ws, info->style.ex );
+    remove_data( sizeof(*info) );
 }
 
 void trace_request(void)

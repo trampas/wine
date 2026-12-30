@@ -18,15 +18,14 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-#include "config.h"
+#import "config.h"
+#import "macdrv.h"
 
 #import <AppKit/AppKit.h>
+#define NO_CFPLUGIN
 #import <IOKit/graphics/IOGraphicsLib.h>
-#ifdef HAVE_MTLDEVICE_REGISTRYID
 #import <Metal/Metal.h>
-#endif
 #include <dlfcn.h>
-#include "macdrv_cocoa.h"
 
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
@@ -172,8 +171,6 @@ done:
 }
 }
 
-#ifdef HAVE_MTLDEVICE_REGISTRYID
-
 /***********************************************************************
  *              macdrv_get_gpu_info_from_registry_id
  *
@@ -204,10 +201,10 @@ static int macdrv_get_gpu_info_from_mtldevice(struct macdrv_gpu* gpu, id<MTLDevi
     int ret;
     if ((ret = macdrv_get_gpu_info_from_registry_id(gpu, [device registryID])))
         return ret;
-#if defined(MAC_OS_X_VERSION_10_15) && MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_X_VERSION_10_15
+
     /* Apple GPUs aren't PCI devices and therefore have no device ID
      * Use the Metal GPUFamily as the device ID */
-    if (!gpu->device_id && [device respondsToSelector:@selector(supportsFamily:)] && [device supportsFamily:MTLGPUFamilyApple1])
+    if (!gpu->device_id && [device supportsFamily:MTLGPUFamilyApple1])
     {
         MTLGPUFamily highest = MTLGPUFamilyApple1;
         while (1)
@@ -221,7 +218,6 @@ static int macdrv_get_gpu_info_from_mtldevice(struct macdrv_gpu* gpu, id<MTLDevi
         }
         gpu->device_id = highest;
     }
-#endif
     return 0;
 }
 
@@ -243,11 +239,8 @@ static int macdrv_get_gpus_from_metal(struct macdrv_gpu** new_gpus, int* count)
     int primary_index = 0, i;
     int gpu_count = 0;
 
-    /* Test if Metal is available */
-    if (&MTLCopyAllDevices == NULL)
-        return -1;
     NSArray<id<MTLDevice>>* devices = [MTLCopyAllDevices() autorelease];
-    if (!devices.count || ![devices[0] respondsToSelector:@selector(registryID)])
+    if (!devices.count)
         return -1;
 
     gpus = calloc(devices.count, sizeof(*gpus));
@@ -316,31 +309,13 @@ static int macdrv_get_gpu_info_from_display_id_using_metal(struct macdrv_gpu* gp
 {
     id<MTLDevice> device;
 
-    /* Test if Metal is available */
-    if (&CGDirectDisplayCopyCurrentMetalDevice == NULL)
-        return -1;
-
     device = [CGDirectDisplayCopyCurrentMetalDevice(display_id) autorelease];
-    if (device && [device respondsToSelector:@selector(registryID)])
+    if (device)
         return macdrv_get_gpu_info_from_registry_id(gpu, device.registryID);
     else
         return -1;
 }
 }
-
-#else
-
-static int macdrv_get_gpus_from_metal(struct macdrv_gpu** new_gpus, int* count)
-{
-    return -1;
-}
-
-static int macdrv_get_gpu_info_from_display_id_using_metal(struct macdrv_gpu* gpu, CGDirectDisplayID display_id)
-{
-    return -1;
-}
-
-#endif
 
 /***********************************************************************
  *              macdrv_get_gpu_info_from_display_id
@@ -893,7 +868,6 @@ static CFDataRef generate_edid(CGDirectDisplayID display_id, uint32_t vendor_num
  *              macdrv_get_monitors
  *
  * Get a list of monitors under adapter_id. The first monitor is primary if adapter is primary.
- * Call macdrv_free_monitors() when you are done using the data.
  * An adapter_id of kCGNullDirectDisplay will return monitors for all adapters.
  *
  * Returns non-zero value on failure with parameters unchanged and zero on success.
@@ -905,7 +879,7 @@ int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** ne
     struct macdrv_monitor* monitors = NULL;
     struct macdrv_monitor* realloc_monitors;
     CGDirectDisplayID display_ids[16];
-    uint32_t display_id_count, vendor_number, model_number, serial_number;
+    uint32_t display_id_count;
     NSArray<NSScreen *> *screens = [NSScreen screens];
     NSRect primary_frame;
     int primary_index = 0;
@@ -942,8 +916,6 @@ int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** ne
         {
             NSScreen* screen = screens[j];
             CGDirectDisplayID screen_displayID = [[screen deviceDescription][@"NSScreenNumber"] unsignedIntValue];
-            CFDataRef edid_data;
-            size_t length;
 
             if (screen_displayID == display_ids[i]
                 || CGDisplayMirrorsDisplay(display_ids[i]) == screen_displayID)
@@ -965,32 +937,7 @@ int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** ne
                 monitors[monitor_count].rc_monitor = cgrect_win_from_mac(convert_display_rect(screen.frame, primary_frame));
                 monitors[monitor_count].rc_work = cgrect_win_from_mac(convert_display_rect(screen.visibleFrame, primary_frame));
 
-                vendor_number = CGDisplayVendorNumber(monitors[monitor_count].id);
-                model_number = CGDisplayModelNumber(monitors[monitor_count].id);
-                serial_number = CGDisplaySerialNumber(monitors[monitor_count].id);
-
-                edid_data = get_edid_from_dcpav_service_proxy(vendor_number, model_number, serial_number);
-                if (!edid_data)
-                    edid_data = get_edid_from_io_display_edid(vendor_number, model_number, serial_number);
-                if (!edid_data)
-                    edid_data = generate_edid(monitors[monitor_count].id, vendor_number, model_number, serial_number);
-                if (edid_data && (length = CFDataGetLength(edid_data)))
-                {
-                    const unsigned char *edid_ptr = CFDataGetBytePtr(edid_data);
-
-                    if ((monitors[monitor_count].edid = malloc(length)))
-                    {
-                        monitors[monitor_count].edid_len = length;
-                        memcpy(monitors[monitor_count].edid, edid_ptr, length);
-                    }
-                    CFRelease(edid_data);
-                }
-
-                monitors[monitor_count].hdr_enabled = false;
-#if defined(MAC_OS_X_VERSION_10_15) && MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_X_VERSION_10_15
-                if (@available(macOS 10.15, *))
-                    monitors[monitor_count].hdr_enabled = (screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0) ? true : false;
-#endif
+                monitors[monitor_count].hdr_enabled = (screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0) ? true : false;
                 monitor_count++;
                 break;
             }
@@ -1011,21 +958,22 @@ int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** ne
     ret = 0;
 done:
     if (ret)
-        macdrv_free_monitors(monitors, capacity);
+        free(monitors);
     return ret;
 }
 }
 
 /***********************************************************************
- *              macdrv_free_monitors
- *
- * Frees an monitor list allocated from macdrv_get_monitors()
+ *              macdrv_copy_display_edid
  */
-void macdrv_free_monitors(struct macdrv_monitor* monitors, int monitor_count)
+CFDataRef macdrv_copy_display_edid(CGDirectDisplayID display_id)
 {
-    while (monitor_count--)
-        if (monitors[monitor_count].edid)
-            free(monitors[monitor_count].edid);
-    if (monitors)
-        free(monitors);
+    uint32_t vendor = CGDisplayVendorNumber(display_id);
+    uint32_t model = CGDisplayModelNumber(display_id);
+    uint32_t serial = CGDisplaySerialNumber(display_id);
+    CFDataRef edid;
+
+    if ((edid = get_edid_from_dcpav_service_proxy(vendor, model, serial))) return edid;
+    if ((edid = get_edid_from_io_display_edid(vendor, model, serial))) return edid;
+    return generate_edid(display_id, vendor, model, serial);
 }

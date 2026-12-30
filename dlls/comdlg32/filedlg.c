@@ -190,6 +190,8 @@ static void    FILEDLG95_LOOKIN_Clean(HWND hwnd);
 static void FILEDLG95_MRU_load_filename(LPWSTR stored_path);
 static WCHAR FILEDLG95_MRU_get_slot(LPCWSTR module_name, LPWSTR stored_path, PHKEY hkey_ret);
 static void FILEDLG95_MRU_save_filename(LPCWSTR filename);
+static void mru_save_opensave_pidl(const WCHAR *filename);
+static void mru_load_opensave_pidls(const FileOpenDlgInfos *info);
 
 /* Miscellaneous tool functions */
 static HRESULT GetName(LPSHELLFOLDER lpsf, LPITEMIDLIST pidl,DWORD dwFlags,LPWSTR lpstrFileName);
@@ -198,7 +200,6 @@ LPITEMIDLIST  GetParentPidl(LPITEMIDLIST pidl);
 static LPITEMIDLIST GetPidlFromName(IShellFolder *psf,LPWSTR lpcstrFileName);
 static BOOL IsPidlFolder (LPSHELLFOLDER psf, LPCITEMIDLIST pidl);
 static UINT GetNumSelected( IDataObject *doSelected );
-static void COMCTL32_ReleaseStgMedium(STGMEDIUM medium);
 
 static INT_PTR CALLBACK FileOpenDlgProc95(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
 static INT_PTR FILEDLG95_HandleCustomDialogMessages(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
@@ -973,24 +974,63 @@ LRESULT SendCustomDlgNotificationMessage(HWND hwndParentDlg, UINT uCode)
 static INT_PTR FILEDLG95_Handle_GetFilePath(HWND hwnd, DWORD size, LPVOID result)
 {
     UINT len, total;
-    WCHAR *p, *buffer;
+    WCHAR *p, *buffer, *filename = NULL;
     FileOpenDlgInfos *fodInfos = get_filedlg_infoptr(hwnd);
+    LPITEMIDLIST pidlSelection, pidlAbsolute;
 
     TRACE("CDM_GETFILEPATH:\n");
 
     if ( ! (fodInfos->ofnInfos->Flags & OFN_EXPLORER ) )
         return -1;
 
-    /* get path and filenames */
-    len = SendMessageW( fodInfos->DlgInfos.hwndFileName, WM_GETTEXTLENGTH, 0, 0 );
-    buffer = malloc( (len + 2 + MAX_PATH) * sizeof(WCHAR) );
-    COMDLG32_GetDisplayNameOf( fodInfos->ShellInfos.pidlAbsCurrent, buffer );
-    if (len)
+    if (GetNumSelected(fodInfos->Shell.FOIDataObject) == 1)
     {
-        p = buffer + lstrlenW(buffer);
-        *p++ = '\\';
-        SendMessageW( fodInfos->DlgInfos.hwndFileName, WM_GETTEXT, len + 1, (LPARAM)p );
+        if (!(buffer = malloc(MAX_PATH * 2 * sizeof(WCHAR))))
+            return -1;
+
+        pidlSelection = GetPidlFromDataObject(fodInfos->Shell.FOIDataObject, 1);
+        pidlAbsolute = ILCombine(fodInfos->ShellInfos.pidlAbsCurrent, pidlSelection);
+        COMDLG32_GetDisplayNameOf(pidlAbsolute, buffer);
+        ILFree(pidlSelection);
+        ILFree(pidlAbsolute);
     }
+    else
+    {
+        /* get path and filenames */
+        len = SendMessageW( fodInfos->DlgInfos.hwndFileName, WM_GETTEXTLENGTH, 0, 0 );
+        if (len)
+        {
+            if (!(filename = malloc((len + 1) * sizeof(WCHAR))))
+                return -1;
+
+            SendMessageW( fodInfos->DlgInfos.hwndFileName, WM_GETTEXT, len + 1, (LPARAM)filename );
+        }
+        if (!(buffer = malloc((len + 2 + MAX_PATH) * sizeof(WCHAR))))
+        {
+            free(filename);
+            return -1;
+        }
+
+        if (len)
+        {
+            if (PathIsRelativeW( filename ))
+            {
+                COMDLG32_GetDisplayNameOf( fodInfos->ShellInfos.pidlAbsCurrent, buffer );
+                p = buffer + lstrlenW(buffer);
+                *p++ = '\\';
+                lstrcpyW( p, filename );
+            }
+            else
+            {
+                lstrcpyW( buffer, filename );
+            }
+        }
+        else
+        {
+            COMDLG32_GetDisplayNameOf( fodInfos->ShellInfos.pidlAbsCurrent, buffer );
+        }
+    }
+
     if (fodInfos->unicode)
     {
         total = lstrlenW( buffer) + 1;
@@ -1003,6 +1043,7 @@ static INT_PTR FILEDLG95_Handle_GetFilePath(HWND hwnd, DWORD size, LPVOID result
         if (total <= size) WideCharToMultiByte( CP_ACP, 0, buffer, -1, result, size, NULL, NULL );
         TRACE( "CDM_GETFILEPATH: returning %u %s\n", total, debugstr_a(result));
     }
+    free( filename );
     free( buffer );
     return total;
 }
@@ -1062,6 +1103,14 @@ static INT_PTR FILEDLG95_HandleCustomDialogMessages(HWND hwnd, UINT uMsg, WPARAM
             TRACE("CDM_SETCONTROLTEXT:\n");
 	    if ( lParam )
             {
+                if (wParam == edt1)
+                {
+                    if (fodInfos->unicode)
+                        SendMessageW(fodInfos->DlgInfos.hwndFileName, WM_SETTEXT, 0, lParam);
+                    else
+                        SendMessageA(fodInfos->DlgInfos.hwndFileName, WM_SETTEXT, 0, lParam);
+                }
+
                 if( fodInfos->unicode )
 	            SetDlgItemTextW( hwnd, (UINT) wParam, (LPWSTR) lParam );
                 else
@@ -1531,6 +1580,7 @@ static LRESULT FILEDLG95_InitControls(HWND hwnd)
   {
       DestroyWindow( GetDlgItem( hwnd, edt1 ) );
       fodInfos->DlgInfos.hwndFileName = GetDlgItem( hwnd, cmb13 );
+      mru_load_opensave_pidls( fodInfos );
   }
 
   /* Get the hwnd of the controls */
@@ -2546,6 +2596,163 @@ int FILEDLG95_ValidatePathAction(LPWSTR lpstrPathAndFile, IShellFolder **ppsf,
     return nOpenAction;
 }
 
+#define MRU_OPENSAVE_MAX_PIDL 10
+
+static HKEY mru_open_opensave_key(const WCHAR *ext, BOOL create)
+{
+    static const WCHAR path[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ComDlg32\\OpenSavePidlMRU";
+    HKEY mru_key, ret_key;
+    LONG res;
+
+    if (create)
+        res = RegCreateKeyExW(HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &mru_key, NULL);
+    else
+        res = RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_READ, &mru_key);
+    if (res) return NULL;
+
+    if (create)
+        res = RegCreateKeyExW(mru_key, ext, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &ret_key, NULL);
+    else
+        res = RegOpenKeyExW(mru_key, ext, 0, KEY_READ, &ret_key);
+
+    RegCloseKey(mru_key);
+    return res ? NULL : ret_key;
+}
+
+static DWORD mru_get_opensave_list(HKEY hkey, DWORD *list)
+{
+    DWORD type, size, *data, i, count = 0;
+
+    if (RegQueryValueExW(hkey, L"MRUListEx", NULL, &type, NULL, &size) || type != REG_BINARY) return 0;
+    if (!(data = malloc(size))) return 0;
+    if (!RegQueryValueExW(hkey, L"MRUListEx", NULL, &type, (BYTE *)data, &size))
+    {
+        for (i = 0; i < size / sizeof(DWORD) && data[i] != ~0u && count < MRU_OPENSAVE_MAX_PIDL; i++)
+            list[count++] = data[i];
+    }
+    free(data);
+    return count;
+}
+
+static WCHAR *mru_get_opensave_path(HKEY hkey, DWORD index)
+{
+    DWORD type, size, pos = 0, len_path = MAX_PATH;
+    WCHAR name[11], *path = NULL, *tmp;
+    USHORT len;
+    BYTE *data;
+
+    swprintf(name, ARRAY_SIZE(name), L"%lu", index);
+    if (RegQueryValueExW(hkey, name, NULL, &type, NULL, &size) || type != REG_BINARY) return NULL;
+    if (!(data = malloc(size))) return NULL;
+    if (!RegQueryValueExW(hkey, name, NULL, &type, data, &size))
+    {
+        while (pos + sizeof(len) <= size)
+        {
+            memcpy(&len, data + pos, sizeof(len));
+            if (!len)
+            {
+                path = malloc(len_path * sizeof(WCHAR));
+                while (path && !SHGetPathFromIDListEx((const ITEMIDLIST *)data, path, len_path, 0))
+                {
+                    if (len_path >= 32767 || !(tmp = realloc(path, len_path * 2 * sizeof(WCHAR))))
+                    {
+                        free(path);
+                        path = NULL;
+                    }
+                    else
+                    {
+                        len_path *= 2;
+                        path = tmp;
+                    }
+                }
+                break;
+            }
+            if (len < sizeof(len)) break;
+            pos += len;
+        }
+    }
+    free(data);
+    return path;
+}
+
+static void mru_add_opensave_pidl(const WCHAR *filename, const WCHAR *ext, const ITEMIDLIST *pidl)
+{
+    DWORD list[MRU_OPENSAVE_MAX_PIDL + 1], count, pos, i, j;
+    WCHAR name[11], *path;
+    BOOL exists = FALSE;
+    HKEY hkey;
+
+    if (!(hkey = mru_open_opensave_key(ext, TRUE))) return;
+    count = mru_get_opensave_list(hkey, list);
+
+    for (pos = 0; pos < count; pos++)
+    {
+        if ((path = mru_get_opensave_path(hkey, list[pos])))
+        {
+            exists = !wcsicmp(path, filename);
+            free(path);
+            if (exists) break;
+        }
+    }
+
+    if (pos < count) i = list[pos];
+    else if (count == MRU_OPENSAVE_MAX_PIDL) i = list[--pos];
+    else
+    {
+        for (i = 0; i < count; i++)
+        {
+            for (j = 0; j < count; j++) if (list[j] == i) break;
+            if (j == count) break;
+        }
+        pos = count++;
+    }
+
+    memmove(list + 1, list, pos * sizeof(DWORD));
+    list[0] = i;
+    list[count] = ~0u;
+
+    swprintf(name, ARRAY_SIZE(name), L"%lu", i);
+    if (!RegSetValueExW(hkey, name, 0, REG_BINARY, (const BYTE *)pidl, ILGetSize(pidl)))
+        RegSetValueExW(hkey, L"MRUListEx", 0, REG_BINARY, (const BYTE *)list, (count + 1) * sizeof(DWORD));
+    RegCloseKey(hkey);
+}
+
+static void mru_save_opensave_pidl(const WCHAR *filename)
+{
+    ITEMIDLIST *pidl;
+    const WCHAR *ext;
+
+    if (!(pidl = SHSimpleIDListFromPath(filename))) return;
+
+    ext = PathFindExtensionW(filename);
+    if (ext[0] && ext[1]) mru_add_opensave_pidl(filename, ext + 1, pidl);
+    mru_add_opensave_pidl(filename, L"*", pidl);
+    ILFree(pidl);
+}
+
+static void mru_load_opensave_pidls(const FileOpenDlgInfos *info)
+{
+    DWORD list[MRU_OPENSAVE_MAX_PIDL], count, i;
+    COMBOBOXEXITEMW item = {0};
+    WCHAR *path;
+    const WCHAR *ext = info->defext && *info->defext ? info->defext : L"*";
+    HKEY hkey;
+
+    if (!(hkey = mru_open_opensave_key(ext, FALSE))) return;
+    count = mru_get_opensave_list(hkey, list);
+
+    for (i = 0; i < count; i++)
+    {
+        if (!(path = mru_get_opensave_path(hkey, list[i]))) continue;
+        item.mask    = CBEIF_TEXT;
+        item.pszText = path;
+        item.iItem   = -1;
+        SendMessageW(info->DlgInfos.hwndFileName, CBEM_INSERTITEMW, 0, (LPARAM)&item);
+        free(path);
+    }
+    RegCloseKey(hkey);
+}
+
 /***********************************************************************
  *      FILEDLG95_OnOpen
  *
@@ -2665,8 +2872,8 @@ BOOL FILEDLG95_OnOpen(HWND hwnd)
             if (SUCCEEDED(IShellBrowser_BrowseObject(fodInfos->Shell.FOIShellBrowser, pidlCurrent, SBSP_ABSOLUTE))
                 && fodInfos->ofnInfos->Flags & OFN_EXPLORER)
             {
-              SendCustomDlgNotificationMessage(hwnd, CDN_FOLDERCHANGE);
               SendMessageA(fodInfos->DlgInfos.hwndFileName, WM_SETTEXT, 0, (LPARAM)"");
+              SendCustomDlgNotificationMessage(hwnd, CDN_FOLDERCHANGE);
             }
 	  }
 	  else if( nOpenAction == ONOPEN_SEARCH )
@@ -2905,6 +3112,7 @@ BOOL FILEDLG95_OnOpen(HWND hwnd)
 	      goto ret;
 
           FILEDLG95_MRU_save_filename(lpstrPathAndFile);
+          if (!(fodInfos->ofnInfos->Flags & OFN_DONTADDTORECENT)) mru_save_opensave_pidl(lpstrPathAndFile);
 
           TRACE("close\n");
 	  FILEDLG95_Clean(hwnd);
@@ -3831,7 +4039,7 @@ void FILEDLG95_FILENAME_FillFromSelection (HWND hwnd)
 
 ret:
     free(lpstrAllFiles);
-    COMCTL32_ReleaseStgMedium(medium);
+    ReleaseStgMedium(&medium);
 }
 
 /***********************************************************************
@@ -3865,24 +4073,6 @@ static int FILEDLG95_FILENAME_GetFileNames (HWND hwnd, LPWSTR * lpstrFileList, U
  */
 
 /***********************************************************************
- * COMCTL32_ReleaseStgMedium
- *
- * like ReleaseStgMedium from ole32
- */
-static void COMCTL32_ReleaseStgMedium (STGMEDIUM medium)
-{
-      if(medium.pUnkForRelease)
-      {
-        IUnknown_Release(medium.pUnkForRelease);
-      }
-      else
-      {
-        GlobalUnlock(medium.hGlobal);
-        GlobalFree(medium.hGlobal);
-      }
-}
-
-/***********************************************************************
  *          GetPidlFromDataObject
  *
  * Return pidl(s) by number from the cached DataObject
@@ -3909,7 +4099,7 @@ LPITEMIDLIST GetPidlFromDataObject ( IDataObject *doSelected, UINT nPidlIndex)
       {
         pidl = ILClone((LPITEMIDLIST)(&((LPBYTE)cida)[cida->aoffset[nPidlIndex]]));
       }
-      COMCTL32_ReleaseStgMedium(medium);
+      ReleaseStgMedium(&medium);
     }
     return pidl;
 }
@@ -3935,7 +4125,7 @@ static UINT GetNumSelected( IDataObject *doSelected )
     {
       LPIDA cida = GlobalLock(medium.hGlobal);
       retVal = cida->cidl;
-      COMCTL32_ReleaseStgMedium(medium);
+      ReleaseStgMedium(&medium);
       return retVal;
     }
     return 0;

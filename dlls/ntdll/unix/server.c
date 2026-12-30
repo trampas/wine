@@ -1496,17 +1496,58 @@ static int server_connect(void)
 #include <mach/mach_error.h>
 #include <servers/bootstrap.h>
 
-/* send our task port to the server */
-static void send_server_task_port(void)
-{
-    mach_port_t bootstrap_port, wineserver_port;
-    kern_return_t kret;
+extern NTSTATUS apple_spawn_main_thread(void);
+static mach_port_t wineserver_port; /* port to send mach messages to wineserver */
+static mach_port_t message_port; /* port to receive mach messages from wineserver */
+static pthread_mutex_t mach_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-    struct {
+static void send_mach_port( mach_port_t port, obj_handle_t handle )
+{
+    struct
+    {
         mach_msg_header_t           header;
-        mach_msg_body_t             body;
-        mach_msg_port_descriptor_t  task_port;
+        obj_handle_t                handle;
+        unsigned int                tid;
     } msg;
+    mach_msg_return_t ret;
+
+    msg.header.msgh_bits        = MACH_MSGH_BITS_SET_PORTS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_COPY_SEND, 0);
+    msg.header.msgh_size        = sizeof(msg);
+    msg.header.msgh_remote_port = wineserver_port;
+    msg.header.msgh_local_port  = port;
+    msg.handle = handle;
+    msg.tid = GetCurrentThreadId();
+
+    if ((ret = mach_msg_send( &msg.header ))) server_protocol_error( "mach_msg_send failed: 0x%08x\n", ret );
+}
+
+static mach_port_t receive_mach_port( obj_handle_t *handle )
+{
+    struct
+    {
+        mach_msg_header_t           header;
+        obj_handle_t                handle;
+        mach_msg_trailer_t          trailer;
+    } msg;
+    mach_msg_return_t ret;
+
+    msg.header.msgh_bits        = 0;
+    msg.header.msgh_size        = sizeof(msg);
+    msg.header.msgh_remote_port = MACH_PORT_NULL;
+    msg.header.msgh_local_port  = message_port;
+
+    if ((ret = mach_msg_receive( &msg.header )) != MACH_MSG_SUCCESS || msg.header.msgh_size != offsetof(typeof(msg), trailer))
+        fatal_error( "mach_msg_receive failed: 0x%08x, size %#x\n", ret, msg.header.msgh_size );
+
+    *handle = msg.handle;
+    return MACH_PORT_VALID(msg.header.msgh_remote_port) ? msg.header.msgh_remote_port : MACH_PORT_NULL;
+}
+
+/* send our task port to the server */
+static void init_wineserver_port(void)
+{
+    mach_port_t bootstrap_port;
+    kern_return_t kret;
 
     if (task_get_bootstrap_port(mach_task_self(), &bootstrap_port) != KERN_SUCCESS) return;
 
@@ -1522,22 +1563,68 @@ static void send_server_task_port(void)
 
     mach_port_deallocate(mach_task_self(), bootstrap_port);
 
-    msg.header.msgh_bits        = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0) | MACH_MSGH_BITS_COMPLEX;
-    msg.header.msgh_size        = sizeof(msg);
-    msg.header.msgh_remote_port = wineserver_port;
-    msg.header.msgh_local_port  = MACH_PORT_NULL;
+    if (mach_port_allocate( mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &message_port ) != KERN_SUCCESS)
+        fatal_error( "Can't allocate port\n" );
+    if (mach_port_insert_right( mach_task_self(), message_port, message_port,
+                                MACH_MSG_TYPE_MAKE_SEND ) != KERN_SUCCESS)
+        fatal_error( "Error inserting rights\n" );
 
-    msg.body.msgh_descriptor_count  = 1;
-    msg.task_port.name              = mach_task_self();
-    msg.task_port.disposition       = MACH_MSG_TYPE_COPY_SEND;
-    msg.task_port.type              = MACH_MSG_PORT_DESCRIPTOR;
-
-    kret = mach_msg_send(&msg.header);
-    if (kret != KERN_SUCCESS)
-        server_protocol_error( "mach_msg_send failed: 0x%08x\n", kret );
-
-    mach_port_deallocate(mach_task_self(), wineserver_port);
+    send_mach_port( mach_task_self(), 1 );
+    send_mach_port( message_port, 2 );
 }
+
+/***********************************************************************
+ *           wine_server_send_mach_port
+ *
+ * Send a mach port to the server.
+ */
+void wine_server_send_mach_port( mach_port_t port )
+{
+    send_mach_port( port, port );
+}
+
+/***********************************************************************
+ *           wine_server_handle_to_mach_port
+ *
+ * Retrieve the mach port corresponding to a file handle.
+ */
+NTSTATUS wine_server_handle_to_mach_port( HANDLE handle, unsigned int wanted_access, mach_port_t *mach_port )
+{
+    unsigned int access = 0;
+    obj_handle_t token;
+    mach_port_t port;
+    sigset_t sigset;
+    NTSTATUS ret;
+
+    wanted_access &= FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA;
+
+    server_enter_uninterrupted_section( &mach_mutex, &sigset );
+
+    SERVER_START_REQ( get_handle_mach_port )
+    {
+        req->handle = wine_server_obj_handle( handle );
+        if (!(ret = wine_server_call( req )))
+        {
+            access = reply->access;
+            if ((port = receive_mach_port( &token )))
+                assert( wine_server_ptr_handle( token ) == handle );
+            else
+                ret = STATUS_TOO_MANY_OPENED_FILES;
+        }
+    }
+    SERVER_END_REQ;
+
+    server_leave_uninterrupted_section( &mach_mutex, &sigset );
+
+    if (!ret && ((access & wanted_access) != wanted_access))
+    {
+        ret = STATUS_ACCESS_DENIED;
+        mach_port_deallocate( mach_task_self(), port );
+    }
+    if (!ret) *mach_port = port;
+    return ret;
+}
+
 #endif  /* __APPLE__ */
 
 
@@ -1624,16 +1711,14 @@ void process_exit_wrapper( int status )
  *
  * Start the server and create the initial socket pair.
  */
-size_t server_init_process(void)
+void server_init_process( struct thread_data *data )
 {
     const char *arch = getenv( "WINEARCH" );
     const char *env_socket = getenv( "WINESERVERSOCKET" );
-    struct thread_data *data = get_thread_data();
     obj_handle_t version;
     unsigned int i;
     int ret, reply_pipe;
     struct sigaction sig_act;
-    size_t info_size;
 
     server_pid = -1;
     if (env_socket)
@@ -1697,6 +1782,7 @@ size_t server_init_process(void)
     sigaction( SIGPIPE, &sig_act, NULL );
 
     reply_pipe = init_thread_pipe( data );
+    close( reply_pipe );
 
     SERVER_START_REQ( init_first_thread )
     {
@@ -1712,8 +1798,8 @@ size_t server_init_process(void)
             obj_handle_t handle;
             pid               = reply->pid;
             data->tid         = reply->tid;
-            peb->SessionId    = reply->session_id;
-            info_size         = reply->info_size;
+            session_id        = reply->session_id;
+            startup_info_size = reply->info_size;
             server_start_time = reply->server_start;
             supported_machines_count = wine_server_reply_size( reply ) / sizeof(*supported_machines);
             if (reply->inproc_device)
@@ -1724,7 +1810,6 @@ size_t server_init_process(void)
         }
     }
     SERVER_END_REQ;
-    close( reply_pipe );
 
     if (ret) server_protocol_error( "init_first_thread failed with status %x\n", ret );
 
@@ -1737,11 +1822,6 @@ size_t server_init_process(void)
     {
         if (arch && !strcmp( arch, "win32" ))
             fatal_error( "WINEARCH set to win32 but '%s' is a 64-bit installation.\n", config_dir );
-#ifndef _WIN64
-        data->teb->GdiBatchCount = PtrToUlong( (char *)data->teb - teb_offset );
-        data->teb->WowTebOffset  = -teb_offset;
-        wow_peb = (PEB64 *)((char *)peb - page_size);
-#endif
     }
     else
     {
@@ -1751,10 +1831,8 @@ size_t server_init_process(void)
             fatal_error( "WINEARCH set to %s but '%s' is a 32-bit installation.\n", arch, config_dir );
     }
 
-    set_thread_id( data );
-
     for (i = 0; i < supported_machines_count; i++)
-        if (supported_machines[i] == current_machine) return info_size;
+        if (supported_machines[i] == current_machine) return;
 
     fatal_error( "wineserver doesn't support the %04x architecture\n", current_machine );
 }
@@ -1775,7 +1853,9 @@ void server_init_process_done(void)
     close( initial_cwd );
 
 #ifdef __APPLE__
-    send_server_task_port();
+    init_wineserver_port();
+    if ((status = apple_spawn_main_thread()))
+        ERR("Failed to spawn main thread, status %x\n", status);
 #endif
 
     /* Install signal handlers; this cannot be done earlier, since we cannot
@@ -1813,6 +1893,8 @@ void server_init_thread( struct thread_data *data )
     pthread_setspecific( thread_data_key, data );
 
     reply_pipe = init_thread_pipe( data );
+    close( reply_pipe );
+
     SERVER_START_REQ( init_thread )
     {
         req->unix_tid  = get_unix_tid();
@@ -1824,14 +1906,13 @@ void server_init_thread( struct thread_data *data )
         data->suspend = reply->suspend;
     }
     SERVER_END_REQ;
-    close( reply_pipe );
 
     if (data->teb)
     {
         init_teb_data( data );
         signal_start_thread( data->start, data->param, data->teb );
     }
-    else
+    else if (data->start)
     {
         void (*entry)(void *) = data->start;
         entry( data->param );
@@ -1849,7 +1930,7 @@ NTSTATUS WINAPI NtAllocateReserveObject( HANDLE *handle, const OBJECT_ATTRIBUTES
     TRACE("(%p, %p, %d)\n", handle, attr, type);
 
     *handle = 0;
-    if ((ret = alloc_object_attributes( attr, &objattr, &len ))) return ret;
+    if ((ret = wine_server_alloc_object_attributes( attr, &objattr, &len ))) return ret;
 
     SERVER_START_REQ( allocate_reserve_object )
     {
@@ -1995,7 +2076,7 @@ NTSTATUS WINAPI NtClose( HANDLE handle )
     if (fd != -1) close( fd );
 
     if (ret != STATUS_INVALID_HANDLE || !handle) return ret;
-    if (!peb->BeingDebugged) return ret;
+    if (!peb || !peb->BeingDebugged) return ret;
     if (!NtQueryInformationProcess( NtCurrentProcess(), ProcessDebugPort, &port, sizeof(port), NULL) && port)
     {
         struct thread_data *data = get_thread_data();

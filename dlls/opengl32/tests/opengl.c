@@ -62,6 +62,56 @@ static const char *debugstr_ok( const char *cond )
 #define ok_ret( e, r )      ok_ex( r, ==, e, UINT_PTR, "%#Ix, error %ld", GetLastError() )
 #define ok_nt( e, r )       ok_ex( r, ==, e, NTSTATUS, "%#lx" )
 
+#define msg_wait_for_events( a, b, c ) msg_wait_for_events_( __FILE__, __LINE__, a, b, c )
+static DWORD msg_wait_for_events_( const char *file, int line, DWORD count, HANDLE *events, DWORD timeout )
+{
+    DWORD ret, end = GetTickCount() + min( timeout, 5000 );
+    MSG msg;
+
+    while ((ret = MsgWaitForMultipleObjects( count, events, FALSE, min( timeout, 5000 ), QS_ALLINPUT )) <= count)
+    {
+        while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE ))
+        {
+            TranslateMessage( &msg );
+            DispatchMessageW( &msg );
+        }
+        if (ret < count) return ret;
+        if (timeout >= 5000) continue;
+        if (end <= GetTickCount()) timeout = 0;
+        else timeout = end - GetTickCount();
+    }
+
+    if (timeout >= 5000) ok_(file, line)( 0, "MsgWaitForMultipleObjects returned %#lx\n", ret );
+    else ok_(file, line)( ret == WAIT_TIMEOUT, "MsgWaitForMultipleObjects returned %#lx\n", ret );
+    return ret;
+}
+
+#define run_in_process( a ) run_in_process_( __FILE__, __LINE__, a )
+static void run_in_process_( const char *file, int line, const char *args )
+{
+    char cmdline[MAX_PATH * 2], test[MAX_PATH], *tmp, **argv;
+    STARTUPINFOA startup = {.cb = sizeof(STARTUPINFOA)};
+    PROCESS_INFORMATION info = {0};
+    const char *name;
+    DWORD ret;
+    int argc;
+
+    name = file;
+    if ((tmp = strrchr( name, '\\' ))) name = tmp;
+    if ((tmp = strrchr( name, '/' ))) name = tmp;
+    strcpy( test, name );
+    if ((tmp = strrchr( test, '.' ))) *tmp = 0;
+
+    argc = winetest_get_mainargs( &argv );
+    sprintf( cmdline, "%s %s %s", argv[0], argc > 1 ? argv[1] : test, args );
+    ret = CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &info );
+    ok_(file, line)( ret, "CreateProcessA failed, error %lu\n", GetLastError() );
+    if (!ret) return;
+
+    msg_wait_for_events( 1, &info.hProcess, winetest_interactive ? 30000 : 10000 );
+    wait_child_process( &info );
+}
+
 #define check_gl_error(exp) check_gl_error_(__LINE__, exp)
 static void check_gl_error_( unsigned int line, GLenum exp )
 {
@@ -101,10 +151,10 @@ static void flush_events(void)
 
 static void init_functions(void)
 {
-#define USE_GL_FUNC( func ) ext.func = (void *)wglGetProcAddress( #func );
-    ALL_GL_EXT_FUNCS
-    ALL_WGL_EXT_FUNCS
+#define USE_GL_FUNC(func) { .name = #func, .ptr = (void *)&ext.func },
+    static const struct { const char *name; void **ptr; } procs[] = { ALL_GL_EXT_FUNCS ALL_WGL_EXT_FUNCS };
 #undef USE_GL_FUNC
+    for (int i = 0; i < ARRAY_SIZE(procs); i++) *procs[i].ptr = wglGetProcAddress( procs[i].name );
 }
 
 static BOOL gl_extension_supported(const char *extensions, const char *extension_string)
@@ -142,6 +192,8 @@ static void test_pbuffers( HDC old_hdc )
     unsigned int pixels[16 * 16];
     HDC hdc, pbuffer_dc, tmp_dc;
     HPBUFFERARB pbuffer;
+    GLint viewport[4];
+    RECT expect_rect;
     HGLRC rc, old_rc;
     int res, value;
     GLuint texture;
@@ -521,6 +573,11 @@ static void test_pbuffers( HDC old_hdc )
     ret = wglMakeCurrent( pbuffer_dc, rc );
     ok( ret == 1, "got %u\n", ret );
 
+    SetRect( &expect_rect, 0, 0, 16, 16 );
+    memset( viewport, 0xcd, sizeof(viewport) );
+    glGetIntegerv( GL_VIEWPORT, viewport );
+    ok( EqualRect( (RECT *)viewport, &expect_rect ), "got viewport %s\n", wine_dbgstr_rect( (RECT *)viewport ) );
+
     if (!winetest_platform_is_wine) /* triggers a BadMatch */
     {
     glClearColor( (float)0x22 / 0xff, (float)0x33 / 0xff, (float)0x44 / 0xff, (float)0x11 / 0xff );
@@ -531,6 +588,92 @@ static void test_pbuffers( HDC old_hdc )
     ok( ret == 1, "got %u\n", ret );
     ret = wglDeleteContext( rc );
     ok( ret == 1, "got %u\n", ret );
+
+
+    rc = wglCreateContext( hdc );
+    ok( !!rc, "got %p\n", rc );
+
+    ret = wglMakeCurrent( hdc, rc );
+    ok( ret == 1, "got %u\n", ret );
+    SetRect( &expect_rect, 0, 0, 200, 200 );
+    memset( viewport, 0xcd, sizeof(viewport) );
+    glGetIntegerv( GL_VIEWPORT, viewport );
+    ok( EqualRect( (RECT *)viewport, &expect_rect ), "got viewport %s\n", wine_dbgstr_rect( (RECT *)viewport ) );
+
+    ret = wglMakeCurrent( pbuffer_dc, rc );
+    ok( ret == 1, "got %u\n", ret );
+    SetRect( &expect_rect, 0, 0, 200, 200 );
+    memset( viewport, 0xcd, sizeof(viewport) );
+    glGetIntegerv( GL_VIEWPORT, viewport );
+    ok( EqualRect( (RECT *)viewport, &expect_rect ), "got viewport %s\n", wine_dbgstr_rect( (RECT *)viewport ) );
+
+    ret = wglDeleteContext( rc );
+    ok( ret == 1, "got %u\n", ret );
+
+
+    rc = wglCreateContext( hdc );
+    ok( !!rc, "got %p\n", rc );
+
+    ret = wglMakeCurrent( pbuffer_dc, rc );
+    ok( ret == 1, "got %u\n", ret );
+    SetRect( &expect_rect, 0, 0, 16, 16 );
+    memset( viewport, 0xcd, sizeof(viewport) );
+    glGetIntegerv( GL_VIEWPORT, viewport );
+    ok( EqualRect( (RECT *)viewport, &expect_rect ), "got viewport %s\n", wine_dbgstr_rect( (RECT *)viewport ) );
+
+    ret = wglMakeCurrent( hdc, rc );
+    ok( ret == 1, "got %u\n", ret );
+    SetRect( &expect_rect, 0, 0, 16, 16 );
+    memset( viewport, 0xcd, sizeof(viewport) );
+    glGetIntegerv( GL_VIEWPORT, viewport );
+    ok( EqualRect( (RECT *)viewport, &expect_rect ), "got viewport %s\n", wine_dbgstr_rect( (RECT *)viewport ) );
+
+    ret = wglDeleteContext( rc );
+    ok( ret == 1, "got %u\n", ret );
+
+
+    rc = wglCreateContext( pbuffer_dc );
+    ok( !!rc, "got %p\n", rc );
+
+    ret = wglMakeCurrent( pbuffer_dc, rc );
+    ok( ret == 1, "got %u\n", ret );
+    SetRect( &expect_rect, 0, 0, 16, 16 );
+    memset( viewport, 0xcd, sizeof(viewport) );
+    glGetIntegerv( GL_VIEWPORT, viewport );
+    ok( EqualRect( (RECT *)viewport, &expect_rect ), "got viewport %s\n", wine_dbgstr_rect( (RECT *)viewport ) );
+
+    ret = wglMakeCurrent( hdc, rc );
+    ok( ret == 1, "got %u\n", ret );
+    SetRect( &expect_rect, 0, 0, 16, 16 );
+    memset( viewport, 0xcd, sizeof(viewport) );
+    glGetIntegerv( GL_VIEWPORT, viewport );
+    ok( EqualRect( (RECT *)viewport, &expect_rect ), "got viewport %s\n", wine_dbgstr_rect( (RECT *)viewport ) );
+
+    ret = wglDeleteContext( rc );
+    ok( ret == 1, "got %u\n", ret );
+
+
+    rc = wglCreateContext( pbuffer_dc );
+    ok( !!rc, "got %p\n", rc );
+
+    ret = wglMakeCurrent( hdc, rc );
+    ok( ret == 1, "got %u\n", ret );
+    SetRect( &expect_rect, 0, 0, 200, 200 );
+    memset( viewport, 0xcd, sizeof(viewport) );
+    glGetIntegerv( GL_VIEWPORT, viewport );
+    ok( EqualRect( (RECT *)viewport, &expect_rect ), "got viewport %s\n", wine_dbgstr_rect( (RECT *)viewport ) );
+
+    ret = wglMakeCurrent( pbuffer_dc, rc );
+    ok( ret == 1, "got %u\n", ret );
+    SetRect( &expect_rect, 0, 0, 200, 200 );
+    memset( viewport, 0xcd, sizeof(viewport) );
+    glGetIntegerv( GL_VIEWPORT, viewport );
+    ok( EqualRect( (RECT *)viewport, &expect_rect ), "got viewport %s\n", wine_dbgstr_rect( (RECT *)viewport ) );
+
+    ret = wglDeleteContext( rc );
+    ok( ret == 1, "got %u\n", ret );
+
+
     ret = ext.wglReleasePbufferDCARB( pbuffer, pbuffer_dc );
     ok( ret == 1, "got %u\n", ret );
 
@@ -1483,9 +1626,7 @@ static void test_object_creation( HDC winhdc )
         }
         if (!is_implicit_allowed( i, TRUE ))
         {
-            todo_wine_if( i == OBJ_FRAMEBUFFER || i == OBJ_RENDERBUFFER )
             ok_ret( GL_INVALID_OPERATION, glGetError() );
-            if (!winetest_platform_is_wine || (i != OBJ_FRAMEBUFFER && i != OBJ_RENDERBUFFER))
             ok_ret( TRUE, create_object( i, 0, &obj ) );
         }
         ok_ret( GL_NO_ERROR, glGetError() );
@@ -1513,11 +1654,10 @@ static void test_object_creation( HDC winhdc )
         if (i == OBJ_DISPLAY_LIST) ok_ret( GL_INVALID_OPERATION, glGetError() );
         else
         {
+            /* host often doesn't support legacy program / shaders in core contexts */
+            todo_wine_if( i == OBJ_PROGRAM_ARB || i == OBJ_PROGRAM_NV || i == OBJ_SHADER_EXT || i == OBJ_SHADER_ATI )
             /* Wine never allows implicit allocation in core contexts */
-            todo_wine_if( i == OBJ_FENCE_APPLE || i == OBJ_FENCE_NV || i == OBJ_FRAMEBUFFER_EXT || i == OBJ_PATH_NV ||
-                          i == OBJ_PROGRAM_ARB || i == OBJ_PROGRAM_NV || i == OBJ_SHADER_EXT || i == OBJ_SHADER_ATI ||
-                          i == OBJ_RENDERBUFFER_EXT || i == OBJ_SEMAPHORE_EXT || i == OBJ_TRANSFORM_FEEDBACK_NV ||
-                          i == OBJ_VERTEX_ARRAY_APPLE )
+            todo_wine_if( i == OBJ_FENCE_APPLE || i == OBJ_FENCE_NV || i == OBJ_TRANSFORM_FEEDBACK_NV || i == OBJ_VERTEX_ARRAY_APPLE )
             ok_ret( GL_NO_ERROR, glGetError() );
             ok_u4( obj, ==, 1 );
         }
@@ -1985,7 +2125,7 @@ static void test_sharelists(HDC winhdc)
         ok_ret( TRUE, wglShareLists( ctx1, ctx3 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
         /* object 1 is now valid there as well */
-        todo_wine ok_ret( TRUE, test->exists( obj1 ) );
+        ok_ret( TRUE, test->exists( obj1 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
 
         /* object 1 is still valid in ctx2 */
@@ -2021,7 +2161,7 @@ static void test_sharelists(HDC winhdc)
         ok_ret( GL_NO_ERROR, glGetError() );
 
         /* cannot overwrite non-empty lists with some other */
-        todo_wine ok_ret( FALSE, wglShareLists( ctx1, ctx3 ) );
+        ok_ret( FALSE, wglShareLists( ctx1, ctx3 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
         ok_ret( FALSE, wglShareLists( ctx2, ctx1 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
@@ -2055,21 +2195,19 @@ static void test_sharelists(HDC winhdc)
         ok_u4( obj3, ==, 3 );
         ok_ret( TRUE, wglMakeCurrent( winhdc, ctx3 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
-        todo_wine ok_ret( TRUE, test->exists( obj1 ) );
+        ok_ret( TRUE, test->exists( obj1 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
         ok_ret( FALSE, test->exists( obj2 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
-        todo_wine ok_ret( TRUE, test->exists( obj3 ) );
+        ok_ret( TRUE, test->exists( obj3 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
 
         /* test deleting objects in shared contexts */
         delete_object( test->type, obj1 );
-        todo_wine_if( test->type == OBJ_PROGRAM_OBJECT || test->type == OBJ_PROGRAM_OBJECT_ARB ||
-                      test->type == OBJ_SHADER_OBJECT || test->type == OBJ_SHADER_OBJECT_ARB )
         ok_ret( GL_NO_ERROR, glGetError() );
         ok_ret( TRUE, wglMakeCurrent( winhdc, ctx2 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
-        todo_wine ok_ret( FALSE, test->exists( obj1 ) );
+        ok_ret( FALSE, test->exists( obj1 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
         ok_ret( FALSE, test->exists( obj2 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
@@ -2080,7 +2218,7 @@ static void test_sharelists(HDC winhdc)
         ok_ret( TRUE, wglDeleteContext( ctx3 ) );
 
         /* objects are still valid after shared context destruction */
-        todo_wine ok_ret( FALSE, test->exists( obj1 ) );
+        ok_ret( FALSE, test->exists( obj1 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
         ok_ret( FALSE, test->exists( obj2 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
@@ -2128,7 +2266,7 @@ static void test_sharelists(HDC winhdc)
         /* object 1 is now valid in ctx2 */
         ok_ret( TRUE, wglMakeCurrent( winhdc, ctx2 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
-        todo_wine ok_ret( TRUE, ext.glIsSync( obj1 ) );
+        ok_ret( TRUE, ext.glIsSync( obj1 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
 
         /* object 1 is not valid in ctx3 */
@@ -2141,13 +2279,13 @@ static void test_sharelists(HDC winhdc)
         ok_ret( TRUE, wglShareLists( ctx1, ctx3 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
         /* object 1 is now valid there as well */
-        todo_wine ok_ret( TRUE, ext.glIsSync( obj1 ) );
+        ok_ret( TRUE, ext.glIsSync( obj1 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
 
         /* object 1 is still valid in ctx2 */
         ok_ret( TRUE, wglMakeCurrent( winhdc, ctx2 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
-        todo_wine ok_ret( TRUE, ext.glIsSync( obj1 ) );
+        ok_ret( TRUE, ext.glIsSync( obj1 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
 
         ok_ret( TRUE, wglDeleteContext( ctx1 ) );
@@ -2178,7 +2316,7 @@ static void test_sharelists(HDC winhdc)
         ok_ret( GL_NO_ERROR, glGetError() );
 
         /* cannot overwrite non-empty lists with some other */
-        todo_wine ok_ret( FALSE, wglShareLists( ctx1, ctx3 ) );
+        ok_ret( FALSE, wglShareLists( ctx1, ctx3 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
         ret = wglShareLists( ctx2, ctx1 );
         ok( !ret || broken(nvidia), "wglShareLists returned %d\n", ret );
@@ -2195,7 +2333,7 @@ static void test_sharelists(HDC winhdc)
 
         ok_ret( TRUE, wglMakeCurrent( winhdc, ctx2 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
-        todo_wine ok_ret( TRUE, ext.glIsSync( obj1 ) );
+        ok_ret( TRUE, ext.glIsSync( obj1 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
         ok_ret( FALSE, ext.glIsSync( obj2 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
@@ -2214,21 +2352,21 @@ static void test_sharelists(HDC winhdc)
         todo_wine ok_ptr( obj3, ==, (GLsync)3 );
         ok_ret( TRUE, wglMakeCurrent( winhdc, ctx3 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
-        todo_wine ok_ret( TRUE, ext.glIsSync( obj1 ) );
+        ok_ret( TRUE, ext.glIsSync( obj1 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
         ok_ret( FALSE, ext.glIsSync( obj2 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
-        todo_wine ok_ret( TRUE, ext.glIsSync( obj3 ) );
+        ok_ret( TRUE, ext.glIsSync( obj3 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
 
         /* test deleting objects in shared contexts */
         ext.glDeleteSync( obj1 );
-        todo_wine ok_ret( GL_NO_ERROR, glGetError() );
+        ok_ret( GL_NO_ERROR, glGetError() );
         ok_ret( TRUE, wglMakeCurrent( winhdc, ctx2 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
         ok_ret( FALSE, ext.glIsSync( obj1 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
-        todo_wine ok_ret( FALSE, ext.glIsSync( obj2 ) );
+        ok_ret( FALSE, ext.glIsSync( obj2 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
         ok_ret( TRUE, ext.glIsSync( obj3 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
@@ -2239,7 +2377,7 @@ static void test_sharelists(HDC winhdc)
         /* objects are still valid after shared context destruction */
         ok_ret( FALSE, ext.glIsSync( obj1 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
-        todo_wine ok_ret( FALSE, ext.glIsSync( obj2 ) );
+        ok_ret( FALSE, ext.glIsSync( obj2 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
         ok_ret( TRUE, ext.glIsSync( obj3 ) );
         ok_ret( GL_NO_ERROR, glGetError() );
@@ -3223,120 +3361,307 @@ static void test_dc(HWND hwnd, HDC hdc)
     }
 }
 
-/* Nvidia converts win32 error codes to (0xc007 << 16) | win32_error_code */
-#define NVIDIA_HRESULT_FROM_WIN32(x) (HRESULT_FROM_WIN32(x) | 0x40000000)
-static void test_opengl3(HDC hdc)
+static void test_wglCreateContextAttribsARB( HDC hdc )
 {
-    /* Try to create a context compatible with OpenGL 1.x; 1.0-2.1 is allowed */
-    {
-        HGLRC gl3Ctx;
-        int attribs[] = {WGL_CONTEXT_MAJOR_VERSION_ARB, 1, 0};
+    static const int gl30_fwd_attribs[] = { WGL_CONTEXT_MAJOR_VERSION_ARB, 3, WGL_CONTEXT_MINOR_VERSION_ARB, 0, WGL_CONTEXT_FLAGS_ARB, WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB, 0 };
+    static const int gl32_fwd_attribs[] = { WGL_CONTEXT_MAJOR_VERSION_ARB, 3, WGL_CONTEXT_MINOR_VERSION_ARB, 2, WGL_CONTEXT_FLAGS_ARB, WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB, 0 };
+    static const int gl32_comp_attribs[] = { WGL_CONTEXT_MAJOR_VERSION_ARB, 3, WGL_CONTEXT_MINOR_VERSION_ARB, 2, WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB, 0 };
 
-        gl3Ctx = ext.wglCreateContextAttribsARB( hdc, 0, attribs );
-        ok( gl3Ctx != 0, "ext.wglCreateContextAttribsARB for a 1.x context failed!\n" );
-        wglDeleteContext(gl3Ctx);
-    }
+    static const int debug_attribs[] = { WGL_CONTEXT_FLAGS_ARB, WGL_CONTEXT_DEBUG_BIT_ARB, 0 };
+    static const int gl10_attribs[] = { WGL_CONTEXT_MAJOR_VERSION_ARB, 1, 0 };
+    static const int gl21_attribs[] = { WGL_CONTEXT_MAJOR_VERSION_ARB, 2, WGL_CONTEXT_MINOR_VERSION_ARB, 1, 0 };
+    static const int gl30_attribs[] = { WGL_CONTEXT_MAJOR_VERSION_ARB, 3, WGL_CONTEXT_MINOR_VERSION_ARB, 0, 0 };
+    static const int gl31_attribs[] = { WGL_CONTEXT_MAJOR_VERSION_ARB, 3, WGL_CONTEXT_MINOR_VERSION_ARB, 1, 0 };
+    static const int gl32_attribs[] = { WGL_CONTEXT_MAJOR_VERSION_ARB, 3, WGL_CONTEXT_MINOR_VERSION_ARB, 2, 0 };
+
+    GLint num, major, minor, expect_major, expect_minor, flags, profile;
+    const GLubyte *extension;
+    HGLRC ctx, tmp;
+    void *ptr;
+
 
     /* Try to pass an invalid HDC */
-    {
-        HGLRC gl3Ctx;
-        DWORD error;
-        SetLastError(0xdeadbeef);
-        gl3Ctx = ext.wglCreateContextAttribsARB( (HDC)0xdeadbeef, 0, 0 );
-        ok( gl3Ctx == 0, "ext.wglCreateContextAttribsARB using an invalid HDC passed\n" );
-        error = GetLastError();
-        ok(error == ERROR_DC_NOT_FOUND || error == ERROR_INVALID_HANDLE ||
-           broken(error == ERROR_DS_GENERIC_ERROR) ||
-           broken(error == NVIDIA_HRESULT_FROM_WIN32(ERROR_INVALID_DATA)), /* Nvidia Vista + Win7 */
-           "Expected ERROR_DC_NOT_FOUND, got error=%lx\n", error);
-        wglDeleteContext(gl3Ctx);
-    }
+    SetLastError( 0xdeadbeef );
+    ctx = ext.wglCreateContextAttribsARB( (HDC)0xdeadbeef, 0, 0 );
+    ok_ptr( ctx, ==, NULL );
+    ok( GetLastError() == ERROR_DC_NOT_FOUND || GetLastError() == ERROR_INVALID_HANDLE ||
+        broken( GetLastError() == ERROR_DS_GENERIC_ERROR ) || broken( LOWORD( GetLastError() ) == ERROR_INVALID_DATA ), /* Nvidia Vista + Win7 */
+        "got error %ld\n", GetLastError() );
 
     /* Try to pass an invalid shareList */
-    {
-        HGLRC gl3Ctx;
-        DWORD error;
-        SetLastError(0xdeadbeef);
-        gl3Ctx = ext.wglCreateContextAttribsARB( hdc, (HGLRC)0xdeadbeef, 0 );
-        ok( gl3Ctx == 0, "ext.wglCreateContextAttribsARB using an invalid shareList passed\n" );
-        error = GetLastError();
-        /* The Nvidia implementation seems to return hresults instead of win32 error codes */
-        ok(error == ERROR_INVALID_OPERATION || error == ERROR_INVALID_DATA ||
-           error == NVIDIA_HRESULT_FROM_WIN32(ERROR_INVALID_OPERATION), "Expected ERROR_INVALID_OPERATION, got error=%lx\n", error);
-        wglDeleteContext(gl3Ctx);
-    }
+    SetLastError( 0xdeadbeef );
+    ctx = ext.wglCreateContextAttribsARB( hdc, (HGLRC)0xdeadbeef, 0 );
+    ok_ptr( ctx, ==, NULL );
+    ok( LOWORD( GetLastError() ) == ERROR_INVALID_OPERATION || GetLastError() == ERROR_INVALID_DATA,
+        "got %ld\n", GetLastError() );
 
-    /* Try to create an OpenGL 3.0 context */
-    {
-        int attribs[] = {WGL_CONTEXT_MAJOR_VERSION_ARB, 3, WGL_CONTEXT_MINOR_VERSION_ARB, 0, 0};
-        HGLRC gl3Ctx = ext.wglCreateContextAttribsARB( hdc, 0, attribs );
-        const GLubyte *extension;
-        GLint num;
 
-        if(gl3Ctx == NULL)
-        {
-            skip("Skipping the rest of the WGL_ARB_create_context test due to lack of OpenGL 3.0\n");
-            return;
-        }
+    ctx = ext.wglCreateContextAttribsARB( hdc, NULL, NULL );
+    ok_ptr( ctx, !=, NULL );
+    ok_ret( TRUE, wglMakeCurrent( hdc, ctx ) );
 
-        wglMakeCurrent(hdc, gl3Ctx);
+    glGetIntegerv( GL_MAJOR_VERSION, &expect_major );
+    glGetIntegerv( GL_MINOR_VERSION, &expect_minor );
+    ok_ret( 0, glGetError() );
+    ok_u4( expect_major, >=, 3 );
+    if (expect_major == 3) ok_u4( expect_minor, >, 1 );
 
-        glGetIntegerv(GL_NUM_EXTENSIONS, &num);
-        ok(num > 0, "got %u\n", num);
-        check_gl_error(0);
-        extension = ext.glGetStringi( GL_EXTENSIONS, 0 );
-        ok( !!extension, "got %p\n", extension );
-        check_gl_error(0);
-        extension = ext.glGetStringi( GL_EXTENSIONS, num );
-        ok( !extension, "got %p\n", extension );
-        check_gl_error(GL_INVALID_VALUE);
+    glGetIntegerv( GL_CONTEXT_PROFILE_MASK, &profile );
+    glGetIntegerv( GL_CONTEXT_FLAGS, &flags );
+    ok_ret( 0, glGetError() );
+    ok_x4( flags, ==, 0 );
+    ok( profile == GL_CONTEXT_COMPATIBILITY_PROFILE_BIT || profile == 0 /* NVIDIA */, "got profile %#x\n", profile );
 
-        wglDeleteContext(gl3Ctx);
-    }
+    glGetIntegerv( GL_NUM_EXTENSIONS, &num );
+    ok_u4( num, >, 0 );
+    ok_ret( 0, glGetError() );
 
-    /* Test matching an OpenGL 3.0 context with an older one, OpenGL 3.0 should allow it until the new object model is introduced in a future revision */
-    {
-        HGLRC glCtx = wglCreateContext(hdc);
+    if (!ext.glGetStringi) extension = NULL;
+    else extension = ext.glGetStringi( GL_EXTENSIONS, 0 );
+    ok_ptr( extension, !=, NULL );
+    ok_ret( 0, glGetError() );
 
-        int attribs[] = {WGL_CONTEXT_MAJOR_VERSION_ARB, 3, WGL_CONTEXT_MINOR_VERSION_ARB, 0, 0};
-        int attribs_future[] = {WGL_CONTEXT_FLAGS_ARB, WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB, WGL_CONTEXT_MAJOR_VERSION_ARB, 3, WGL_CONTEXT_MINOR_VERSION_ARB, 0, 0};
+    if (!ext.glGetStringi) extension = NULL;
+    else extension = ext.glGetStringi( GL_EXTENSIONS, num );
+    ok_ptr( extension, ==, NULL );
+    ok_ret( GL_INVALID_VALUE, glGetError() );
 
-        HGLRC gl3Ctx = ext.wglCreateContextAttribsARB( hdc, glCtx, attribs );
-        ok(gl3Ctx != NULL, "Sharing of a display list between OpenGL 3.0 and OpenGL 1.x/2.x failed!\n");
-        if(gl3Ctx)
-            wglDeleteContext(gl3Ctx);
+    ok_ret( TRUE, wglDeleteContext( ctx ) );
 
-        gl3Ctx = ext.wglCreateContextAttribsARB( hdc, glCtx, attribs_future );
-        ok(gl3Ctx != NULL, "Sharing of a display list between a forward compatible OpenGL 3.0 context and OpenGL 1.x/2.x failed!\n");
-        if(gl3Ctx)
-            wglDeleteContext(gl3Ctx);
 
-        if(glCtx)
-            wglDeleteContext(glCtx);
-    }
+    /* wglCreateContext is the same as wglCreateContextAttribsARB without attribs */
+    ctx = wglCreateContext( hdc );
+    ok_ptr( ctx, !=, NULL );
+    ok_ret( TRUE, wglMakeCurrent( hdc, ctx ) );
+
+    glGetIntegerv( GL_MAJOR_VERSION, &major );
+    glGetIntegerv( GL_MINOR_VERSION, &minor );
+    ok_ret( 0, glGetError() );
+    ok_u4( major, ==, expect_major );
+    ok_u4( minor, ==, expect_minor );
+
+    glGetIntegerv( GL_CONTEXT_PROFILE_MASK, &profile );
+    glGetIntegerv( GL_CONTEXT_FLAGS, &flags );
+    ok_ret( 0, glGetError() );
+    ok_x4( flags, ==, 0 );
+    ok( profile == GL_CONTEXT_COMPATIBILITY_PROFILE_BIT || profile == 0 /* NVIDIA */, "got profile %#x\n", profile );
+
+    ok_ret( TRUE, wglDeleteContext( ctx ) );
+
+
+    /* not specifying any version is the same as the default / wglCreateContext */
+    ctx = ext.wglCreateContextAttribsARB( hdc, NULL, debug_attribs );
+    ok_ptr( ctx, !=, NULL );
+    ok_ret( TRUE, wglMakeCurrent( hdc, ctx ) );
+
+    glGetIntegerv( GL_MAJOR_VERSION, &major );
+    glGetIntegerv( GL_MINOR_VERSION, &minor );
+    ok_ret( 0, glGetError() );
+    ok( major == 3 /* AMD */ || major == expect_major /* NVIDIA */, "got major %u\n", major );
+    ok( minor == 2 /* AMD */ || minor == expect_minor /* NVIDIA */, "got minor %u\n", minor );
+
+    glGetIntegerv( GL_CONTEXT_PROFILE_MASK, &profile );
+    glGetIntegerv( GL_CONTEXT_FLAGS, &flags );
+    ok_ret( 0, glGetError() );
+    ok_x4( flags, ==, GL_CONTEXT_FLAG_DEBUG_BIT );
+    ok( profile == 0 /* AMD */ || profile == GL_CONTEXT_COMPATIBILITY_PROFILE_BIT /* NVIDIA */, "got profile %u\n", profile );
+
+    ok_ret( TRUE, wglDeleteContext( ctx ) );
+
+
+    /* requesting non-forward version < 3.0 is ignored */
+    ctx = ext.wglCreateContextAttribsARB( hdc, NULL, gl10_attribs );
+    ok_ptr( ctx, !=, NULL );
+    ok_ret( TRUE, wglMakeCurrent( hdc, ctx ) );
+
+    glGetIntegerv( GL_MAJOR_VERSION, &major );
+    glGetIntegerv( GL_MINOR_VERSION, &minor );
+    ok_ret( 0, glGetError() );
+    ok_u4( major, ==, expect_major );
+    ok_u4( minor, ==, expect_minor );
+
+    glGetIntegerv( GL_CONTEXT_PROFILE_MASK, &profile );
+    glGetIntegerv( GL_CONTEXT_FLAGS, &flags );
+    ok_ret( 0, glGetError() );
+    ok_x4( flags, ==, 0 );
+    ok_x4( profile, ==, GL_CONTEXT_COMPATIBILITY_PROFILE_BIT );
+
+    ok_ret( TRUE, wglDeleteContext( ctx ) );
+
+    ctx = ext.wglCreateContextAttribsARB( hdc, NULL, gl21_attribs );
+    ok_ptr( ctx, !=, NULL );
+    ok_ret( TRUE, wglMakeCurrent( hdc, ctx ) );
+
+    glGetIntegerv( GL_MAJOR_VERSION, &major );
+    glGetIntegerv( GL_MINOR_VERSION, &minor );
+    ok_ret( 0, glGetError() );
+    ok_u4( major, ==, expect_major );
+    ok_u4( minor, ==, expect_minor );
+
+    glGetIntegerv( GL_CONTEXT_PROFILE_MASK, &profile );
+    glGetIntegerv( GL_CONTEXT_FLAGS, &flags );
+    ok_ret( 0, glGetError() );
+    ok_x4( flags, ==, 0 );
+    ok_x4( profile, ==, GL_CONTEXT_COMPATIBILITY_PROFILE_BIT );
+
+    ok_ret( TRUE, wglDeleteContext( ctx ) );
+
+
+    /* AMD allows 3.0 context creation without forward-compatible bit */
+    ctx = ext.wglCreateContextAttribsARB( hdc, NULL, gl30_attribs );
+    ok_ptr( ctx, !=, NULL );
+    ok_ret( TRUE, wglMakeCurrent( hdc, ctx ) );
+
+    glGetIntegerv( GL_MAJOR_VERSION, &major );
+    glGetIntegerv( GL_MINOR_VERSION, &minor );
+    ok_ret( 0, glGetError() );
+    ok( major == expect_major || broken( major == 3 ) /* AMD */, "got major %d\n", major );
+    ok( minor == expect_minor || broken( minor == 0 ) /* AMD */, "got minor %d\n", minor );
+
+    glGetIntegerv( GL_CONTEXT_PROFILE_MASK, &profile );
+    glGetIntegerv( GL_CONTEXT_FLAGS, &flags );
+    ok_ret( 0, glGetError() );
+    ok_x4( flags, ==, 0 );
+    ok_x4( profile, ==, GL_CONTEXT_COMPATIBILITY_PROFILE_BIT );
+
+    ok_ret( TRUE, wglDeleteContext( ctx ) );
+
+
+    /* requesting forward-compatible version 3.0 is respected */
+    ctx = ext.wglCreateContextAttribsARB( hdc, NULL, gl30_fwd_attribs );
+    ok_ptr( ctx, !=, NULL );
+    ok_ret( TRUE, wglMakeCurrent( hdc, ctx ) );
+
+    glGetIntegerv( GL_MAJOR_VERSION, &major );
+    glGetIntegerv( GL_MINOR_VERSION, &minor );
+    ok_ret( 0, glGetError() );
+    todo_wine_if( expect_major != 3 ) ok_u4( major, ==, 3 );
+    todo_wine_if( expect_minor != 0 ) ok_u4( minor, ==, 0 );
+
+    glGetIntegerv( GL_CONTEXT_FLAGS, &flags );
+    ok_ret( 0, glGetError() );
+    ok_x4( flags, ==, GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT );
+
+    ok_ret( TRUE, wglDeleteContext( ctx ) );
+
+
+    /* requesting version >= 3.1 is respected */
+    ctx = ext.wglCreateContextAttribsARB( hdc, NULL, gl31_attribs );
+    ok_ptr( ctx, !=, NULL );
+    ok_ret( TRUE, wglMakeCurrent( hdc, ctx ) );
+
+    glGetIntegerv( GL_MAJOR_VERSION, &major );
+    glGetIntegerv( GL_MINOR_VERSION, &minor );
+    ok_ret( 0, glGetError() );
+    todo_wine_if( expect_major != 3 ) ok_u4( major, ==, 3 );
+    todo_wine_if( expect_minor != 1 ) ok_u4( minor, ==, 1 );
+
+    glGetIntegerv( GL_CONTEXT_FLAGS, &flags );
+    ok_ret( 0, glGetError() );
+    ok_x4( flags, ==, 0 );
+
+    extension = glGetString( GL_EXTENSIONS );
+    ok_ret( 0, glGetError() );
+    ptr = strstr( (const char *)extension, "GL_ARB_compatibility" );
+    ok_ptr( ptr, !=, NULL );
+
+    ok_ret( TRUE, wglDeleteContext( ctx ) );
+
+    /* requesting version >= 3.2 is core by default */
+    ctx = ext.wglCreateContextAttribsARB( hdc, NULL, gl32_attribs );
+    ok_ptr( ctx, !=, NULL );
+    ok_ret( TRUE, wglMakeCurrent( hdc, ctx ) );
+
+    glGetIntegerv( GL_MAJOR_VERSION, &major );
+    glGetIntegerv( GL_MINOR_VERSION, &minor );
+    ok_ret( 0, glGetError() );
+    todo_wine_if( expect_major != 3 ) ok_u4( major, ==, 3 );
+    todo_wine_if( expect_minor != 2 ) ok_u4( minor, ==, 2 );
+
+    glGetIntegerv( GL_CONTEXT_PROFILE_MASK, &profile );
+    glGetIntegerv( GL_CONTEXT_FLAGS, &flags );
+    ok_ret( 0, glGetError() );
+    ok_x4( flags, ==, 0 );
+    ok_x4( profile, ==, GL_CONTEXT_CORE_PROFILE_BIT );
+
+    ok_ret( TRUE, wglDeleteContext( ctx ) );
+
+
+    ctx = ext.wglCreateContextAttribsARB( hdc, NULL, gl32_fwd_attribs );
+    ok_ptr( ctx, !=, NULL );
+    ok_ret( TRUE, wglMakeCurrent( hdc, ctx ) );
+
+    glGetIntegerv( GL_MAJOR_VERSION, &major );
+    glGetIntegerv( GL_MINOR_VERSION, &minor );
+    ok_ret( 0, glGetError() );
+    todo_wine_if( expect_minor != 3 ) ok_u4( major, ==, 3 );
+    todo_wine_if( expect_minor != 2 ) ok_u4( minor, ==, 2 );
+
+    glGetIntegerv( GL_CONTEXT_PROFILE_MASK, &profile );
+    glGetIntegerv( GL_CONTEXT_FLAGS, &flags );
+    ok_ret( 0, glGetError() );
+    ok_x4( flags, ==, GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT );
+    ok_x4( profile, ==, GL_CONTEXT_CORE_PROFILE_BIT );
+
+    ok_ret( TRUE, wglDeleteContext( ctx ) );
+
+
+    ctx = ext.wglCreateContextAttribsARB( hdc, NULL, gl32_comp_attribs );
+    ok_ptr( ctx, !=, NULL );
+    ok_ret( TRUE, wglMakeCurrent( hdc, ctx ) );
+
+    glGetIntegerv( GL_MAJOR_VERSION, &major );
+    glGetIntegerv( GL_MINOR_VERSION, &minor );
+    ok_ret( 0, glGetError() );
+    ok( major == 3 /* AMD */ || major == expect_major /* NVIDIA */, "got major %u\n", major );
+    ok( minor == 2 /* AMD */ || minor == expect_minor /* NVIDIA */, "got minor %u\n", minor );
+
+    glGetIntegerv( GL_CONTEXT_PROFILE_MASK, &profile );
+    glGetIntegerv( GL_CONTEXT_FLAGS, &flags );
+    ok_ret( 0, glGetError() );
+    ok_x4( flags, ==, 0 );
+    ok_x4( profile, ==, GL_CONTEXT_COMPATIBILITY_PROFILE_BIT );
+
+    ok_ret( TRUE, wglDeleteContext( ctx ) );
+
+
+    /* sharing is always possible regardless of core / compat / version */
+    ctx = wglCreateContext( hdc );
+    ok_ptr( ctx, !=, NULL );
+
+    tmp = ext.wglCreateContextAttribsARB( hdc, ctx, gl21_attribs );
+    ok_ptr( tmp, !=, NULL );
+    ok_ret( TRUE, wglDeleteContext( tmp ) );
+    tmp = ext.wglCreateContextAttribsARB( hdc, ctx, gl30_attribs );
+    ok_ptr( tmp, !=, NULL );
+    ok_ret( TRUE, wglDeleteContext( tmp ) );
+    tmp = ext.wglCreateContextAttribsARB( hdc, ctx, gl30_fwd_attribs );
+    ok_ptr( tmp, !=, NULL );
+    ok_ret( TRUE, wglDeleteContext( tmp ) );
+    tmp = ext.wglCreateContextAttribsARB( hdc, ctx, gl32_comp_attribs );
+    ok_ptr( tmp, !=, NULL );
+    ok_ret( TRUE, wglDeleteContext( tmp ) );
+    tmp = ext.wglCreateContextAttribsARB( hdc, ctx, gl31_attribs );
+    ok_ptr( tmp, !=, NULL );
+    ok_ret( TRUE, wglDeleteContext( tmp ) );
+    tmp = ext.wglCreateContextAttribsARB( hdc, ctx, gl32_attribs );
+    ok_ptr( tmp, !=, NULL );
+    ok_ret( TRUE, wglDeleteContext( tmp ) );
+
+    ok_ret( TRUE, wglDeleteContext( ctx ) );
+
 
     /* Try to create an OpenGL 3.0 context and test windowless rendering */
-    {
-        HGLRC gl3Ctx;
-        int attribs[] = {WGL_CONTEXT_MAJOR_VERSION_ARB, 3, WGL_CONTEXT_MINOR_VERSION_ARB, 0, 0};
-        BOOL res;
+    ctx = ext.wglCreateContextAttribsARB( hdc, 0, gl32_attribs );
+    ok_ptr( ctx, !=, NULL );
 
-        gl3Ctx = ext.wglCreateContextAttribsARB( hdc, 0, attribs );
-        ok( gl3Ctx != 0, "ext.wglCreateContextAttribsARB for a 3.0 context failed!\n" );
-
-        /* OpenGL 3.0 allows offscreen rendering WITHOUT a drawable
-         * Neither AMD or Nvidia support it at this point. The WGL_ARB_create_context specs also say that
-         * it is hard because drivers use the HDC to enter the display driver and it sounds like they don't
-         * expect drivers to ever offer it.
-         */
-        res = wglMakeCurrent(0, gl3Ctx);
-        ok(res == FALSE, "Wow, OpenGL 3.0 windowless rendering passed while it was expected not to!\n");
-        if(res)
-            wglMakeCurrent(0, 0);
-
-        if(gl3Ctx)
-            wglDeleteContext(gl3Ctx);
-    }
+    /* OpenGL 3.0 allows offscreen rendering WITHOUT a drawable
+     * Neither AMD or Nvidia support it at this point. The WGL_ARB_create_context specs also say that
+     * it is hard because drivers use the HDC to enter the display driver and it sounds like they don't
+     * expect drivers to ever offer it.
+     */
+    ok_ret( FALSE, wglMakeCurrent( NULL, ctx ) );
+    ok_ret( TRUE, wglDeleteContext( ctx ) );
 }
 
 static void test_minimized(void)
@@ -3428,6 +3753,11 @@ static void test_framebuffer(void)
     GLint value;
     BOOL amd;
 
+    if (!ext.glGetFramebufferParameteriv)
+    {
+        skip( "missing glGetFramebufferParameteriv\n" );
+        return;
+    }
 
     /* Test the default framebuffer status for a window that becomes visible after wglMakeCurrent() */
     hwnd = CreateWindowW( L"static", NULL, WS_POPUP, 0, 0, 200, 200, NULL, NULL, NULL, NULL );
@@ -3650,7 +3980,18 @@ static void test_framebuffer(void)
     ok_u4( format, >, 0 );
     ok_ret( TRUE, SetPixelFormat( hdc2, format, &pfd ) );
 
-    if (!broken( amd )) /* AMD allows to mix DCs with different pixel formats */
+    if (broken( amd )) /* AMD allows to mix DCs with different pixel formats */
+    {
+        SetLastError( 0xdeadbeef );
+        todo_wine ok_ret( TRUE, ext.wglMakeContextCurrentARB( hdc, hdc2, ctx2 ) );
+        todo_wine ok_ret( 0, LOWORD( GetLastError() ) );
+        ok_ret( TRUE, wglDeleteContext( ctx2 ) );
+        ctx2 = ext.wglCreateContextAttribsARB( hdc2, ctx, NULL );
+        ok_ptr( ctx2, !=, NULL );
+        todo_wine ok_ret( FALSE, ext.wglMakeContextCurrentARB( hdc, hdc2, ctx2 ) );
+        todo_wine ok_ret( ERROR_INVALID_HANDLE, LOWORD( GetLastError() ) );
+    }
+    else
     {
         SetLastError( 0xdeadbeef );
         todo_wine ok_ret( FALSE, ext.wglMakeContextCurrentARB( hdc, hdc2, ctx2 ) );
@@ -3658,8 +3999,8 @@ static void test_framebuffer(void)
         ok_ret( TRUE, wglDeleteContext( ctx2 ) );
         ctx2 = ext.wglCreateContextAttribsARB( hdc2, ctx, NULL );
         ok_ptr( ctx2, !=, NULL );
-        ok_ret( FALSE, ext.wglMakeContextCurrentARB( hdc, hdc2, ctx2 ) );
-        ok_ret( ERROR_INVALID_PIXEL_FORMAT, LOWORD( GetLastError() ) );
+        todo_wine ok_ret( FALSE, ext.wglMakeContextCurrentARB( hdc, hdc2, ctx2 ) );
+        todo_wine ok_ret( ERROR_INVALID_PIXEL_FORMAT, LOWORD( GetLastError() ) );
     }
 
     ok_ret( TRUE, ext.wglMakeContextCurrentARB( hdc2, hdc2, ctx2 ) );
@@ -3673,7 +4014,7 @@ static void test_framebuffer(void)
 
     ext.glGetFramebufferParameteriv( GL_READ_FRAMEBUFFER, GL_DOUBLEBUFFER, &value );
     ok_ret( GL_NO_ERROR, glGetError() );
-    todo_wine ok_x4( value, ==, GL_FALSE );
+    ok_x4( value, ==, GL_FALSE );
     ext.glGetFramebufferParameteriv( GL_READ_FRAMEBUFFER, GL_STEREO, &value );
     ok_ret( GL_NO_ERROR, glGetError() );
     ok_x4( value, ==, GL_FALSE );
@@ -5137,6 +5478,660 @@ static void test_memory_map( HDC hdc)
     wglMakeCurrent( hdc, old_rc );
 }
 
+static void test_other_process_window_process( HWND hwnd, int expect_format )
+{
+    const PIXELFORMATDESCRIPTOR pfd =
+    {
+        .nSize = sizeof(PIXELFORMATDESCRIPTOR),
+        .nVersion = 1,
+        .dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL,
+        .iPixelType = PFD_TYPE_RGBA,
+        .cColorBits = 24,
+    };
+    UINT pixel;
+    int format, value;
+    HGLRC ctx;
+    HDC hdc;
+
+    hdc = GetDC( hwnd );
+    ok_ptr( hdc, !=, NULL );
+
+    /* from the other process pov, the pixel format hasn't been set */
+    format = GetPixelFormat( hdc );
+    ok_u4( format, ==, 0 );
+
+    /* using a different pixel format from the window owner is allowed */
+    format = ChoosePixelFormat( hdc, &pfd );
+    ok_u4( format, !=, 0 );
+    ok_u4( format, !=, expect_format );
+    ok_ret( TRUE, SetPixelFormat( hdc, format, NULL ) );
+
+    ctx = wglCreateContext( hdc );
+    ok_ptr( ctx, !=, NULL );
+    ok_ret( TRUE, wglMakeCurrent( hdc, ctx ) );
+
+    init_functions();
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p context %p\n", hwnd, ctx );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    ok_ptr( ext.glGetFramebufferParameteriv, !=, NULL );
+    if (!ext.glGetFramebufferParameteriv) skip( "missing glGetFramebufferParameteriv\n" );
+    else
+    {
+        ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_DOUBLEBUFFER, &value );
+        ok_ret( GL_NO_ERROR, glGetError() );
+        ok_x4( value, ==, GL_FALSE );
+    }
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    ok( (pixel & 0xffffff) == 0, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p -> %#x\n", hwnd, pixel );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    glClearColor( 0.0, 1.0, 0.0, 1.0 );
+    ok_ret( 0, glGetError() );
+    glClear( GL_COLOR_BUFFER_BIT );
+    ok_ret( 0, glGetError() );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    ok( (pixel & 0xffffff) == 0x00ff00, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p drawn green -> %#x\n", hwnd, pixel );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    ok_ret( TRUE, SwapBuffers( hdc ) );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    ok( (pixel & 0xffffff) == 0x00ff00, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p swapped buffers\n", hwnd );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    ReleaseDC( hwnd, hdc );
+}
+
+static void test_other_process_window( HDC hdc )
+{
+    const PIXELFORMATDESCRIPTOR pfd =
+    {
+        .nSize = sizeof(PIXELFORMATDESCRIPTOR),
+        .nVersion = 1,
+        .dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
+        .iPixelType = PFD_TYPE_RGBA,
+        .cColorBits = 24,
+    };
+    HWND hwnd = WindowFromDC( hdc ), child;
+    HGLRC ctx, child_ctx;
+    int format, value;
+    char args[256];
+    HDC child_hdc;
+    UINT pixel;
+
+    if (winetest_interactive) trace( "*** hwnd %p\n", hwnd );
+
+    format = GetPixelFormat( hdc );
+    ok_u4( format, !=, 0 );
+
+    ctx = wglCreateContext( hdc );
+    ok_ptr( ctx, !=, NULL );
+    ok_ret( TRUE, wglMakeCurrent( hdc, ctx ) );
+
+    if (!ext.glGetFramebufferParameteriv) skip( "missing glGetFramebufferParameteriv\n" );
+    else
+    {
+        ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_DOUBLEBUFFER, &value );
+        ok_ret( GL_NO_ERROR, glGetError() );
+        ok_x4( value, ==, GL_TRUE );
+    }
+
+    glClearColor( 1.0, 0.0, 0.0, 1.0 );
+    ok_ret( 0, glGetError() );
+    glClear( GL_COLOR_BUFFER_BIT );
+    ok_ret( 0, glGetError() );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    ok( (pixel & 0xffffff) == 0x0000ff, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p drawn red -> %#x\n", hwnd, pixel );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    ok_ret( TRUE, SwapBuffers( hdc ) );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    todo_wine ok( (pixel & 0xffffff) == 0, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p swapped buffers\n", hwnd );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    sprintf( args, "test_other_process_window %p %u", hwnd, format );
+    run_in_process( args );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    todo_wine ok( (pixel & 0xffffff) == 0, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p -> %#x\n", hwnd, pixel );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    ok_ret( TRUE, SwapBuffers( hdc ) );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    ok( (pixel & 0xffffff) == 0x0000ff, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p swapped buffers\n", hwnd );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    ok_ret( TRUE, wglDeleteContext( ctx ) );
+
+
+    child = CreateWindowA( "static", "opengl32_test", WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CHILD,
+                           0, 0, 100, 100, hwnd, NULL, NULL, NULL );
+    ok_ptr( child, !=, NULL );
+    flush_events();
+
+    if (winetest_interactive) trace( "*** hwnd %p child %p\n", hwnd, child );
+
+    ok_ptr( GetParent( child ), ==, hwnd );
+    ok_ptr( GetAncestor( child, GA_ROOT ), ==, hwnd );
+    child_hdc = GetDC( child );
+    ok_ptr( child_hdc, !=, NULL );
+
+    format = ChoosePixelFormat( child_hdc, &pfd );
+    ok_u4( format, !=, 0 );
+    ok_ret( TRUE, SetPixelFormat( child_hdc, format, NULL ) );
+
+    child_ctx = wglCreateContext( child_hdc );
+    ok_ptr( child_ctx, !=, NULL );
+    ok_ret( TRUE, wglMakeCurrent( child_hdc, child_ctx ) );
+
+    if (!ext.glGetFramebufferParameteriv) value = GL_TRUE;
+    else
+    {
+        ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_DOUBLEBUFFER, &value );
+        ok_ret( GL_NO_ERROR, glGetError() );
+        ok_x4( value, ==, GL_TRUE );
+    }
+
+    glClearColor( 1.0, 0.0, 0.0, 1.0 );
+    ok_ret( 0, glGetError() );
+    glClear( GL_COLOR_BUFFER_BIT );
+    ok_ret( 0, glGetError() );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    ok( (pixel & 0xffffff) == 0x0000ff, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** child %p drawn red -> %#x\n", child, pixel );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    ok_ret( TRUE, SwapBuffers( child_hdc ) );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    todo_wine ok( (pixel & 0xffffff) == 0, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** child %p swapped buffers\n", child );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    sprintf( args, "test_other_process_window %p %u", child, format );
+    run_in_process( args );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    todo_wine ok( (pixel & 0xffffff) == 0, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** child %p -> %#x\n", child, pixel );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    ok_ret( TRUE, SwapBuffers( child_hdc ) );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    ok( (pixel & 0xffffff) == 0x0000ff, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** child %p swapped buffers\n", child );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    ok_ret( TRUE, ReleaseDC( child, child_hdc ) );
+    ok_ret( TRUE, wglDeleteContext( child_ctx ) );
+
+
+    DestroyWindow( child );
+}
+
+static void test_other_process_parent_process( HWND child )
+{
+    const PIXELFORMATDESCRIPTOR pfd =
+    {
+        .nSize = sizeof(PIXELFORMATDESCRIPTOR),
+        .nVersion = 1,
+        .dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
+        .iPixelType = PFD_TYPE_RGBA,
+        .cColorBits = 24,
+    };
+    HWND toplevel = GetAncestor( child, GA_ROOT ), hwnd, tmp;
+    UINT pixel;
+    int format;
+    HGLRC ctx;
+    HDC hdc;
+
+
+    /* test creating a context on a child of a foreign window */
+
+    hwnd = CreateWindowA( "static", "opengl32_test", WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CHILD,
+                          0, 0, 100, 100, child, NULL, NULL, NULL );
+    ok_ptr( hwnd, !=, NULL );
+    flush_events();
+
+    hdc = GetDC( hwnd );
+    ok_ptr( hdc, !=, NULL );
+
+    format = ChoosePixelFormat( hdc, &pfd );
+    ok_u4( format, !=, 0 );
+    ok_ret( TRUE, SetPixelFormat( hdc, format, NULL ) );
+
+    ctx = wglCreateContext( hdc );
+    ok_ptr( ctx, !=, NULL );
+    ok_ret( TRUE, wglMakeCurrent( hdc, ctx ) );
+
+    init_functions();
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p context %p\n", hwnd, ctx );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    glClearColor( 0.0, 0.0, 1.0, 1.0 );
+    ok_ret( 0, glGetError() );
+    glClear( GL_COLOR_BUFFER_BIT );
+    ok_ret( 0, glGetError() );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    ok( (pixel & 0xffffff) == 0xff0000, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p drawn blue -> %#x\n", hwnd, pixel );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    ok_ret( TRUE, SwapBuffers( hdc ) );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    todo_wine ok( (pixel & 0xffffff) == 0, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p swapped buffers\n", hwnd );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    /* reparent our window as a toplevel window */
+
+    SetWindowLongA( hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE );
+    tmp = SetParent( hwnd, NULL );
+    ok_ptr( tmp, ==, child );
+    ok_ptr( GetParent( hwnd ), ==, NULL );
+    ok_ptr( GetAncestor( hwnd, GA_ROOT ), ==, hwnd );
+    flush_events();
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    todo_wine ok( (pixel & 0xffffff) == 0, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p reparent top -> %#x\n", hwnd, pixel );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    glClearColor( 0.0, 1.0, 0.0, 1.0 );
+    ok_ret( 0, glGetError() );
+    glClear( GL_COLOR_BUFFER_BIT );
+    ok_ret( 0, glGetError() );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p drawn green -> %#x\n", hwnd, pixel );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    ok( (pixel & 0xffffff) == 0x00ff00, "got %#x\n", pixel );
+
+    ok_ret( TRUE, SwapBuffers( hdc ) );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p swapped buffers\n", hwnd );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    todo_wine ok( (pixel & 0xffffff) == 0xff0000, "got %#x\n", pixel );
+
+    ok_ret( TRUE, wglDeleteContext( ctx ) );
+    ReleaseDC( hwnd, hdc );
+
+    DestroyWindow( hwnd );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p destroyed\n", hwnd );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+
+    /* test creating a context on a window that is then reparented to a foreign window */
+
+    hwnd = CreateWindowA( "static", "opengl32_test", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                          0, 0, 100, 100, NULL, NULL, NULL, NULL );
+    ok_ptr( hwnd, !=, NULL );
+    flush_events();
+
+    hdc = GetDC( hwnd );
+    ok_ptr( hdc, !=, NULL );
+
+    format = ChoosePixelFormat( hdc, &pfd );
+    ok_u4( format, !=, 0 );
+    ok_ret( TRUE, SetPixelFormat( hdc, format, NULL ) );
+
+    ctx = wglCreateContext( hdc );
+    ok_ptr( ctx, !=, NULL );
+    ok_ret( TRUE, wglMakeCurrent( hdc, ctx ) );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p context %p\n", hwnd, ctx );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    glClearColor( 1.0, 0.0, 0.0, 1.0 );
+    ok_ret( 0, glGetError() );
+    glClear( GL_COLOR_BUFFER_BIT );
+    ok_ret( 0, glGetError() );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    ok( (pixel & 0xffffff) == 0x0000ff, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p drawn red -> %#x\n", hwnd, pixel );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    ok_ret( TRUE, SwapBuffers( hdc ) );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    todo_wine ok( (pixel & 0xffffff) == 0, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p swapped buffers\n", hwnd );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    /* reparent the window to the foreign child */
+
+    SetWindowLongA( hwnd, GWL_STYLE, WS_CHILD | WS_OVERLAPPEDWINDOW | WS_VISIBLE );
+    tmp = SetParent( hwnd, child );
+    ok_ptr( tmp, ==, GetDesktopWindow() );
+    ok_ptr( GetParent( hwnd ), ==, child );
+    ok_ptr( GetAncestor( hwnd, GA_ROOT ), ==, toplevel );
+    flush_events();
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    todo_wine ok( (pixel & 0xffffff) == 0, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p reparent %p -> %#x\n", hwnd, child, pixel );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    glClearColor( 0.0, 1.0, 0.0, 1.0 );
+    ok_ret( 0, glGetError() );
+    glClear( GL_COLOR_BUFFER_BIT );
+    ok_ret( 0, glGetError() );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    ok( (pixel & 0xffffff) == 0x00ff00, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p drawn green -> %#x\n", hwnd, pixel );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    ok_ret( TRUE, SwapBuffers( hdc ) );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    todo_wine ok( (pixel & 0xffffff) == 0x0000ff, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p swapped buffers\n", hwnd );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    /* reparent the foreign child as a toplevel window */
+
+    tmp = (HWND)SendMessageA( child, WM_USER, 0, 0 );
+    ok_ptr( tmp, ==, toplevel );
+    ok_ptr( GetParent( child ), ==, NULL );
+    ok_ptr( GetAncestor( child, GA_ROOT ), ==, child );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    todo_wine ok( (pixel & 0xffffff) == 0x0000ff, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** child %p reparent top -> %#x\n", child, pixel );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    glClearColor( 0.0, 0.0, 1.0, 1.0 );
+    ok_ret( 0, glGetError() );
+    glClear( GL_COLOR_BUFFER_BIT );
+    ok_ret( 0, glGetError() );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    ok( (pixel & 0xffffff) == 0xff0000, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p drawn blue -> %#x\n", hwnd, pixel );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    ok_ret( TRUE, SwapBuffers( hdc ) );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    todo_wine ok( (pixel & 0xffffff) == 0x00ff00, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p swapped buffers\n", hwnd );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    /* reparent our window as a toplevel window */
+
+    SetWindowLongA( hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE );
+    tmp = SetParent( hwnd, NULL );
+    ok_ptr( tmp, ==, child );
+    ok_ptr( GetParent( hwnd ), ==, NULL );
+    ok_ptr( GetAncestor( hwnd, GA_ROOT ), ==, hwnd );
+    flush_events();
+
+    /* restore the foreign child window parent */
+
+    tmp = (HWND)SendMessageA( child, WM_USER, (WPARAM)toplevel, 0 );
+    ok_ptr( tmp, ==, GetDesktopWindow() );
+    ok_ptr( GetParent( child ), ==, toplevel );
+    ok_ptr( GetAncestor( child, GA_ROOT ), ==, toplevel );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    todo_wine ok( (pixel & 0xffffff) == 0x00ff00, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p reparent top -> %#x\n", hwnd, pixel );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    glClearColor( 1.0, 0.0, 0.0, 1.0 );
+    ok_ret( 0, glGetError() );
+    glClear( GL_COLOR_BUFFER_BIT );
+    ok_ret( 0, glGetError() );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    ok( (pixel & 0xffffff) == 0x0000ff, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p drawn red -> %#x\n", hwnd, pixel );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    ok_ret( TRUE, SwapBuffers( hdc ) );
+
+    pixel = 0xdeadbeef;
+    glReadPixels( 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel );
+    ok_ret( 0, glGetError() );
+    todo_wine ok( (pixel & 0xffffff) == 0xff0000, "got %#x\n", pixel );
+
+    if (winetest_interactive)
+    {
+        trace( "*** hwnd %p swapped buffers\n", hwnd );
+        msg_wait_for_events( 0, NULL, 1000 );
+    }
+
+    ok_ret( TRUE, wglDeleteContext( ctx ) );
+    ReleaseDC( hwnd, hdc );
+
+    DestroyWindow( hwnd );
+}
+
+static LRESULT WINAPI test_other_process_parent_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+{
+    if (msg == WM_USER)
+    {
+        SetWindowLongA( hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE | (wparam ? WS_CHILD : 0) );
+        return (LRESULT)SetParent( hwnd, (HWND)wparam );
+    }
+
+    return DefWindowProcA( hwnd, msg, wparam, lparam );
+}
+
+static void test_other_process_parent( HDC hdc )
+{
+    HWND toplevel = WindowFromDC( hdc ), child;
+    char args[256];
+
+    child = CreateWindowA( "static", "opengl32_test", WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CHILD,
+                           0, 0, 200, 200, toplevel, NULL, NULL, NULL );
+    ok_ptr( child, !=, NULL );
+    flush_events();
+
+    SetWindowLongPtrA( child, GWLP_WNDPROC, (LONG_PTR)test_other_process_parent_proc );
+    ok_ptr( GetParent( child ), ==, toplevel );
+    ok_ptr( GetAncestor( child, GA_ROOT ), ==, toplevel );
+
+    if (winetest_interactive) trace( "*** toplevel %p child %p\n", toplevel, child );
+
+    sprintf( args, "test_other_process_parent %p", child );
+    run_in_process( args );
+
+    DestroyWindow( child );
+    flush_events();
+}
+
 START_TEST(opengl)
 {
     const PIXELFORMATDESCRIPTOR pfd =
@@ -5147,6 +6142,8 @@ START_TEST(opengl)
         .iPixelType = PFD_TYPE_RGBA,
         .cColorBits = 24,
     };
+    char **argv;
+    int argc = winetest_get_mainargs( &argv );
 
     HMODULE gdi32 = GetModuleHandleA( "gdi32.dll" );
     int format, res;
@@ -5158,9 +6155,15 @@ START_TEST(opengl)
     pD3DKMTCreateDCFromMemory = (void *)GetProcAddress( gdi32, "D3DKMTCreateDCFromMemory" );
     pD3DKMTDestroyDCFromMemory = (void *)GetProcAddress( gdi32, "D3DKMTDestroyDCFromMemory" );
 
+    if (argc >= 3 && !strcmp( argv[2], "test_other_process_window" ))
+        return test_other_process_window_process( UlongToHandle( strtol( argv[3], NULL, 16 ) ), strtol( argv[4], NULL, 10 ) );
+    if (argc >= 3 && !strcmp( argv[2], "test_other_process_parent" ))
+        return test_other_process_parent_process( UlongToHandle( strtol( argv[3], NULL, 16 ) ) );
+
     hwnd = CreateWindowW( L"static", NULL, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 10, 10, 200, 200, NULL,
                           NULL, NULL, NULL );
     ok_ptr( hwnd, !=, NULL );
+    flush_events();
 
     check_gl_error( GL_INVALID_OPERATION );
 
@@ -5234,6 +6237,8 @@ START_TEST(opengl)
     test_framebuffer();
     test_memory_map( hdc );
     test_gl_error( hdc );
+    test_other_process_window( hdc );
+    test_other_process_parent( hdc );
 
     tmp = ext.wglGetExtensionsStringEXT();
     ok( tmp && *tmp, "got wgl_extensions %s\n", debugstr_a(tmp) );
@@ -5248,7 +6253,7 @@ START_TEST(opengl)
 
     if (strstr( wgl_extensions, "WGL_ARB_create_context" ))
     {
-        test_opengl3( hdc );
+        test_wglCreateContextAttribsARB( hdc );
         test_object_creation( hdc );
     }
 
