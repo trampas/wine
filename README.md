@@ -1,3 +1,9 @@
+## ALTIUM DESIGNER ON LINUX
+
+This is a fork of Wine with fixes for running Altium Designer. To set it up
+with one script, see [documentation/altium.md](documentation/altium.md).
+The rest of this file is the standard Wine README.
+
 ## INTRODUCTION
 
 Wine is a program which allows running Microsoft Windows programs
